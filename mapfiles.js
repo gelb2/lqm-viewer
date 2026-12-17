@@ -3,7 +3,7 @@ export const MAP_BASE = 'https://pub-1741ff347bb14909ae64d6bc052829f3.r2.dev';
 export const MAP_URLS = Object.freeze({
   "pack": "https://pub-1741ff347bb14909ae64d6bc052829f3.r2.dev/seoul.lqm?v=86a6cd29a063",
   "landmarks": "https://pub-1741ff347bb14909ae64d6bc052829f3.r2.dev/landmarks.lqb?v=421e97c51c90",
-  "basemap": "https://pub-1741ff347bb14909ae64d6bc052829f3.r2.dev/basemap.bin.gz?v=a5720593374b",
+  "basemap": "https://pub-1741ff347bb14909ae64d6bc052829f3.r2.dev/basemap.bin.gz?v=2dd620d22a2a",
   "treeAtlas": "https://pub-1741ff347bb14909ae64d6bc052829f3.r2.dev/tree_atlas.lqa?v=182915634039",
   "leafAtlas": "https://pub-1741ff347bb14909ae64d6bc052829f3.r2.dev/leaf_atlas.lqa?v=f388ed8f080b"
 });

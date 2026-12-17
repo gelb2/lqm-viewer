@@ -30,7 +30,8 @@ def skyline(parcels, exclusions, waters, tiles, extent, heights, step):
     def elevation(x,z):
         # Match the two triangles of the displayed DEM cell, including on slopes.
         fx, fz = (x-left)/step, (z-north)/step
-        i,j = int(fx), int(fz)
+        i = max(0, min(heights.shape[1] - 2, int(fx)))
+        j = max(0, min(heights.shape[0] - 2, int(fz)))
         u,v = fx-i, fz-j
         a,b = heights[j,i:i+2]
         c,d = heights[j+1,i:i+2]

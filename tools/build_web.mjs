@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { build } from 'esbuild';
-import { MAP_BASE } from '../mapfiles.js';
+import { MAP_BASE, MAP_URLS } from '../mapfiles.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dist = join(root, 'dist');
@@ -26,7 +26,11 @@ writeFileSync(join(dist, name), js);
 const html = readFileSync(join(root, 'index.html'), 'utf8');
 const tag = /<script\s+type="module"\s+src="\/viewer\.js"><\/script>/;
 if (!tag.test(html)) throw new Error('index.html: module script tag not found');
-writeFileSync(join(dist, 'index.html'), html.replace(tag, `<script type="module" src="/${name}"></script>`));
+const hints = `<link rel="preconnect" href="${MAP_BASE}" crossorigin>\n<link rel="preload" href="${MAP_URLS.basemap}" as="fetch" crossorigin>\n`;
+writeFileSync(join(dist, 'index.html'), html
+  .replace('<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n' + hints.trimEnd())
+  .replace(tag, `<script type="module" src="/${name}"></script>`));
 
 const headers = `/*
   X-Content-Type-Options: nosniff

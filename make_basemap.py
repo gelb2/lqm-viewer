@@ -30,10 +30,10 @@ SRC = os.environ.get("LQM_SRC") or r"C:/workspace\LocationQuest\game-map\public\
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "basemap.bin.gz")
 CACHE = DATA.CACHE
 EXT = DATA.EXT                      # x0, x1, z0, z1 of the real far-field data rectangle
-STEP = 240.0                        # basemap terrain grid spacing (source 12 m DEM is sampled to this)
+STEP = 480.0                        # basemap terrain grid spacing (source 12 m DEM is sampled to this)
 CELL = 64.0                         # land-cover raster cell
-SIMPLIFY_M = 8.0                    # OSM water ring decimation distance
-MIN_WATER_AREA = 1200.0             # m^2; smaller ponds vanish at basemap scale
+SIMPLIFY_M = 24.0                   # OSM water ring decimation distance
+MIN_WATER_AREA = 4000.0             # m^2; smaller ponds vanish at basemap scale
 
 
 def pts_in_ring(ring, xs, zs):

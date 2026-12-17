@@ -52,34 +52,31 @@ function sweep(s) {
   const area = coverage(packInfo.leaves);
   const R = await pickBackend(stage, atlas, area, treeAtlas, leafAtlas?.data);
   const canvas = R.canvas;
-  // always-resident coarse basemap (make_basemap.py): real DEM terrain + far mountain ring in world space,
-  // drawn under detail tiles so wide views never show sky through unloaded/out-of-range areas
-  let basemap = null, basemapUbo = null;
-  let skyline = [];
-  try {
-    const res = await basemapReady;
-    if (res?.ok) {
-      const gz = new Uint8Array(await res.arrayBuffer());
-      const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
-      const raw = new Uint8Array(await new Response(stream).arrayBuffer());
-      const dv = new DataView(raw.buffer, raw.byteOffset);
-      if (new TextDecoder().decode(raw.subarray(0, 4)) === 'LQB3') {
-        const nv = dv.getUint32(4, true), ni = dv.getUint32(8, true);
-        const wvn = dv.getUint32(12, true), win = dv.getUint32(16, true);
-        let off = 20;
-        const vertices = raw.subarray(off, off + nv * 28); off += nv * 28;
-        const indices = raw.subarray(off, off + ni * 4); off += ni * 4;
-        const waterVertices = raw.subarray(off, off + wvn * 12); off += wvn * 12;
-        const waterIndices = raw.subarray(off, off + win * 4);
-        basemap = R.buildBasemap({ vertexCount: nv, indexCount: ni, vertices, indices, waterVertexCount: wvn, waterIndexCount: win, waterVertices, waterIndices });
-        off += win * 4;
-        skyline = buildSkyline(raw.subarray(off), R, area);
-        basemap.underlayCount = skyline.length ? dv.getUint32(off + 4, true) : ni;
-        basemapUbo = R.makeUbo({ originX: 0, originZ: 0 }, 1);
-        if (basemapUbo.data) { basemapUbo.data[6] = 1; basemapUbo.setAlpha(1); }
-      }
-    }
-  } catch (err) { console.warn('basemap', err); }
+  // Always-resident coarse basemap (make_basemap.py), loaded off the critical path: state and detail tiles start
+  // while it downloads/parses, then it is attached and the view redraws.
+  let basemap = null, basemapUbo = null, skyline = [];
+  const basemapTask = basemapReady.then(async res => {
+    if (!res?.ok) return null;
+    const gz = new Uint8Array(await res.arrayBuffer());
+    const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+    const dv = new DataView(raw.buffer, raw.byteOffset);
+    if (new TextDecoder().decode(raw.subarray(0, 4)) !== 'LQB3') return null;
+    const nv = dv.getUint32(4, true), ni = dv.getUint32(8, true);
+    const wvn = dv.getUint32(12, true), win = dv.getUint32(16, true);
+    let off = 20;
+    const vertices = raw.subarray(off, off + nv * 28); off += nv * 28;
+    const indices = raw.subarray(off, off + ni * 4); off += ni * 4;
+    const waterVertices = raw.subarray(off, off + wvn * 12); off += wvn * 12;
+    const waterIndices = raw.subarray(off, off + win * 4);
+    const map = R.buildBasemap({ vertexCount: nv, indexCount: ni, vertices, indices, waterVertexCount: wvn, waterIndexCount: win, waterVertices, waterIndices });
+    off += win * 4;
+    const sky = buildSkyline(raw.subarray(off), R, area);
+    map.underlayCount = sky.length ? dv.getUint32(off + 4, true) : ni;
+    const ubo = R.makeUbo({ originX: 0, originZ: 0 }, 1);
+    if (ubo.data) { ubo.data[6] = 1; ubo.setAlpha(1); }
+    return { map, ubo, sky };
+  }).catch(err => { console.warn('basemap', err); return null; });
 
   // ---------------- Solid state ----------------
   const overview = new Map();
@@ -382,6 +379,7 @@ function sweep(s) {
     if (firstFrame) { firstFrame = false; msgEl.textContent = ''; }
     updateUi();
   }
+  basemapTask.then(result => { if (!result) return; basemap = result.map; basemapUbo = result.ubo; skyline = result.sky; invalidate(); });
   updateViewport();
   runCommand({ type: 'loadLandmarks' });
   invalidate();
