@@ -314,7 +314,7 @@ export function reduce(state, ev) {
       // Touch gestures composed atomically: anchored pinch zoom, twist rotation around the pinch point,
       // two-finger tilt, then screen-space pan. Missing fields leave that component unchanged.
       const cam0 = state.camera, r0 = camDist(cam0), P = ev.P ?? null;
-      const f = Math.max(0.2, Math.min(5, ev.f ?? 1));
+      const f = Math.max(0.02, Math.min(50, ev.f ?? 1));
       const r = Math.max(MIN_DIST, Math.min(MAX_DIST, r0 * f)), realF = r / r0;
       const dTheta = ev.dTheta || 0, dPhi = ev.dPhi || 0, dx = ev.dx || 0, dy = ev.dy || 0;
       if (realF === 1 && !dTheta && !dPhi && !dx && !dy) return { state, commands: [] };

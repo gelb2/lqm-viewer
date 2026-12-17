@@ -325,7 +325,8 @@ function sweep(s) {
           if (anchor && hit) dispatch({ type: 'camera.grab', anchor, hit });
           else dispatch({ type: 'camera.gesture', f: 1, dTheta: 0, dx: cumMx, dy: cumMy, P: null });
         } else {
-          dispatch({ type: 'camera.gesture', f: clamp(fTot, 0.2, 5), dTheta: clamp(two.rot, -0.8, 0.8),
+          // Full pinch ratio: clamping it per frame would silently lose zoom whenever a frame hitch batches finger movement.
+          dispatch({ type: 'camera.gesture', f: fTot, dTheta: clamp(two.rot, -0.8, 0.8),
             dx: cumMx, dy: cumMy, P: groundAt(state(), mx1, my1) });
         }
         return;
@@ -342,9 +343,8 @@ function sweep(s) {
         else dispatch({ type: 'camera.gesture', f: 1, dTheta: 0, dx: dMx, dy: dMy, P: null });
         return;
       }
-      const f = clamp(fRaw, 0.4, 2.5);
       const dTheta = clamp(dAng, -0.8, 0.8);
-      dispatch({ type: 'camera.gesture', f, dTheta, dx: dMx, dy: dMy, P: groundAt(state(), mx1, my1) });
+      dispatch({ type: 'camera.gesture', f: fRaw, dTheta, dx: dMx, dy: dMy, P: groundAt(state(), mx1, my1) });
     } else {
       const cumMy = (two.sumY0 + two.sumY1) / 2;
       const want = clamp(two.phi0 - cumMy * TILT_PER_PX, TILT_MIN, TILT_MAX), dPhi = want - two.lastPhi;

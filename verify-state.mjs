@@ -156,4 +156,11 @@ assert.ok(!area.hidden(480,480));
     assert.deepEqual(moved.camera.offset, st.camera.offset);
   }
 }
+// 15) a large pinch ratio in one frame is applied in full (no per-frame zoom clamp loss after a frame hitch)
+{
+  const s = { ...makeInitialState({ dir: new Map(), leaves: [] }), viewport: { w: 390, h: 844 } };
+  const r0 = camDist(s.camera);
+  assert.ok(Math.abs(camDist(reduce(s, { type: 'camera.gesture', f: 0.25 }).state.camera) / r0 - 0.25) < 1e-9);
+  assert.ok(Math.abs(camDist(reduce(s, { type: 'camera.gesture', f: 4 }).state.camera) / r0 - 4) < 1e-9);
+}
 console.log('state-machine and boundary tests passed');
