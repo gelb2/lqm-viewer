@@ -15,16 +15,43 @@ const lin = h => { const v = [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) 
 const mul = (a, k) => a.map(x => x * k);
 const norm = a => { const l = Math.hypot(...a); return a.map(x => x / l); };
 
-const SUN_EL = 40 * Math.PI / 180, SUN_AZ = norm([-0.35, 0.94]);   // from the south-south-west (+z is south)
+// Two times of day. Dawn (the default) follows the original's region "dawn" profile: a low warm sun (#ffd19c), a sky
+// from #4f80bd to a pale warm horizon #dcd6cb, fog #b3c6d8 and cool air #8fa8cf, and three times the day's ground
+// mist lying low (its height 13 against the day's 22) and over the river. Here the sun stands 14 degrees up in the
+// east-south-east, where it is when Seoul goes to work, and the mist is a layer over the low ground (densest under
+// MIST_Y0, thinning by e every MIST_H metres up) that the hills and towers rise out of. ?time=day gives the day.
+const PROFILES = {
+  dawn: {
+    el: 14, az: [0.88, 0.47],                // from the east-south-east (+x east, +z south)
+    // misty air spreads the sky's light: more of it than the day's, and a softer sun, so sides away from the sun stay
+    // readable (there are no cast shadows to carry the contrast)
+    sun: ['#ffd19c', 9.0], hemiSky: ['#8fb0e8', 1.45], hemiGround: ['#a08a6c', 1.25], env: 0.6, fill: 0.06,
+    haze: '#b3c6d8', air: '#8fa8cf', hazeDensity: 0.00008, exposure: 1.12,
+    mist: 0.0007, mistY0: 35, mistH: 50, glow: 0.22,
+    skyZen: '#4f80bd', skyHor: '#dcd6cb', halo: '#ffd19c', cloudDark: '#8f93a8', cloud: [0.56, 0.84],
+  },
+  day: {
+    el: 40, az: [-0.35, 0.94],               // from the south-south-west
+    sun: ['#fff0da', 9], hemiSky: ['#9dc0f5', 1.1], hemiGround: ['#a3977f', 1.1], env: 0.5, fill: 0,
+    haze: '#a3bfdf', air: '#a3bfdf', hazeDensity: 0.00006, exposure: 1.05,
+    mist: 0.0, mistY0: 18, mistH: 42, glow: 0.10,
+    skyZen: '#3d78c0', skyHor: '#c4d6e6', halo: '#fff0d8', cloudDark: '#8a98ab', cloud: [0.50, 0.78],
+  },
+};
+export const TIME = /[?&]time=day\b/.test(globalThis.location?.search || '') ? 'day' : 'dawn';
+const P = PROFILES[TIME];
+const SUN_EL = P.el * Math.PI / 180, SUN_AZ = norm(P.az);
 export const LIGHT = {
   sunDir: norm([Math.cos(SUN_EL) * SUN_AZ[0], Math.sin(SUN_EL), Math.cos(SUN_EL) * SUN_AZ[1]]),
-  sun: mul(lin('#fff0da'), 9 / Math.PI),
-  hemiSky: mul(lin('#9dc0f5'), 1.1 / Math.PI), hemiGround: mul(lin('#a3977f'), 1.1 / Math.PI),
-  envSky: mul([0.22, 0.36, 0.58], 0.5), envGround: mul([0.30, 0.30, 0.26], 0.5),
+  sun: mul(lin(P.sun[0]), P.sun[1] / Math.PI),
+  hemiSky: mul(lin(P.hemiSky[0]), P.hemiSky[1] / Math.PI), hemiGround: mul(lin(P.hemiGround[0]), P.hemiGround[1] / Math.PI),
+  envSky: mul([0.22, 0.36, 0.58], P.env), envGround: mul([0.30, 0.30, 0.26], P.env),
+  fill: mul(lin(P.sun[0]), P.sun[1] / Math.PI * P.fill),   // sunlight the mist scatters from every side
   zenith: lin('#2f70b8'), horizon: lin('#b9d3e4'), low: lin('#d9dccf'), ground: lin('#6a6a5e'),
-  haze: lin('#a3bfdf'), hazeDensity: 0.00006, exposure: 1.05,
+  haze: lin(P.haze), air: lin(P.air), hazeDensity: P.hazeDensity, exposure: P.exposure,
+  mist: P.mist, mistY0: P.mistY0, mistH: P.mistH, glow: P.glow,
   // sky dome: zenith, the pale band at the horizon, the warm light scattered round the sun, cloud shadow side
-  skyZen: lin('#3d78c0'), skyHor: lin('#c4d6e6'), halo: lin('#fff0d8'), cloudDark: lin('#8a98ab'),
+  skyZen: lin(P.skyZen), skyHor: lin(P.skyHor), halo: lin(P.halo), cloudDark: lin(P.cloudDark), cloud: P.cloud,
 };
 // palette frame colours (textures.py DISTRICT_PALETTE order, then hanok)
 const FRAMES = ['#e6e3da', '#4b504e', '#dcd9cf', '#33393b', '#3c4244', '#2a3034', '#7d6a50', '#4c5c63', '#59646a', '#59605f', '#4d575b', '#555b58', '#4a3324'].map(lin);
@@ -62,6 +89,7 @@ const HEMI_SKY = ${w3(LIGHT.hemiSky)};
 const HEMI_GND = ${w3(LIGHT.hemiGround)};
 const ENV_SKY = ${w3(LIGHT.envSky)};
 const ENV_GND = ${w3(LIGHT.envGround)};
+const FILL = ${w3(LIGHT.fill)};
 const SKY_ZEN = ${w3(LIGHT.zenith)};
 const SKY_HOR = ${w3(LIGHT.horizon)};
 const SKY_LOW = ${w3(LIGHT.low)};
@@ -74,7 +102,7 @@ fn srgb2lin(c: vec3<f32>) -> vec3<f32> {
 }
 fn ambient(n: vec3<f32>) -> vec3<f32> {
   let k = n.y * 0.5 + 0.5;
-  return mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k);
+  return mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k) + FILL;
 }
 fn shade(alb: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
   return alb * (SUN_COL * max(dot(n, SUN_DIR), 0.0) + ambient(n));
@@ -92,14 +120,28 @@ const SKY_Z = ${w3(LIGHT.skyZen)};
 const SKY_H = ${w3(LIGHT.skyHor)};
 const HALO = ${w3(LIGHT.halo)};
 const CLOUD_DK = ${w3(LIGHT.cloudDark)};
+const AIR = ${w3(LIGHT.air)};
+const GLOW = ${LIGHT.glow.toFixed(4)};
+const MIST = ${LIGHT.mist.toFixed(6)};
+const MIST_Y0 = ${LIGHT.mistY0.toFixed(2)};
+const MIST_H = ${LIGHT.mistH.toFixed(2)};
 // the air: the colour distant things fade to, brighter and warmer towards the sun; the sky meets it at the horizon
 fn airCol(d: vec3<f32>) -> vec3<f32> {
   let mu = dot(normalize(vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(0.0, 1e-4, 0.0)), normalize(vec3<f32>(SUN_DIR.x, 0.0, SUN_DIR.z)));
-  return HAZE * (1.0 + 0.10 * mu) + HALO * 0.10 * pow(max(mu, 0.0), 6.0);
+  return mix(AIR, HAZE, 0.62 + 0.38 * mu) * (1.0 + 0.10 * mu) + HALO * GLOW * pow(max(mu, 0.0), 6.0);
+}
+// how much air and mist lie between the eye and w: the haze everywhere, and the mist over the low ground, integrated
+// along the ray through its exponential layer
+fn airDepth(w: vec3<f32>) -> f32 {
+  let v = w - G.camPos.xyz; let d = length(v);
+  let ec = exp(min(-(G.camPos.y - MIST_Y0) / MIST_H, 20.0)); let ew = exp(min(-(w.y - MIST_Y0) / MIST_H, 20.0));
+  let k = v.y / MIST_H;
+  let layer = select((ec - ew) / k, ec, abs(k) < 1e-3);
+  return d * HAZE_DENSITY / (1.0 + max(0.0, G.camPos.y - 900.0) / 3400.0) + MIST * d * layer;
 }
 fn skyDome(d: vec3<f32>) -> vec3<f32> {
   let y = max(d.y, 0.0); let mu = dot(d, SUN_DIR);
-  var c = mix(SKY_Z, SKY_H, exp(-y * 5.0)) * (1.0 + 0.08 * mu);
+  var c = mix(SKY_Z, SKY_H * mix(AIR / HAZE, vec3<f32>(1.0), 0.5 + 0.5 * mu), exp(-y * 5.0)) * (1.0 + 0.08 * mu);
   c = c + HALO * (0.10 * pow(max(mu, 0.0), 6.0) + 0.45 * pow(max(mu, 0.0), 90.0));
   c = mix(c, airCol(d), exp(-y * 28.0));
   return c;
@@ -116,7 +158,7 @@ fn clouds(d: vec3<f32>, cam: vec3<f32>, time: f32, oct: i32) -> vec4<f32> {
   if (t <= 0.0) { return vec4<f32>(0.0); }
   let p = (cam.xz + d.xz * t) / 2600.0 + vec2<f32>(time * 0.0016, time * 0.0007);
   let n = fbm(p, oct);
-  let cov = smoothstep(0.50, 0.78, n);
+  let cov = smoothstep(${LIGHT.cloud[0].toFixed(3)}, ${LIGHT.cloud[1].toFixed(3)}, n);
   if (cov <= 0.0) { return vec4<f32>(0.0); }
   let lit = clamp((n - fbm(p + SUN_DIR.xz * 0.06, oct)) * 7.0 + 0.55, 0.0, 1.0);
   let mu = max(dot(d, SUN_DIR), 0.0);
@@ -151,7 +193,7 @@ fn toneMap(c0: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(8) var boundarySampler: sampler;
 fn finish(rad: vec3<f32>, w: vec3<f32>, pix: vec2<f32>) -> vec4<f32> {
   let d = length(w - G.camPos.xyz);
-  let f = 1.0 - exp(-d * HAZE_DENSITY / (1.0 + max(0.0, G.camPos.y - 900.0) / 3400.0));
+  let f = 1.0 - exp(-airDepth(w));
   let edge = textureSampleLevel(boundary, boundarySampler, (w.xz - G.fog2.xy) * G.fog2.z, 0.0).r;
   let c = toneMap(mix(rad, airCol(w - G.camPos.xyz), mix(f, 1.0, smoothstep(0.0, 1.0, edge))));
   // a little ordered noise so 8-bit output does not band in the haze
@@ -315,6 +357,7 @@ const vec3 HEMI_SKY = ${g3(LIGHT.hemiSky)};
 const vec3 HEMI_GND = ${g3(LIGHT.hemiGround)};
 const vec3 ENV_SKY = ${g3(LIGHT.envSky)};
 const vec3 ENV_GND = ${g3(LIGHT.envGround)};
+const vec3 FILL = ${g3(LIGHT.fill)};
 const vec3 SKY_ZEN = ${g3(LIGHT.zenith)};
 const vec3 SKY_HOR = ${g3(LIGHT.horizon)};
 const vec3 SKY_LOW = ${g3(LIGHT.low)};
@@ -326,20 +369,32 @@ float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453
 float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y); }
 vec3 srgb2lin(vec3 c) { return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, vec3(lessThanEqual(c, vec3(0.04045)))); }
-vec3 ambient(vec3 n) { float k = n.y * 0.5 + 0.5; return mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k); }
+vec3 ambient(vec3 n) { float k = n.y * 0.5 + 0.5; return mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k) + FILL; }
 vec3 shade(vec3 alb, vec3 n) { return alb * (SUN_COL * max(dot(n, SUN_DIR), 0.0) + ambient(n)); }
 const vec3 SKY_Z = ${g3(LIGHT.skyZen)};
 const vec3 SKY_H = ${g3(LIGHT.skyHor)};
 const vec3 HALO = ${g3(LIGHT.halo)};
 const vec3 CLOUD_DK = ${g3(LIGHT.cloudDark)};
+const vec3 AIR = ${g3(LIGHT.air)};
+const float GLOW = ${LIGHT.glow.toFixed(4)};
+const float MIST = ${LIGHT.mist.toFixed(6)};
+const float MIST_Y0 = ${LIGHT.mistY0.toFixed(2)};
+const float MIST_H = ${LIGHT.mistH.toFixed(2)};
 // the air: the colour distant things fade to, brighter and warmer towards the sun; the sky meets it at the horizon
 vec3 airCol(vec3 d) {
   float mu = dot(normalize(vec3(d.x, 0.0, d.z) + vec3(0.0, 1e-4, 0.0)), normalize(vec3(SUN_DIR.x, 0.0, SUN_DIR.z)));
-  return HAZE * (1.0 + 0.10 * mu) + HALO * 0.10 * pow(max(mu, 0.0), 6.0);
+  return mix(AIR, HAZE, 0.62 + 0.38 * mu) * (1.0 + 0.10 * mu) + HALO * GLOW * pow(max(mu, 0.0), 6.0);
+}
+float airDepth(vec3 w) {
+  vec3 v = w - uCam.xyz; float d = length(v);
+  float ec = exp(min(-(uCam.y - MIST_Y0) / MIST_H, 20.0)), ew = exp(min(-(w.y - MIST_Y0) / MIST_H, 20.0));
+  float k = v.y / MIST_H;
+  float layer = abs(k) < 1e-3 ? ec : (ec - ew) / k;
+  return d * HAZE_DENSITY / (1.0 + max(0.0, uCam.y - 900.0) / 3400.0) + MIST * d * layer;
 }
 vec3 skyDome(vec3 d) {
   float y = max(d.y, 0.0); float mu = dot(d, SUN_DIR);
-  vec3 c = mix(SKY_Z, SKY_H, exp(-y * 5.0)) * (1.0 + 0.08 * mu);
+  vec3 c = mix(SKY_Z, SKY_H * mix(AIR / HAZE, vec3(1.0), 0.5 + 0.5 * mu), exp(-y * 5.0)) * (1.0 + 0.08 * mu);
   c = c + HALO * (0.10 * pow(max(mu, 0.0), 6.0) + 0.45 * pow(max(mu, 0.0), 90.0));
   c = mix(c, airCol(d), exp(-y * 28.0));
   return c;
@@ -356,7 +411,7 @@ vec4 clouds(vec3 d, vec3 cam, float time, int oct) {
   if (t <= 0.0) { return vec4(0.0); }
   vec2 p = (cam.xz + d.xz * t) / 2600.0 + vec2(time * 0.0016, time * 0.0007);
   float n = fbm(p, oct);
-  float cov = smoothstep(0.50, 0.78, n);
+  float cov = smoothstep(${LIGHT.cloud[0].toFixed(3)}, ${LIGHT.cloud[1].toFixed(3)}, n);
   if (cov <= 0.0) { return vec4(0.0); }
   float lit = clamp((n - fbm(p + SUN_DIR.xz * 0.06, oct)) * 7.0 + 0.55, 0.0, 1.0);
   float mu = max(dot(d, SUN_DIR), 0.0);
@@ -393,7 +448,7 @@ vec3 toneMap(vec3 c0) {
 uniform highp sampler2D uBoundary;
 vec4 finish(vec3 rad, vec3 w, vec2 pix) {
   float d = length(w - uCam.xyz);
-  float f = 1.0 - exp(-d * HAZE_DENSITY / (1.0 + max(0.0, uCam.y - 900.0) / 3400.0));
+  float f = 1.0 - exp(-airDepth(w));
   float edge = textureLod(uBoundary, (w.xz - uFog2.xy) * uFog2.z, 0.0).r;
   vec3 c = toneMap(mix(rad, airCol(w - uCam.xyz), mix(f, 1.0, smoothstep(0.0, 1.0, edge))));
   float n = fract(sin(dot(floor(pix), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;

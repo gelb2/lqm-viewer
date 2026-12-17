@@ -35,6 +35,7 @@ const ambient = (nx, ny, nz, out) => {
   out[0] = HG[0] + (HS[0] - HG[0]) * k + EG[0] + (ES[0] - EG[0]) * k;
   out[1] = HG[1] + (HS[1] - HG[1]) * k + EG[1] + (ES[1] - EG[1]) * k;
   out[2] = HG[2] + (HS[2] - HG[2]) * k + EG[2] + (ES[2] - EG[2]) * k;
+  for (let i = 0; i < 3; i++) out[i] += LIGHT.fill[i];   // the mist's scattered sunlight (shading.js ambient)
 };
 const encodeSRGB = c => { c = Math.min(1, Math.max(0, c)); return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055; };
 
