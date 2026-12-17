@@ -70,7 +70,8 @@ class MeshBuilder:
         x = np.concatenate(self.x); y = np.concatenate(self.y); z = np.concatenate(self.z); idx = np.concatenate(self.idx)
         n = len(x)
         pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
-        data = pos.tobytes() + idx.astype("<u2").tobytes()
+        fac = np.stack([np.zeros(n, dtype=np.uint16), np.zeros(n, dtype=np.uint16), np.zeros(n, dtype=np.uint16), np.full(n, 65535, dtype=np.uint16)], axis=1).astype("<u2")
+        data = np.concatenate([pos, fac], axis=1).astype("<u2").tobytes() + idx.astype("<u2").tobytes()
         self.chunks.append((1, self.pal, len(x), len(idx), data, self.scale))
         self._new()
     def finish(self):
@@ -131,7 +132,7 @@ class FacadeBuilder:
         n = len(x); zero = np.zeros(n, dtype=np.uint16)
         pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), zero], axis=1).astype("<u2")
         fac = np.stack([quant_lin(u), quant_lin(v), st, zero], axis=1).astype("<u2")
-        data = pos.tobytes() + fac.tobytes() + idx.astype("<u2").tobytes()
+        data = np.concatenate([pos, fac], axis=1).astype("<u2").tobytes() + idx.astype("<u2").tobytes()
         self.chunks.append((1, 0, n, len(idx), data, 0))
         self._new()
     def finish(self):

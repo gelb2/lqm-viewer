@@ -32,20 +32,73 @@ fn ditherDiscard(p: vec2<f32>, alpha: f32) {
   if (dth > alpha) { discard; }
 }`;
 const WGSL_BUILDING = WGSL_GLOBAL + `
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) h: f32 };
-@vertex fn vs(@location(0) q: vec4<f32>) -> VSOut {
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) h: f32, @location(2) fac: vec4<f32> };
+@vertex fn vs(@location(0) q: vec4<f32>, @location(1) fac: vec4<f32>) -> VSOut {
   var o: VSOut;
   let p = vec3<f32>(T.origin.x + q.x * T.origin.z, q.y * 1024.0, T.origin.y + q.z * T.origin.z);
-  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.h = p.y;
+  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.h = p.y; o.fac = fac;
   return o;
 }
 @fragment fn fs(i: VSOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
   var n = normalize(cross(dpdx(i.wpos), dpdy(i.wpos)));
   if (!ff) { n = -n; }
+  let fwU = fwidth(i.fac.x) * 3276.75;
+  let fwV = fwidth(i.fac.y) * 3276.75;
   ditherDiscard(i.pos.xy, T.origin.w);
-  let t = clamp(i.h / 70.0, 0.0, 1.0);
-  var base = mix(vec3<f32>(0.36, 0.41, 0.48), vec3<f32>(0.80, 0.86, 0.94), t);
-  if (n.y > 0.7) { base = base * 0.85; }
+  var walls = array<vec3<f32>, 8>(
+    vec3<f32>(0.78, 0.76, 0.71), vec3<f32>(0.68, 0.64, 0.59), vec3<f32>(0.74, 0.72, 0.67), vec3<f32>(0.62, 0.66, 0.69),
+    vec3<f32>(0.72, 0.68, 0.62), vec3<f32>(0.58, 0.61, 0.65), vec3<f32>(0.77, 0.75, 0.70), vec3<f32>(0.64, 0.58, 0.52));
+  var roofs = array<vec3<f32>, 8>(
+    vec3<f32>(0.42, 0.46, 0.48), vec3<f32>(0.45, 0.40, 0.38), vec3<f32>(0.40, 0.44, 0.46), vec3<f32>(0.38, 0.42, 0.44),
+    vec3<f32>(0.44, 0.40, 0.38), vec3<f32>(0.36, 0.40, 0.43), vec3<f32>(0.42, 0.45, 0.43), vec3<f32>(0.40, 0.36, 0.34));
+  let pidx = u32(floor(i.fac.z * 8.0)) % 8u;
+  var base = walls[pidx];
+  if (i.fac.w > 0.5) {
+    let th = clamp(i.h / 70.0, 0.0, 1.0);
+    base = mix(vec3<f32>(0.40, 0.44, 0.50), vec3<f32>(0.80, 0.85, 0.92), th);
+    if (n.y > 0.7) { base = base * 0.86; }
+  } else if (n.y > 0.7) {
+    base = roofs[pidx] * (0.90 + 0.20 * vnoise(i.wpos.xz * 0.30));
+  } else {
+    let u = i.fac.x * 3276.75;
+    let v = i.fac.y * 3276.75;
+    let style = i.fac.z;
+    let wall = walls[pidx];
+    let trim = wall * 0.78;
+    let glass = vec3<f32>(0.20, 0.27, 0.33);
+    let avg = mix(wall * 0.95, glass, 0.14);
+    let fadeLine = 1.0 - smoothstep(0.05, 0.16, max(fwU, fwV));
+    let fadeWin = 1.0 - smoothstep(0.055, 0.22, max(fwU / 2.35, fwV / 3.15));
+    var c = wall * (0.93 + 0.14 * vnoise(vec2<f32>(u * 0.5, v * 0.5)));
+    let pf = floor(style * 32.0); let pat = pf - 4.0 * floor(pf / 4.0);
+    var line = 0.0;
+    if (pat < 0.5) {
+      let row = floor(v / 0.8); let off = fract(row * 0.5);
+      if (fract((u + off) / 1.1) < 0.07 || fract(v / 0.8) < 0.09) { line = 1.0; }
+    } else if (pat < 1.5) {
+      if (fract(u / 1.6) < 0.05 || fract(v / 1.6) < 0.05) { line = 1.0; }
+    }
+    c = mix(c, trim, line * fadeLine);
+    var win = 0.0; var wcol = glass;
+    if (v < 3.6) {
+      let gx = fract(u / 3.4);
+      if (v > 0.45 && v < 2.95 && gx > 0.10 && gx < 0.90) {
+        win = 1.0; wcol = mix(glass, vec3<f32>(0.36, 0.42, 0.46), 0.2 + 0.35 * vnoise(vec2<f32>(u * 0.45, v * 0.45 + style * 13.0)));
+      } else if (v > 3.1 && v < 3.55) { c = mix(c, trim * 0.9, fadeLine); }
+    } else {
+      let fh = 3.15; let bay = 2.35;
+      let rowf = floor((v - 3.6) / fh);
+      let gy = fract((v - 3.6) / fh); let gx = fract(u / bay);
+      if (gy > 0.32 && gy < 0.76 && gx > 0.24 && gx < 0.76) {
+        win = 1.0;
+        let shade = 0.78 + 0.34 * hash21(vec2<f32>(floor(u / bay), rowf) + style * 17.0);
+        wcol = glass * shade + vec3<f32>(0.10, 0.13, 0.15) * fract(shade);
+      } else if (gy > 0.26 && gy < 0.82 && gx > 0.17 && gx < 0.83) { c = mix(c, trim, fadeLine); }
+      if (gy < 0.06) { c = mix(c, trim, fadeLine); }
+    }
+    c = mix(c, wcol, win * fadeWin);
+    base = mix(avg, c, fadeWin * 0.9 + 0.1);
+  }
   return vec4<f32>(applyFog(base * lit(n), i.wpos), 1.0);
 }`;
 const WGSL_COLORED = WGSL_GLOBAL + `
@@ -141,7 +194,7 @@ async function makeWGPU(device, stage) {
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' }, multisample: { count: 4 },
   });
-  const pBuilding = mk(WGSL_BUILDING, [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }] }]);
+  const pBuilding = mk(WGSL_BUILDING, [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }, { shaderLocation: 1, offset: 8, format: 'unorm16x4' }] }]);
   const pColored = mk(WGSL_COLORED, [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }] }, { arrayStride: 4, attributes: [{ shaderLocation: 1, offset: 0, format: 'unorm8x4' }] }]);
   const pTerrain = mk(WGSL_TERRAIN, [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }]);
   const vblInst = [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }, { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }];
@@ -188,7 +241,7 @@ async function makeWGPU(device, stage) {
     },
     buildBuilding(bytes, part) {
       const n = part.count, m = part.indexCount;
-      const vb = wbuf(bytes.subarray(0, n * 8), GPUBufferUsage.VERTEX), ib = wbuf(bytes.subarray(n * 8, n * 8 + m * 2), GPUBufferUsage.INDEX);
+      const vb = wbuf(bytes.subarray(0, n * 16), GPUBufferUsage.VERTEX), ib = wbuf(bytes.subarray(n * 16, n * 16 + m * 2), GPUBufferUsage.INDEX);
       return { type: 'building', vb, ib, indexCount: m, destroy() { vb.destroy(); ib.destroy(); } };
     },
     buildTrees(td, bytes) { const vb = wbuf(decodeInstances(td, bytes, true), GPUBufferUsage.VERTEX); return { type: 'tree', vb, count: bytes.byteLength >> 3, destroy() { vb.destroy(); } }; },
@@ -242,19 +295,67 @@ vec3 applyFog(vec3 c, vec3 w) { float d = length(w - uCam.xyz); return mix(c, uF
 `;
 const GL_B_VS = `#version 300 es
 precision highp float;
-layout(location=0) in vec4 aPos;
+layout(location=0) in vec4 aPos; layout(location=1) in vec4 aFac;
 uniform mat4 uVP; uniform vec4 uOrigin;
-out vec3 vW; out float vH;
-void main() { vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z); vW = p; vH = p.y; gl_Position = uVP * vec4(p, 1.0); }`;
+out vec3 vW; out float vH; out vec4 vFac;
+void main() { vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z); vW = p; vH = p.y; vFac = aFac; gl_Position = uVP * vec4(p, 1.0); }`;
 const GL_B_FS = GLS_PRE + `
-in vec3 vW; in float vH; out vec4 oC;
+in vec3 vW; in float vH; in vec4 vFac; out vec4 oC;
+const vec3 WALLS[8] = vec3[8](vec3(0.78,0.76,0.71), vec3(0.68,0.64,0.59), vec3(0.74,0.72,0.67), vec3(0.62,0.66,0.69), vec3(0.72,0.68,0.62), vec3(0.58,0.61,0.65), vec3(0.77,0.75,0.70), vec3(0.64,0.58,0.52));
+const vec3 ROOFS[8] = vec3[8](vec3(0.42,0.46,0.48), vec3(0.45,0.40,0.38), vec3(0.40,0.44,0.46), vec3(0.38,0.42,0.44), vec3(0.44,0.40,0.38), vec3(0.36,0.40,0.43), vec3(0.42,0.45,0.43), vec3(0.40,0.36,0.34));
 void main() {
   vec3 n = normalize(cross(dFdx(vW), dFdy(vW))); if (!gl_FrontFacing) n = -n;
+  float fwU = fwidth(vFac.x) * 3276.75; float fwV = fwidth(vFac.y) * 3276.75;
   float dth = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453);
   if (dth > uOrigin.w) discard;
-  float t = clamp(vH / 70.0, 0.0, 1.0);
-  vec3 base = mix(vec3(0.36, 0.41, 0.48), vec3(0.80, 0.86, 0.94), t);
-  if (n.y > 0.7) base *= 0.85;
+  int pidx = int(floor(vFac.z * 8.0)) % 8;
+  vec3 base = WALLS[pidx];
+  if (vFac.w > 0.5) {
+    float th = clamp(vH / 70.0, 0.0, 1.0);
+    base = mix(vec3(0.40, 0.44, 0.50), vec3(0.80, 0.85, 0.92), th);
+    if (n.y > 0.7) base *= 0.86;
+  } else if (n.y > 0.7) {
+    base = ROOFS[pidx] * (0.90 + 0.20 * vnoise(vW.xz * 0.30));
+  } else {
+    float u = vFac.x * 3276.75;
+    float v = vFac.y * 3276.75;
+    float style = vFac.z;
+    vec3 wall = WALLS[pidx];
+    vec3 trim = wall * 0.78;
+    vec3 glass = vec3(0.20, 0.27, 0.33);
+    vec3 avg = mix(wall * 0.95, glass, 0.14);
+    float fadeLine = 1.0 - smoothstep(0.05, 0.16, max(fwU, fwV));
+    float fadeWin = 1.0 - smoothstep(0.055, 0.22, max(fwU / 2.35, fwV / 3.15));
+    vec3 c = wall * (0.93 + 0.14 * vnoise(vec2(u * 0.5, v * 0.5)));
+    float pf = floor(style * 32.0); float pat = pf - 4.0 * floor(pf / 4.0);
+    float line = 0.0;
+    if (pat < 0.5) {
+      float row = floor(v / 0.8); float off = fract(row * 0.5);
+      if (fract((u + off) / 1.1) < 0.07 || fract(v / 0.8) < 0.09) line = 1.0;
+    } else if (pat < 1.5) {
+      if (fract(u / 1.6) < 0.05 || fract(v / 1.6) < 0.05) line = 1.0;
+    }
+    c = mix(c, trim, line * fadeLine);
+    float win = 0.0; vec3 wcol = glass;
+    if (v < 3.6) {
+      float gx = fract(u / 3.4);
+      if (v > 0.45 && v < 2.95 && gx > 0.10 && gx < 0.90) {
+        win = 1.0; wcol = mix(glass, vec3(0.36, 0.42, 0.46), 0.2 + 0.35 * vnoise(vec2(u * 0.45, v * 0.45 + style * 13.0)));
+      } else if (v > 3.1 && v < 3.55) c = mix(c, trim * 0.9, fadeLine);
+    } else {
+      float fh = 3.15; float bay = 2.35;
+      float rowf = floor((v - 3.6) / fh);
+      float gy = fract((v - 3.6) / fh); float gx = fract(u / bay);
+      if (gy > 0.32 && gy < 0.76 && gx > 0.24 && gx < 0.76) {
+        win = 1.0;
+        float shade = 0.78 + 0.34 * hash21(vec2(floor(u / bay), rowf) + style * 17.0);
+        wcol = glass * shade + vec3(0.10, 0.13, 0.15) * fract(shade);
+      } else if (gy > 0.26 && gy < 0.82 && gx > 0.17 && gx < 0.83) { c = mix(c, trim, fadeLine); }
+      if (gy < 0.06) { c = mix(c, trim, fadeLine); }
+    }
+    c = mix(c, wcol, win * fadeWin);
+    base = mix(avg, c, fadeWin * 0.9 + 0.1);
+  }
   oC = vec4(applyFog(base * lit(n), vW), 1.0);
 }`;
 const GL_C_VS = `#version 300 es
@@ -392,11 +493,12 @@ function makeWGL(stage) {
     buildBuilding(bytes, part) {
       const n = part.count, m = part.indexCount;
       const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
-      const vb = buf(gl.ARRAY_BUFFER, new Uint8Array(bytes.buffer, bytes.byteOffset, n * 8));
-      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.UNSIGNED_SHORT, true, 8, 0);
-      const ib = buf(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(bytes.buffer, bytes.byteOffset + n * 8, m * 2));
+      const vb = buf(gl.ARRAY_BUFFER, new Uint8Array(bytes.buffer, bytes.byteOffset, n * 16));
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.UNSIGNED_SHORT, true, 16, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_SHORT, true, 16, 8);
+      const ib = buf(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(bytes.buffer, bytes.byteOffset + n * 16, m * 2));
       gl.bindVertexArray(null); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
-      return { type: 'building', vao, vb, ib, indexCount: m, destroy() { gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } };
+      return { type: 'building', vao, vb, ib, indexCount: m, count: n, destroy() { gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } };
     },
     buildTrees(td, bytes) { const inst = decodeInstances(td, bytes, true); const { vao, ib } = instVao(coneBuf, inst); return { type: 'tree', vao, ib, count: bytes.byteLength >> 3, destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
     buildPoints(td, bytes) { const inst = decodeInstances(td, bytes, false); const { vao, ib } = instVao(octaBuf, inst); return { type: 'point', vao, ib, count: bytes.byteLength >> 3, destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
