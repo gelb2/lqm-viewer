@@ -421,3 +421,97 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, 
   return mix(rad * ao, farRad, fade);
 }
 `;
+
+// ---------------------------------------------------------------- water
+// A river seen from above is mostly a mirror: dark green-grey body colour straight down, sky towards the horizon,
+// the far bank as a dark uneven band just above it. Seven wave trains in a spread of directions, their crests bent
+// by a slow domain warp, so no pattern repeats; each train fades out once it is smaller than a pixel and its slope
+// spread goes into the roughness of the sun glint instead. A large, slowly drifting wind field makes calm slicks
+// and gusty patches, which is what keeps a wide river from reading as one flat sheet.
+const WAVES = [[16.0, 0.022, 0.15], [9.1, 0.024, -0.55], [5.3, 0.024, 0.9], [3.1, 0.022, -1.2], [1.7, 0.020, 0.4], [0.95, 0.018, -0.8], [0.52, 0.015, 1.6]];
+const WIND = [0.8, 0.6];
+const wv = (a, t) => `vec3${t}(${a.map(v => v.toFixed(4)).join(', ')})`;
+export const WGSL_WATER = `
+const WIND = vec2<f32>(${WIND.join(', ')});
+fn waterWaves(p0: vec2<f32>, tm: f32, fwl: f32) -> vec3<f32> {
+  let p = p0 + vec2<f32>(vnoise(p0 * 0.043), vnoise(p0 * 0.043 + vec2<f32>(31.0, 7.0))) * 6.0;
+  var W = array<vec3<f32>, 7>(${WAVES.map(w => wv(w, '<f32>')).join(', ')});
+  var sl = vec2<f32>(0.0); var lost = 0.0;
+  for (var k = 0; k < 7; k++) {
+    let w = W[k];
+    let d = vec2<f32>(WIND.x * cos(w.z) - WIND.y * sin(w.z), WIND.x * sin(w.z) + WIND.y * cos(w.z));
+    let kk = 6.2831853 / w.x;
+    let ph = dot(d, p) * kk - tm * sqrt(9.81 * kk) + f32(k) * 1.7;
+    let keep = 1.0 - smoothstep(w.x * 0.08, w.x * 0.35, fwl);
+    sl = sl + d * (w.y * cos(ph) * keep);
+    lost = lost + w.y * w.y * 0.5 * (1.0 - keep * keep);
+  }
+  return vec3<f32>(sl, lost);
+}
+fn waterRad(alb: vec3<f32>, p: vec2<f32>, rel: vec3<f32>, fwl: f32, tm: f32) -> vec3<f32> {
+  let wv = waterWaves(p, tm, fwl);
+  let q = vec2<f32>(dot(p, WIND), dot(p, vec2<f32>(-WIND.y, WIND.x)));
+  let gust = vnoise(vec2<f32>(q.x * 0.0022 + tm * 0.004, q.y * 0.009)) * 0.65 + vnoise(p * 0.011) * 0.35;
+  let wind = mix(0.3, 1.4, smoothstep(0.25, 0.75, gust));
+  let slope = wv.xy * wind;
+  let rough = sqrt(wv.z) * wind;
+  let n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
+  let V = normalize(-rel);
+  var R = reflect(-V, n); R.y = abs(R.y);
+  let cv = max(dot(n, V), 0.0);
+  let F = 0.02 + 0.98 * pow(1.0 - cv, 5.0);
+  let az = atan2(R.z, R.x);
+  let bank = 0.016 + 0.028 * vnoise(vec2<f32>(az * 9.0, 2.0)) + 0.016 * vnoise(vec2<f32>(az * 37.0, 5.0));
+  var env = mix(SKY_HOR, SKY_ZEN, pow(R.y, 0.7)) + SUN_COL * 0.05 * pow(max(dot(R, SUN_DIR), 0.0), 12.0);
+  env = mix(mix(SKY_GRD, SKY_HOR, 0.35) * 0.5, env, smoothstep(bank * 0.5, bank + 0.01 + rough * 0.5, R.y));
+  let body = alb * ((HEMI_SKY + ENV_SKY) * 0.6 + SUN_COL * 0.10);
+  let H = normalize(V + SUN_DIR);
+  let a2 = 0.02 + rough * rough * 2.5;
+  let nh = max(dot(n, H), 0.0);
+  let dd = nh * nh * (a2 - 1.0) + 1.0;
+  let Fs = 0.02 + 0.98 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
+  let spec = SUN_COL * (a2 / (3.14159 * dd * dd)) * Fs * 0.10 / max(cv, 0.25);
+  return body * (1.0 - F) + env * F + spec;
+}`;
+export const GLSL_WATER = `
+const vec2 WIND = vec2(${WIND.join(', ')});
+const vec3 WAVES[7] = vec3[7](${WAVES.map(w => wv(w, '')).join(', ')});
+vec3 waterWaves(vec2 p0, float tm, float fwl) {
+  vec2 p = p0 + vec2(vnoise(p0 * 0.043), vnoise(p0 * 0.043 + vec2(31.0, 7.0))) * 6.0;
+  vec2 sl = vec2(0.0); float lost = 0.0;
+  for (int k = 0; k < 7; k++) {
+    vec3 w = WAVES[k];
+    vec2 d = vec2(WIND.x * cos(w.z) - WIND.y * sin(w.z), WIND.x * sin(w.z) + WIND.y * cos(w.z));
+    float kk = 6.2831853 / w.x;
+    float ph = dot(d, p) * kk - tm * sqrt(9.81 * kk) + float(k) * 1.7;
+    float keep = 1.0 - smoothstep(w.x * 0.08, w.x * 0.35, fwl);
+    sl += d * (w.y * cos(ph) * keep);
+    lost += w.y * w.y * 0.5 * (1.0 - keep * keep);
+  }
+  return vec3(sl, lost);
+}
+vec3 waterRad(vec3 alb, vec2 p, vec3 rel, float fwl, float tm) {
+  vec3 wv = waterWaves(p, tm, fwl);
+  vec2 q = vec2(dot(p, WIND), dot(p, vec2(-WIND.y, WIND.x)));
+  float gust = vnoise(vec2(q.x * 0.0022 + tm * 0.004, q.y * 0.009)) * 0.65 + vnoise(p * 0.011) * 0.35;
+  float wind = mix(0.3, 1.4, smoothstep(0.25, 0.75, gust));
+  vec2 slope = wv.xy * wind;
+  float rough = sqrt(wv.z) * wind;
+  vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
+  vec3 V = normalize(-rel);
+  vec3 R = reflect(-V, n); R.y = abs(R.y);
+  float cv = max(dot(n, V), 0.0);
+  float F = 0.02 + 0.98 * pow(1.0 - cv, 5.0);
+  float az = atan(R.z, R.x);
+  float bank = 0.016 + 0.028 * vnoise(vec2(az * 9.0, 2.0)) + 0.016 * vnoise(vec2(az * 37.0, 5.0));
+  vec3 env = mix(SKY_HOR, SKY_ZEN, pow(R.y, 0.7)) + SUN_COL * 0.05 * pow(max(dot(R, SUN_DIR), 0.0), 12.0);
+  env = mix(mix(SKY_GRD, SKY_HOR, 0.35) * 0.5, env, smoothstep(bank * 0.5, bank + 0.01 + rough * 0.5, R.y));
+  vec3 body = alb * ((HEMI_SKY + ENV_SKY) * 0.6 + SUN_COL * 0.10);
+  vec3 H = normalize(V + SUN_DIR);
+  float a2 = 0.02 + rough * rough * 2.5;
+  float nh = max(dot(n, H), 0.0);
+  float dd = nh * nh * (a2 - 1.0) + 1.0;
+  float Fs = 0.02 + 0.98 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
+  vec3 spec = SUN_COL * (a2 / (3.14159 * dd * dd)) * Fs * 0.10 / max(cv, 0.25);
+  return body * (1.0 - F) + env * F + spec;
+}`;

@@ -1,7 +1,7 @@
 // Rendering backends: WebGPU/WGSL (primary) and WebGL2/GLSL ES 3.00 (automatic fallback).
 import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances, staticCone, staticOcta } from './pack.js';
-import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, GLSL_LIGHT, GLSL_FACADE, CLEAR } from './shading.js';
+import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, CLEAR } from './shading.js';
 const CONE_V = staticCone(), OCTA_V = staticOcta();
 // ======================================================================
 // WebGPU / WGSL backend
@@ -63,7 +63,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   else { rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V); }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
-const WGSL_COLORED = WGSL_GLOBAL + `
+const WGSL_COLORED = WGSL_GLOBAL + WGSL_WATER + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec4<f32>, @location(2) rel: vec3<f32> };
 @vertex fn vs(@location(0) q: vec4<f32>, @location(1) col: vec4<f32>) -> VSOut {
   var o: VSOut;
@@ -73,6 +73,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
   let n = faceCamRel(normalize(cross(dpdx(i.rel), dpdy(i.rel))), i.rel);
+  let fw2 = fwidth(i.wpos.xz);
   ditherDiscard(i.pos.xy, T.origin.w);
   var alb = srgb2lin(i.col.rgb);
   let mat = floor(i.col.a * 255.0 + 0.5);
@@ -80,17 +81,15 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let g = vnoise(i.wpos.xz * 0.35) * 0.6 + vnoise(i.wpos.xz * 1.3) * 0.4;
     alb = mix(vec3<f32>(dot(alb, vec3<f32>(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g);
   } else if (mat > 1.5 && mat < 2.5) {
-    let tm = G.sun.w;
-    let rip = vec2<f32>(sin(i.wpos.x * 0.35 + tm * 1.3) * 0.5 + vnoise(i.wpos.xz * 0.6 + vec2<f32>(tm * 0.4, 0.0)) - 0.5,
-                        sin(i.wpos.z * 0.29 - tm * 1.1) * 0.5 + vnoise(i.wpos.zx * 0.7 - vec2<f32>(tm * 0.3, 0.0)) - 0.5) * 0.05;
-    let nw = normalize(vec3<f32>(rip.x, 1.0, rip.y));
-    let V = normalize(-i.rel);
-    let R = reflect(-V, nw);
-    let F = 0.02 + 0.98 * pow(1.0 - max(dot(nw, V), 0.0), 5.0);
-    let rad = alb * ambient(nw) * 0.7 * (1.0 - F) + skyRad(R) * F + SUN_COL * 0.6 * pow(max(dot(R, SUN_DIR), 0.0), 400.0);
-    return finish(rad, i.wpos, i.pos.xy);
+    return finish(waterRad(alb, i.wpos.xz, i.rel, max(fw2.x, fw2.y), G.sun.w), i.wpos, i.pos.xy);
   } else if (mat > 2.5 && mat < 4.5) {
     alb = alb * (0.86 + 0.24 * vnoise(i.wpos.xz * 1.8)) * (0.94 + 0.12 * vnoise(i.wpos.xz * 0.07));
+  } else if (mat > 5.5 && mat < 6.5) {
+    // concrete: weathering in vertical runs, slightly darker low down
+    alb = alb * (0.84 + 0.24 * vnoise(i.wpos.xz * 0.9 + vec2<f32>(0.0, i.wpos.y * 0.15))) * (0.9 + 0.1 * vnoise(i.wpos.xz * 0.05));
+  } else if (mat > 6.5 && mat < 7.5) {
+    let R = reflect(normalize(i.rel), n);
+    return finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
   }
   return finish(shade(alb, n), i.wpos, i.pos.xy);
 }`;
@@ -318,23 +317,21 @@ layout(location=0) in vec4 aPos; layout(location=1) in vec4 aCol;
 uniform mat4 uVP; uniform vec4 uOrigin; uniform vec4 uCam;
 out vec3 vW; out vec4 vCol; out vec3 vRel;
 void main() { vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z); vW = p; vCol = aCol; vRel = p - uCam.xyz; gl_Position = uVP * vec4(p, 1.0); }`;
-const GL_C_FS = GLS_PRE + `
+const GL_C_FS = GLS_PRE + GLSL_WATER + `
 in vec3 vW; in vec4 vCol; in vec3 vRel; out vec4 oC;
 void main() {
   vec3 n = faceCamRel(normalize(cross(dFdx(vRel), dFdy(vRel))), vRel);
+  vec2 fw2 = fwidth(vW.xz);
   vec3 alb = srgb2lin(vCol.rgb); float mat = floor(vCol.a * 255.0 + 0.5);
   if (mat > 0.5 && mat < 1.5) { float g = vnoise(vW.xz * 0.35) * 0.6 + vnoise(vW.xz * 1.3) * 0.4; alb = mix(vec3(dot(alb, vec3(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g); }
   else if (mat > 1.5 && mat < 2.5) {
-    float tm = uSun.w;
-    vec2 rip = vec2(sin(vW.x * 0.35 + tm * 1.3) * 0.5 + vnoise(vW.xz * 0.6 + vec2(tm * 0.4, 0.0)) - 0.5,
-                    sin(vW.z * 0.29 - tm * 1.1) * 0.5 + vnoise(vW.zx * 0.7 - vec2(tm * 0.3, 0.0)) - 0.5) * 0.05;
-    vec3 nw = normalize(vec3(rip.x, 1.0, rip.y));
-    vec3 V = normalize(-vRel);
-    vec3 R = reflect(-V, nw);
-    float F = 0.02 + 0.98 * pow(1.0 - max(dot(nw, V), 0.0), 5.0);
-    vec3 rad = alb * ambient(nw) * 0.7 * (1.0 - F) + skyRad(R) * F + SUN_COL * 0.6 * pow(max(dot(R, SUN_DIR), 0.0), 400.0);
-    oC = finish(rad, vW, gl_FragCoord.xy); return;
+    oC = finish(waterRad(alb, vW.xz, vRel, max(fw2.x, fw2.y), uSun.w), vW, gl_FragCoord.xy); return;
   } else if (mat > 2.5 && mat < 4.5) { alb *= (0.86 + 0.24 * vnoise(vW.xz * 1.8)) * (0.94 + 0.12 * vnoise(vW.xz * 0.07)); }
+  else if (mat > 5.5 && mat < 6.5) { alb *= (0.84 + 0.24 * vnoise(vW.xz * 0.9 + vec2(0.0, vW.y * 0.15))) * (0.9 + 0.1 * vnoise(vW.xz * 0.05)); }
+  else if (mat > 6.5 && mat < 7.5) {
+    vec3 R = reflect(normalize(vRel), n);
+    oC = finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), vW, gl_FragCoord.xy); return;
+  }
   oC = finish(shade(alb, n), vW, gl_FragCoord.xy);
 }`;
 const GL_T_VS = `#version 300 es

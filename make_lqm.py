@@ -456,6 +456,7 @@ def building_mesh_near(items, terrain):
     PARTY_STATS[0] += stats["edges"]; PARTY_STATS[1] += stats["party"]
     return fb.finish()
 PARTY_STATS = [0, 0]
+GROUND_STATS = []
 
 def build_grounds(d, terrain):
     cm = ColoredMesh()
@@ -467,18 +468,376 @@ def build_grounds(d, terrain):
                 cm.poly(rings, off, terrain, col, mat)
     surf = d.get("surface") or {}
     poly(surf.get("green") or [], 0.35, (0.30, 0.41, 0.22), 1)        # grass / park
-    poly(surf.get("water") or [], 0.45, (0.16, 0.33, 0.36), 2)       # water
-    poly(surf.get("riverZone") or [], 0.32, (0.16, 0.33, 0.36), 2)
+    bodies = build_water(cm, surf.get("water") or [], terrain)
     mob = d.get("mobility") or {}
-    for k in ("roads", "bikePaths", "bridges"): poly(mob.get(k) or [], 0.62, (0.36, 0.37, 0.38), 3)   # asphalt
+    for k in ("roads", "bikePaths"): poly(mob.get(k) or [], 0.62, (0.36, 0.37, 0.38), 3)   # asphalt
+    build_bridges(cm, mob.get("bridges") or [], terrain, bodies)
     st = d.get("street") or {}
     poly(st.get("roadSurfaces") or [], 0.85, (0.56, 0.54, 0.50), 4)   # paved area
     poly(st.get("crosswalks") or [], 1.05, (0.86, 0.86, 0.84), 5)     # paint
     poly(st.get("humps") or [], 1.20, (0.88, 0.66, 0.22), 5)
     poly(st.get("parkingLots") or [], 0.85, (0.44, 0.45, 0.46), 4)
     if cm.n == 0: return []
+    GROUND_STATS.append(cm.n)
     # chunk if > 65535 verts (rare)
     return [pack_colored(cm, 5)]
+
+# ---------------------------------------------------------------- water and bridges
+TILE_HALF = 480.0
+WATER_COL = (0.42, 0.50, 0.44)        # Han River body colour: green-grey, not pool blue
+BANK_COL = (0.55, 0.53, 0.49)         # stone and concrete revetment
+CONCRETE = (0.62, 0.61, 0.58); CONCRETE_DK = (0.47, 0.46, 0.44); DECK_COL = (0.30, 0.31, 0.32)
+STEEL_GREY = (0.40, 0.42, 0.44); LAMP_GREY = (0.62, 0.63, 0.64); ARCH_RED = (0.62, 0.10, 0.08); LANE_W = (0.84, 0.84, 0.80); LANE_Y = (0.86, 0.66, 0.16)
+M_GRASS, M_WATER, M_ASPHALT, M_PAVED, M_PAINT, M_CONCRETE, M_STEEL = 1, 2, 3, 4, 5, 6, 7
+
+def clip_square(ring, h=TILE_HALF):
+    """Sutherland-Hodgman clip of a ring to the tile square. Returns the ring and, per edge, whether it lies on the cut."""
+    pts = list(ring)
+    for axis, sign in ((0, 1), (0, -1), (1, 1), (1, -1)):
+        if not pts: break
+        out = []
+        inside = lambda p: p[axis] * sign <= h
+        for i in range(len(pts)):
+            a, b = pts[i - 1], pts[i]
+            ia, ib = inside(a), inside(b)
+            if ia != ib:
+                t = (h * sign - a[axis]) / (b[axis] - a[axis])
+                q = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                q = tuple(sign * h if k == axis else q[k] for k in (0, 1))
+                out.append(q)
+            if ib: out.append(b)
+        pts = out
+    # drop repeats
+    res = []
+    for p in pts:
+        if not res or abs(p[0] - res[-1][0]) > 1e-6 or abs(p[1] - res[-1][1]) > 1e-6: res.append(p)
+    if len(res) > 1 and abs(res[0][0] - res[-1][0]) < 1e-6 and abs(res[0][1] - res[-1][1]) < 1e-6: res.pop()
+    on_cut = []
+    for i in range(len(res)):
+        a, b = res[i], res[(i + 1) % len(res)]
+        on_cut.append(any(abs(a[k]) >= h - 1e-6 and abs(b[k]) >= h - 1e-6 and abs(a[k] - b[k]) < 1e-6 for k in (0, 1)))
+    return res, on_cut
+
+def ring_signed_area(r):
+    return 0.5 * sum(r[i - 1][0] * r[i][1] - r[i][0] * r[i - 1][1] for i in range(len(r)))
+
+class WaterBody:
+    def __init__(self, ring, holes, level):
+        self.level = level
+        self.paths = [MPath(np.asarray(ring + [ring[0]]))] + [MPath(np.asarray(h + [h[0]])) for h in holes]
+        xs = [p[0] for p in ring]; zs = [p[1] for p in ring]; self.bb = (min(xs), max(xs), min(zs), max(zs))
+    def contains(self, pts):
+        pts = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+        inside = self.paths[0].contains_points(pts)
+        for h in self.paths[1:]: inside &= ~h.contains_points(pts)
+        return inside
+
+def water_at(bodies, pts):
+    """Water level under each point, or nan where it is dry."""
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 2); lv = np.full(len(pts), np.nan)
+    for b in bodies:
+        hit = b.contains(pts) & np.isnan(lv)
+        lv[hit] = b.level
+    return lv
+
+def build_water(cm, items, terrain):
+    """Water lies level, at the low ground under it: a river does not drape over the bed like a cloth. A stream whose
+    bed falls more than a couple of metres along its course keeps following the ground. Every shore gets a strip of
+    stone revetment, so the water meets the bank at an edge instead of a colour change."""
+    bodies = []
+    for it in items:
+        r = it.get("ring")
+        if not r: continue
+        ring = clean_ring(r)
+        if len(ring) < 3: continue
+        holes = [clean_ring(h) for h in (it.get("holes") or []) if h and len(h) >= 4]
+        body = WaterBody(ring, holes, 0.0)
+        x0, x1, z0, z1 = body.bb
+        step = max(6.0, min(x1 - x0, z1 - z0) / 12.0)
+        gx, gz = np.meshgrid(np.arange(x0, x1 + step, step), np.arange(z0, z1 + step, step))
+        g = np.stack([gx.ravel(), gz.ravel()], axis=1); g = g[body.contains(g)]
+        samples = np.concatenate([terrain.at(g[:, 0], g[:, 1]) if len(g) else np.zeros(0), terrain.at([p[0] for p in ring], [p[1] for p in ring])])
+        lo, hi = float(np.percentile(samples, 8)), float(np.percentile(samples, 60))
+        level_flat = hi - lo < 2.5
+        body.level = lo + 0.35 if level_flat else float(np.median(samples)) + 0.35
+        bodies.append(body)
+        cr, cut = clip_square(ring)
+        if len(cr) < 3: continue
+        chs = [c for c in (clip_square(h)[0] for h in holes) if len(c) >= 3]
+        if level_flat:
+            cm.flat([cr] + chs, body.level, WATER_COL, M_WATER)
+        else:
+            cm.poly([cr] + chs, 0.35, terrain, WATER_COL, M_WATER)
+        # revetment: a 2.6 m strip rising from the waterline onto the bank, outward from every shore edge
+        for rr, cc in [(cr, cut)] + [(c, [False] * len(c)) for c in chs]:
+            outward = 1.0 if ring_signed_area(rr) > 0 else -1.0
+            if rr is not cr: outward = -outward
+            m = len(rr)
+            for k in range(m):
+                if cc[k]: continue
+                (ax, az), (bx, bz) = rr[k], rr[(k + 1) % m]
+                L = math.hypot(bx - ax, bz - az)
+                if L < 0.3: continue
+                nx, nz = (bz - az) / L * outward * 2.6, -(bx - ax) / L * outward * 2.6
+                wa = body.level if level_flat else float(terrain.at(ax, az)) + 0.35
+                wb = body.level if level_flat else float(terrain.at(bx, bz)) + 0.35
+                ta = max(float(terrain.at(ax + nx, az + nz)) + 0.5, wa + 0.6); tb = max(float(terrain.at(bx + nx, bz + nz)) + 0.5, wb + 0.6)
+                cm.quad3((ax, wa - 0.6, az), (bx, wb - 0.6, bz), (bx + nx, tb, bz + nz), (ax + nx, ta, az + nz), BANK_COL, M_CONCRETE)
+    return bodies
+
+def bridge_axis(ring):
+    pts = np.asarray(ring, dtype=np.float64); c = pts.mean(axis=0)
+    w, v = np.linalg.eigh(np.cov((pts - c).T))
+    ax = v[:, int(np.argmax(w))]
+    t = (pts - c) @ ax
+    return c, ax, float(t.min()), float(t.max())
+
+def cross_sections(ring, c, ax, s):
+    """The spans of deck across the axis at distance s along it: [(t0, t1), ...] measured along the normal."""
+    nx, nz = -ax[1], ax[0]; px, pz = c[0] + ax[0] * s, c[1] + ax[1] * s
+    hits = []
+    m = len(ring)
+    for k in range(m):
+        (ax0, az0), (bx0, bz0) = ring[k], ring[(k + 1) % m]
+        # solve p + t*n = a + u*(b-a)
+        dx, dz = bx0 - ax0, bz0 - az0
+        den = nx * dz - nz * dx
+        if abs(den) < 1e-9: continue
+        ex, ez = ax0 - px, az0 - pz
+        t = (ex * dz - ez * dx) / den; u = (ex * nz - ez * nx) / den
+        if 0.0 <= u < 1.0: hits.append(t)
+    hits.sort()
+    return [(hits[i], hits[i + 1]) for i in range(0, len(hits) - 1, 2)]
+
+ARCHES = {"서강대교": dict(span=150.0, rise=27.0, col=ARCH_RED)}
+ARCH_SITES = {}     # name -> (centre x, z, axis) in world metres, found once over the whole river
+CUR_ORIGIN = [0.0, 0.0]
+
+def find_arch_sites(dirs):
+    """An arch spans the middle of the widest stretch of water its bridge crosses. Each tile only holds a piece of
+    the bridge and of the river, so the spot is found once from all of them, and every tile then agrees on it."""
+    pieces = {n: [] for n in ARCHES}; waters = []
+    for td in dirs:
+        tx, tz = [int(x) for x in td.split("_")]; ox, oz = tx * 960 + 480, tz * 960 + 480
+        p = os.path.join(SRC, td); layers = {}
+        for f in os.listdir(p):
+            k = f.split("-")[0]
+            if k in ("mobility", "surface") and f.endswith(".json.gz"): layers[k] = json.load(gzip.open(os.path.join(p, f)))["data"]
+        for b in (layers.get("mobility") or {}).get("bridges") or []:
+            if b.get("name") in pieces and b.get("ring"): pieces[b["name"]].append([(x + ox, z + oz) for x, z in clean_ring(b["ring"])])
+        for w in (layers.get("surface") or {}).get("water") or []:
+            if w.get("ring"):
+                waters.append(WaterBody([(x + ox, z + oz) for x, z in clean_ring(w["ring"])], [[(x + ox, z + oz) for x, z in clean_ring(h)] for h in (w.get("holes") or []) if h and len(h) >= 4], 0.0))
+    for name, rings in pieces.items():
+        if not rings: continue
+        c, ax, smin, smax = bridge_axis([p for r in rings for p in r])
+        ss = np.arange(smin, smax, 1.0)
+        pts = np.stack([c[0] + ax[0] * ss, c[1] + ax[1] * ss], axis=1)
+        wet = ~np.isnan(water_at(waters, pts))
+        best = (0, 0); i = 0
+        while i < len(ss):
+            if wet[i]:
+                j = i
+                while j < len(ss) and wet[j]: j += 1
+                if j - i > best[1] - best[0]: best = (i, j)
+                i = j
+            else: i += 1
+        if best[1] - best[0] < ARCHES[name]["span"]: continue
+        sc = (ss[best[0]] + ss[best[1] - 1]) / 2
+        ARCH_SITES[name] = (float(c[0] + ax[0] * sc), float(c[1] + ax[1] * sc), ax)
+        print("arch", name, "at", round(ARCH_SITES[name][0]), round(ARCH_SITES[name][1]), "water run", best[1] - best[0], "m")
+
+def build_bridges(cm, items, terrain, bodies):
+    """Bridge decks stand at their recorded deck height on piers, with a girder, crash barriers, a hand rail and
+    lamps, rather than lying painted on the river. Several records describe one bridge (the outline of each
+    carriageway and of both together): only the largest of overlapping outlines is built."""
+    decks = []
+    for it in items:
+        r = it.get("ring"); y = it.get("deckY")
+        if not r or y is None: continue
+        ring = clean_ring(r)
+        if len(ring) < 3: continue
+        area = abs(ring_signed_area(ring))
+        if area < 4.0: continue
+        xs = [p[0] for p in ring]; zs = [p[1] for p in ring]
+        decks.append(dict(it=it, ring=ring, y=float(y), area=area, bb=(min(xs), max(xs), min(zs), max(zs)), path=MPath(np.asarray(ring + [ring[0]]))))
+    decks.sort(key=lambda d: -d["area"])
+    kept = []
+    for d in decks:
+        dup = False
+        for k in kept:
+            if abs(k["y"] - d["y"]) > 1.5: continue
+            b = d["bb"]; kb = k["bb"]
+            if b[1] < kb[0] or b[0] > kb[1] or b[3] < kb[2] or b[2] > kb[3]: continue
+            inside = k["path"].contains_points(np.asarray(d["ring"])).mean()
+            if inside > 0.7: dup = True; break
+        if not dup: kept.append(d)
+    for d in kept:
+        it = d["it"]; ring = d["ring"]; y = d["y"]
+        width = float(it.get("widthM") or 8.0)
+        road = width >= (8.0 if it.get("source") == "bridges" else 6.0) or it.get("role") == "trunk"
+        c, ax, smin, smax = bridge_axis(ring)
+        length = smax - smin
+        big = road and length > 250.0
+        thick = 2.6 if big else (1.6 if road and length > 60.0 else 0.8)
+        under = y - thick
+        cr, cut = clip_square(ring)
+        if len(cr) >= 3:
+            cm.flat([cr], y, DECK_COL if road else (0.50, 0.49, 0.46), M_ASPHALT if road else M_PAVED)
+            cm.flat([cr], under, CONCRETE_DK, M_CONCRETE)
+            m = len(cr)
+            for k in range(m):
+                if cut[k]: continue
+                (x0, z0), (x1, z1) = cr[k], cr[(k + 1) % m]
+                L = math.hypot(x1 - x0, z1 - z0)
+                if L < 0.05: continue
+                # girder face
+                cm.quad3((x0, under, z0), (x1, under, z1), (x1, y, z1), (x0, y, z0), CONCRETE if big else CONCRETE_DK, M_CONCRETE)
+                # barrier and rail only along the sides, not across the ends where the road runs on
+                along = abs(((x1 - x0) * ax[0] + (z1 - z0) * ax[1]) / L)
+                if along < 0.6 and L < width * 1.5: continue
+                if road:
+                    cm.quad3((x0, y, z0), (x1, y, z1), (x1, y + 0.95, z1), (x0, y + 0.95, z0), CONCRETE, M_CONCRETE)
+                    cm.beam((x0, y + 1.25, z0), (x1, y + 1.25, z1), 0.05, STEEL_GREY, 4, M_STEEL)
+                    if big and L > 25.0:
+                        nl = int(L // 32.0)
+                        # inward: towards the deck's middle
+                        inx, inz = -(z1 - z0) / L, (x1 - x0) / L
+                        if not d["path"].contains_point(((x0 + x1) / 2 + inx * 2.0, (z0 + z1) / 2 + inz * 2.0)): inx, inz = -inx, -inz
+                        for j in range(nl):
+                            t = (j + 0.5) / nl; lx, lz = x0 + (x1 - x0) * t - inx * 0.3, z0 + (z1 - z0) * t - inz * 0.3
+                            cm.beam((lx, y + 0.9, lz), (lx, y + 10.0, lz), 0.12, LAMP_GREY, 4, M_STEEL)
+                            cm.beam((lx, y + 10.0, lz), (lx + inx * 2.2, y + 10.4, lz + inz * 2.2), 0.07, LAMP_GREY, 4, M_STEEL)
+                            cm.box(lx + inx * 2.6, lz + inz * 2.6, inx, inz, 0.9, 0.35, y + 10.15, y + 10.45, LAMP_GREY, M_STEEL)
+                else:
+                    cm.beam((x0, y + 1.1, z0), (x1, y + 1.1, z1), 0.04, STEEL_GREY, 4, M_STEEL)
+        # lane markings, by the original's rule (roads.js markStretch): yellow double line in the middle, dashed white
+        # lanes, solid white edges. The records repeat a carriageway under each overlapping outline: a middle that runs
+        # along one already painted is skipped.
+        if road: paint_middles(cm, it.get("middles") or [], y + 0.04)
+        # piers: rows across the deck at even spacing along it, wherever the deck stands clear of the ground
+        arch = ARCHES.get(it.get("name") or "")
+        arch_c = None
+        site = ARCH_SITES.get(it.get("name") or "")
+        if arch and site:
+            # the global spot, in this tile's coordinates, measured along this piece's own axis
+            lx, lz = site[0] - CUR_ORIGIN[0], site[1] - CUR_ORIGIN[1]
+            arch_c = float((lx - c[0]) * ax[0] + (lz - c[1]) * ax[1])
+        spacing = 48.0 if big else (30.0 if length > 60.0 else 18.0)
+        nsp = max(1, int(round(length / spacing)))
+        for kk in range(1, nsp):
+            s = smin + length * kk / nsp
+            if arch_c is not None and abs(s - arch_c) < arch["span"] / 2 + 4: continue
+            for (t0, t1) in cross_sections(ring, c, ax, s):
+                w = t1 - t0
+                if w < 2.0: continue
+                nx, nz = -ax[1], ax[0]
+                mx, mz = c[0] + ax[0] * s + nx * (t0 + t1) / 2, c[1] + ax[1] * s + nz * (t0 + t1) / 2
+                if max(abs(mx), abs(mz)) > TILE_HALF: continue
+                cols = max(1, int(round(w / 13.0))) if road else 1
+                offs = [t0 + w * (j + 0.5) / cols for j in range(cols)]
+                pts = [(c[0] + ax[0] * s + nx * o, c[1] + ax[1] * s + nz * o) for o in offs]
+                gy = terrain.at([p[0] for p in pts], [p[1] for p in pts]); lv = water_at(bodies, pts)
+                if np.all(under - gy < 2.2): continue
+                cap = 1.6 if big else 0.9
+                cm.box(mx, mz, nx, nz, w - 0.4, 2.4 if big else 1.4, under - cap, under, CONCRETE, M_CONCRETE)
+                for (px, pz), g, l in zip(pts, gy, lv):
+                    foot = min(float(g), l if not np.isnan(l) else 1e9) - 1.0
+                    if under - cap - foot < 0.5: continue
+                    r = 1.5 if big else (0.9 if road else 0.35)
+                    cm.column(px, pz, r, foot, under - cap, CONCRETE, M_CONCRETE, 8, 1.6 if big else 1.0, ax[0], ax[1])
+                    if not np.isnan(l):
+                        # pile cap at the waterline: what makes a pier read as standing in the river
+                        cm.column(px, pz, r * 1.9, l - 0.5, l + 0.9, CONCRETE_DK, M_CONCRETE, 8, 1.5 if big else 1.0, ax[0], ax[1])
+        if arch_c is not None and max(abs(c[0] + ax[0] * arch_c), abs(c[1] + ax[1] * arch_c)) <= TILE_HALF:
+            build_arch(cm, ring, c, ax, arch_c, y, arch)
+
+def _poly_dist(pt, path):
+    best = 1e9
+    for (a, b) in zip(path, path[1:]):
+        dx, dz = b[0] - a[0], b[1] - a[1]; L2 = dx * dx + dz * dz
+        t = 0.0 if L2 < 1e-9 else max(0.0, min(1.0, ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dz) / L2))
+        best = min(best, math.hypot(pt[0] - a[0] - t * dx, pt[1] - a[1] - t * dz))
+    return best
+
+def paint_line(cm, path, off, wid, y, col, dash=None):
+    run = 0.0
+    for (a, b) in zip(path, path[1:]):
+        L = math.hypot(b[0] - a[0], b[1] - a[1])
+        if L < 0.05: continue
+        ux, uz = (b[0] - a[0]) / L, (b[1] - a[1]) / L; nx, nz = -uz, ux
+        pieces = []
+        if dash:
+            period = dash[0] + dash[1]; t = 0.0
+            while t < L:
+                ph = (run + t) % period
+                if ph < dash[0]:
+                    t1 = min(L, t + dash[0] - ph); pieces.append((t, t1)); t = t1
+                else:
+                    t = min(L, t + period - ph)
+        else:
+            pieces.append((0.0, L))
+        for (t0, t1) in pieces:
+            mx = (a[0] + ux * (t0 + t1) / 2, a[1] + uz * (t0 + t1) / 2)
+            if max(abs(mx[0]), abs(mx[1])) > TILE_HALF: continue
+            p0 = (a[0] + ux * t0 + nx * (off - wid / 2), a[1] + uz * t0 + nz * (off - wid / 2))
+            p1 = (a[0] + ux * t1 + nx * (off - wid / 2), a[1] + uz * t1 + nz * (off - wid / 2))
+            cm.quad3((p0[0], y, p0[1]), (p1[0], y, p1[1]), (p1[0] + nx * wid, y, p1[1] + nz * wid), (p0[0] + nx * wid, y, p0[1] + nz * wid), col, M_PAINT)
+        run += L
+
+def paint_middles(cm, middles, y):
+    done = []
+    items = []
+    for mid in middles:
+        path = mid.get("path") or []
+        if len(path) < 2: continue
+        L = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:]))
+        items.append((L, path, float(mid.get("widthM") or 0)))
+    items.sort(key=lambda t: -t[0])
+    for L, path, w in items:
+        if L < 8.0: continue
+        probe = [path[len(path) // 2], path[0], path[-1]]
+        if any(sum(_poly_dist(p, dp) < dw / 2 for p in probe) >= 2 for dp, dw in done): continue
+        done.append((path, w))
+        half = w / 2
+        if w < 5.4:
+            for sd in (-1, 1): paint_line(cm, path, sd * (half - 0.32), 0.12, y, LANE_W)
+            continue
+        lanes = max(1, int((half - 0.3) // 3))
+        for sh in ((-0.16, 0.16) if w > 12 else (0.0,)): paint_line(cm, path, sh, 0.14, y, LANE_Y)
+        for sd in (-1, 1):
+            for ln in range(1, lanes): paint_line(cm, path, sd * (half - 0.4) * ln / lanes, 0.13, y, LANE_W, (3.0, 8.0))
+            paint_line(cm, path, sd * (half - 0.4), 0.14, y, LANE_W)
+
+def build_arch(cm, ring, c, ax, sc, y, a):
+    """A Nielsen arch: two ribs over the main span, crossed hangers down to the deck edges, braces across the top."""
+    span, rise, col = a["span"], a["rise"], a["col"]
+    secs = cross_sections(ring, c, ax, sc)
+    if not secs: return
+    t0, t1 = max(secs, key=lambda q: q[1] - q[0])
+    nx, nz = -ax[1], ax[0]
+    def P(s, t, h): return (c[0] + ax[0] * s + nx * t, h, c[1] + ax[1] * s + nz * t)
+    seg = 24
+    ribs = []
+    for t in (t0 + 0.8, t1 - 0.8):
+        pts = []
+        for i in range(seg + 1):
+            u = -1.0 + 2.0 * i / seg
+            pts.append(P(sc + u * span / 2, t, y + 0.6 + rise * (1.0 - u * u)))
+        for p, q in zip(pts, pts[1:]): cm.beam(p, q, 0.95, col, 4, M_STEEL)
+        # tie girder along the deck edge
+        cm.beam(P(sc - span / 2, t, y + 0.3), P(sc + span / 2, t, y + 0.3), 0.7, col, 4, M_STEEL)
+        ribs.append((t, pts))
+        # crossed hangers
+        nh = 14
+        for i in range(1, nh):
+            u = -1.0 + 2.0 * i / nh
+            top = P(sc + u * span / 2, t, y + 0.6 + rise * (1.0 - u * u))
+            for du in (-0.16, 0.16):
+                v = max(-1.0, min(1.0, u + du))
+                cm.beam(top, P(sc + v * span / 2, t, y + 0.9), 0.07, (0.85, 0.85, 0.82), 4, M_STEEL)
+    for i in range(4, seg - 3, 3):
+        cm.beam(ribs[0][1][i], ribs[1][1][i], 0.45, col, 4, M_STEEL)
 
 def build_trees(d, terrain):
     xs = []; ys = []; zs = []; sp = []; sc = []
@@ -545,7 +904,7 @@ class ColoredMesh:
     def _push(self, v, col, mat=0):
         self.x.append(v[0]); self.y.append(v[1]); self.z.append(v[2]); self.c.extend(col[:3]); self.m.append(mat)
     def lathe(self, cx, cz, profile, sides, col, mat=0):
-        col = rgb(col) if isinstance(col, str) else tuple(col)
+        col = self._col(col)
         rings = []
         for (r, h) in profile:
             ring = []
@@ -574,8 +933,46 @@ class ColoredMesh:
             self._push((float(pts[i, 0]), float(ys[i]), float(pts[i, 1])), col, mat)
         self.idx.extend([int(v) for v in (tris + base).ravel()])
         self.n += len(pts)
+    def _col(self, col):
+        if isinstance(col, str): return rgb(col)
+        if all(isinstance(v, float) and v <= 1.0 for v in col[:3]): return tuple(int(round(v * 255.0)) for v in col[:3])
+        return tuple(int(v) for v in col[:3])
+    def tri3(self, a, b, c, col, mat=0):
+        col = self._col(col); base = self.n
+        for v in (a, b, c): self._push(v, col, mat)
+        self.idx += [base, base + 1, base + 2]; self.n += 3
+    def quad3(self, a, b, c, d, col, mat=0):
+        col = self._col(col); base = self.n
+        for v in (a, b, c, d): self._push(v, col, mat)
+        self.idx += [base, base + 1, base + 2, base, base + 2, base + 3]; self.n += 4
+    def flat(self, rings, y, col, mat=0):
+        """A level polygon (with holes) at height y."""
+        flat, tris = triangulate(rings)
+        if len(tris) == 0: return
+        col = self._col(col); base = self.n
+        for (x, z) in flat: self._push((float(x), float(y), float(z)), col, mat)
+        self.idx.extend([int(v) for v in (tris + base).ravel()]); self.n += len(flat)
+    def prism(self, ring, y0, y1, col, mat=0, top=True, bottom=False):
+        """Vertical walls around a closed 2D ring from y0 to y1, with optional caps."""
+        m = len(ring)
+        for k in range(m):
+            (ax, az), (bx, bz) = ring[k], ring[(k + 1) % m]
+            self.quad3((ax, y0, az), (bx, y0, bz), (bx, y1, bz), (ax, y1, az), col, mat)
+        if top: self.flat([ring], y1, col, mat)
+        if bottom: self.flat([ring], y0, col, mat)
+    def box(self, cx, cz, ux, uz, along, across, y0, y1, col, mat=0):
+        """An upright box centred at (cx, cz): `along` metres in direction (ux, uz), `across` at right angles."""
+        ax, az = ux * along / 2, uz * along / 2; px, pz = -uz * across / 2, ux * across / 2
+        self.prism([(cx - ax - px, cz - az - pz), (cx + ax - px, cz + az - pz), (cx + ax + px, cz + az + pz), (cx - ax + px, cz - az + pz)], y0, y1, col, mat, True, True)
+    def column(self, cx, cz, r, y0, y1, col, mat=0, sides=8, stretch=1.0, ux=1.0, uz=0.0):
+        """A rounded column (an n-gon prism), optionally stretched along (ux, uz)."""
+        ring = []
+        for i in range(sides):
+            a = 2 * math.pi * (i + 0.5) / sides; ca, sa = math.cos(a) * r * stretch, math.sin(a) * r
+            ring.append((cx + ca * ux - sa * uz, cz + ca * uz + sa * ux))
+        self.prism(ring, y0, y1, col, mat, True, False)
     def beam(self, a, b, r, col, sides=4, mat=0):
-        col = rgb(col) if isinstance(col, str) else tuple(col)
+        col = self._col(col)
         ax, ay, az = a; bx, by, bz = b
         dx, dy, dz = bx - ax, by - ay, bz - az
         L = math.sqrt(dx * dx + dy * dy + dz * dz)
@@ -712,6 +1109,7 @@ WALL_AVG = atlas_meta['wall_avg']; ROOF_AVG = atlas_meta['roof_avg']
 print('atlas raw %.2fMB stored %.2fMB' % (len(atlas_raw)/1e6, len(atlas_stored)/1e6))
 dirs = sorted(dd for dd in os.listdir(SRC) if os.path.isdir(os.path.join(SRC, dd)))
 if os.environ.get("LQM_ONLY"): dirs = [dd for dd in dirs if dd in os.environ["LQM_ONLY"].split(",")]
+find_arch_sites(sorted(dd for dd in os.listdir(SRC) if os.path.isdir(os.path.join(SRC, dd))))
 leaf_entries = []   # (level, tx, tz, payload, partCount)
 leaf_terrain = {}   # (tx,tz) -> Terrain
 leaf_boxes_world = {}
@@ -722,6 +1120,7 @@ for ti, td in enumerate(dirs):
         if f.endswith(".json.gz"): layers[f.split("-")[0]] = json.load(gzip.open(os.path.join(p, f)))["data"]
     terrain = Terrain(layers["elevation"])
     tx, tz = [int(x) for x in td.split("_")]
+    CUR_ORIGIN[0], CUR_ORIGIN[1] = tx * 960 + 480.0, tz * 960 + 480.0
     boxes = building_boxes((layers.get("structures") or {}).get("buildings") or [], terrain, WALL_AVG, ROOF_AVG)
     leaf_terrain[(tx, tz)] = terrain
     leaf_boxes_world[(tx, tz)] = [(tx * 960 + 480 + x0, tx * 960 + 480 + x1, tz * 960 + 480 + z0, tz * 960 + 480 + z1, base, top) for (x0, x1, z0, z1, base, top, _wr, _rr) in boxes]
@@ -778,5 +1177,6 @@ with open(OUT, "wb") as f:
     f.write(b"\0" * (atlas_off - pos))
     f.write(atlas_stored)
 raw_total = sum(m[0] for m in block_meta) + len(atlas_raw); comp_total = sum(m[1] for m in block_meta) + atlas_stored_len
+print("ground verts max %d mean %d" % (max(GROUND_STATS), sum(GROUND_STATS) // len(GROUND_STATS)))
 print(f"party walls {PARTY_STATS[1]}/{PARTY_STATS[0]} edges ({100.0*PARTY_STATS[1]/max(1,PARTY_STATS[0]):.1f}%)")
 print(f"PACK {OUT} {file_bytes/1e6:.2f} MB entries={len(entries)} (L0=156 L1..={len(entries)-156}) blocks={len(block_meta)} raw {raw_total/1e6:.2f}MB stored {comp_total/1e6:.2f}MB (atlas raw {len(atlas_raw)/1e6:.2f}MB stored {atlas_stored_len/1e6:.2f}MB) build {time.time()-t0:.1f}s")
