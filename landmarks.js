@@ -10,8 +10,10 @@
 // (+pad), colour sRGB u8 x3 + flags (1 metal, 2 glossy, 4 glows at dusk, 8 lamp). Indices u16, or u32 if i32.
 
 const gunzip = async bytes => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+// Every byte range gets its own query key so R2's custom-domain cache does not serialize concurrent ranges of one URL.
+const rangeUrl = (url, from, to) => `${url}${url.includes('?') ? '&' : '?'}r=${from}-${to}`;
 async function range(url, from, to, onBytes) {
-  const res = await fetch(url, { headers: { Range: `bytes=${from}-${to}` } });
+  const res = await fetch(rangeUrl(url, from, to), { headers: { Range: `bytes=${from}-${to}` } });
   if (res.status !== 206 || !res.headers.get('Content-Range')?.startsWith(`bytes ${from}-${to}/`)) {
     await res.body?.cancel();
     return null;

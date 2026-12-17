@@ -8,10 +8,17 @@ export const BLK = 65536, YMAX = 1024, TILE = 960, MARGIN = 160;
 let statsListener = null;
 export function setStatsListener(fn) { statsListener = fn; }
 export const fetchRaw = globalThis.fetch.bind(globalThis);
+// Cloudflare's R2 custom domain serializes concurrent Range requests that share one URL (a per-URL cache lock).
+// A deterministic range tag gives every byte range its own cache key while staying reusable across reloads.
+export function rangeUrl(url, range) {
+  const m = /^bytes=(\d+)-(\d+)$/.exec(range || '');
+  return m ? `${url}${url.includes('?') ? '&' : '?'}r=${m[1]}-${m[2]}` : url;
+}
 async function fetch(url, init) {
-  const res = await fetchRaw(url, init);
+  const rangeHeader = init?.headers?.Range;
+  const res = await fetchRaw(rangeUrl(url, rangeHeader), init);
   const range = res.headers.get('Content-Range')?.split('/')[0];
-  if (res.status !== 206 || range !== init.headers.Range.replace('=', ' ')) {
+  if (res.status !== 206 || range !== rangeHeader?.replace('=', ' ')) {
     await res.body?.cancel();
     throw new Error('Invalid map Range response: ' + res.status);
   }
