@@ -113,16 +113,90 @@ for (const m of meshes) {
 console.log('triangles in', inTris, 'cells', bins.size);
 
 // ---- per cell: levels of detail, then split into pieces under 65536 vertices
-function simplify(bin, ratio, err, flags) {
+function simplify(bin, ratio, err, flags, tris = bin.tris) {
   const nv = bin.v.length, P = new Float32Array(nv * 3), A = new Float32Array(nv * 6);
   bin.v.forEach((v, i) => { P.set(v.p, i * 3); A.set([v.n[0], v.n[1], v.n[2], v.col[0] / 255, v.col[1] / 255, v.col[2] / 255], i * 6); });
-  const idx = new Uint32Array(bin.tris);
+  const idx = new Uint32Array(tris);
+  if (idx.length < 3) return idx;
   const target = Math.max(3, Math.floor(idx.length * ratio / 3) * 3);
   const [out] = MeshoptSimplifier.simplifyWithAttributes(idx, P, 3, A, 6, [0.4, 0.4, 0.4, 1.2, 1.2, 1.2], null, target, err, flags);
   return out;
 }
+// ---- stacked layers: a roof and the painted soffit 20 cm under it (or a ceiling under a roof) cannot both survive a
+// simplification coarser than their gap: whichever moves comes through the other. A coarser level leaves out the
+// lower of such layers: a face lying within 60 degrees of level whose centre and four inner points all have another
+// face straight above them, closer than `gap`. Walls are never touched, nor a face partly in the open (the roof
+// between its tile ridges). Only the cell's own faces count, so a model split by a cell edge keeps more, never less.
+function layerTracer(bin) {
+  const T = bin.tris, nt = T.length / 3, V = bin.v;
+  const tri = new Float32Array(nt * 9);
+  for (let t = 0; t < nt; t++) for (let k = 0; k < 3; k++) tri.set(V[T[t * 3 + k]].p, t * 9 + k * 3);
+  const order = new Uint32Array(nt).map((_, i) => i), cen = new Float32Array(nt * 3);
+  for (let t = 0; t < nt; t++) for (let k = 0; k < 3; k++) cen[t * 3 + k] = (tri[t * 9 + k] + tri[t * 9 + 3 + k] + tri[t * 9 + 6 + k]) / 3;
+  // bounding volume hierarchy, median split on the longest axis; leaves hold up to 4 faces
+  const box = [], kid = [];
+  const build = (lo, hi) => {
+    const id = box.length, b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (let i = lo; i < hi; i++) { const o = order[i] * 9; for (let j = 0; j < 9; j++) { const k = j % 3; if (tri[o + j] < b[k]) b[k] = tri[o + j]; if (tri[o + j] > b[k + 3]) b[k + 3] = tri[o + j]; } }
+    box.push(b); kid.push(null);
+    if (hi - lo <= 4) { kid[id] = [-1 - lo, hi - lo]; return id; }
+    const ax = [0, 1, 2].reduce((m, k) => b[k + 3] - b[k] > b[m + 3] - b[m] ? k : m, 0);
+    order.set(Array.from(order.subarray(lo, hi)).sort((x, y) => cen[x * 3 + ax] - cen[y * 3 + ax]), lo);
+    const mid = (lo + hi) >> 1, l = build(lo, mid), r = build(mid, hi);
+    kid[id] = [l, r];
+    return id;
+  };
+  build(0, nt);
+  const B = new Float32Array(box.length * 6); box.forEach((b, i) => B.set(b, i * 6));
+  const K = new Int32Array(kid.length * 2); kid.forEach((k, i) => { K[i * 2] = k[0]; K[i * 2 + 1] = k[1]; });
+  const stack = new Int32Array(256);
+  // the nearest face straight above (ox, oy, oz), other than `self`, within `far`: its distance, or Infinity
+  const above = (ox, oy, oz, self, far) => {
+    let best = far, sp = 0; stack[sp++] = 0;
+    while (sp) {
+      const n = stack[--sp], o = n * 6;
+      if (ox < B[o] || ox > B[o + 3] || oz < B[o + 2] || oz > B[o + 5] || B[o + 4] < oy || B[o + 1] > oy + best) continue;
+      const a = K[n * 2], c = K[n * 2 + 1];
+      if (a >= 0) { stack[sp++] = a; stack[sp++] = c; continue; }
+      for (let i = -1 - a, e = i + c; i < e; i++) {
+        const f = order[i]; if (f === self) continue;
+        const q = f * 9;
+        const ax = tri[q], az = tri[q + 2], bx = tri[q + 3] - ax, bz = tri[q + 5] - az, cx = tri[q + 6] - ax, cz = tri[q + 8] - az;
+        const det = bx * cz - bz * cx; if (Math.abs(det) < 1e-9) continue;
+        const px = ox - ax, pz = oz - az, u = (px * cz - pz * cx) / det, v = (bx * pz - bz * px) / det;
+        if (u < 0 || v < 0 || u + v > 1) continue;
+        const y = tri[q + 1] + u * (tri[q + 4] - tri[q + 1]) + v * (tri[q + 7] - tri[q + 1]), d = y - oy;
+        if (d > 0.02 && d < best) best = d;
+      }
+    }
+    return best;
+  };
+  // per face: how far the farthest of its five points is from the face above it (Infinity: open, or not level)
+  const cover = new Float32Array(nt).fill(Infinity), REACH = 4;
+  for (let t = 0; t < nt; t++) {
+    const q = t * 9;
+    const ux = tri[q + 3] - tri[q], uy = tri[q + 4] - tri[q + 1], uz = tri[q + 5] - tri[q + 2];
+    const wx = tri[q + 6] - tri[q], wy = tri[q + 7] - tri[q + 1], wz = tri[q + 8] - tri[q + 2];
+    const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+    if (Math.abs(ny) < 0.5 * Math.hypot(nx, ny, nz)) continue;   // steeper than 60 degrees: a wall
+    let worst = 0;
+    for (let s = 0; s < 5 && worst < Infinity; s++) {
+      const w = s === 0 ? -1 : (s - 1) % 3, k = s === 4 ? 0.33 : 0.66;
+      const ox = w < 0 ? cen[t * 3] : cen[t * 3] + (tri[q + w * 3] - cen[t * 3]) * k;
+      const oy = w < 0 ? cen[t * 3 + 1] : cen[t * 3 + 1] + (tri[q + w * 3 + 1] - cen[t * 3 + 1]) * k;
+      const oz = w < 0 ? cen[t * 3 + 2] : cen[t * 3 + 2] + (tri[q + w * 3 + 2] - cen[t * 3 + 2]) * k;
+      worst = Math.max(worst, above(ox, oy, oz, t, REACH));
+    }
+    cover[t] = worst;
+  }
+  // the faces to keep at a level whose error is `err`
+  return err => { const gap = Math.min(REACH, Math.max(0.3, err * 1.5)), keep = []; for (let t = 0; t < nt; t++) if (!(cover[t] < gap)) keep.push(T[t * 3], T[t * 3 + 1], T[t * 3 + 2]); return keep; };
+}
 // level distances by class (metres from the chunk's bounding sphere): [full detail until, middle until, far until]
 const RANGE = [[900, 3500, 30000], [250, 1400, 4500], [250, 800, 2200], [300, 1200, 3000]];
+// simplification error of the middle and far levels, per metre of distance where each takes over: the far level is
+// finer, or posts thinner than its error (a pavilion's) are pruned and leave the roof floating
+const PX = [+(process.env.LM_PX1 || 0.002), +(process.env.LM_PX2 || 0.0012)];
 const encodeVerts = (verts, c, h) => {
   const vb = Buffer.alloc(verts.length * 16);
   verts.forEach((v, i) => {
@@ -142,15 +216,20 @@ function compact(bin, lists) {
 }
 const pad4 = b => { const p = (4 - (b.length & 3)) & 3; return p ? Buffer.concat([b, Buffer.alloc(p)]) : b; };
 const chunks = [], farParts = [], nearSegs = [];
-let farLen = 0, outTris = [0, 0, 0], outVerts = [0, 0]; const byGroup = {};
+let farLen = 0, outTris = [0, 0, 0], outVerts = [0, 0], hiddenTris = [0, 0]; const byGroup = {};
 for (const [key, bin] of bins) {
   if (!bin.tris.length) continue;
   const R = RANGE[bin.cls];
-  // full detail drops what moves the surface under 5 cm; the others about two pixels where they take over
-  // (a pixel is ~1/1000 of the distance), and small separate pieces (window frames, rails) go
+  // full detail drops what moves the surface under 5 cm; the others about a pixel where they take over (a pixel is
+  // ~1/1000 of the distance; PX leaves room for screens with more than one pixel per CSS pixel), and small separate
+  // pieces (window frames, rails) go.
   let l0 = simplify(bin, 0, 0.05, ['LockBorder', 'ErrorAbsolute']);
   if (l0.length < 3) l0 = new Uint32Array(bin.tris);
-  const l1 = simplify(bin, 0, R[0] * 0.004, ['Prune', 'ErrorAbsolute']), l2 = simplify(bin, 0, R[1] * 0.003, ['Prune', 'ErrorAbsolute']);
+  // the tower is seen from below across the city: its layers all stay
+  const layers = bin.cls === CLASS.tower ? () => bin.tris : layerTracer(bin), e1 = R[0] * PX[0], e2 = R[1] * PX[1];
+  const open1 = layers(e1), open2 = layers(e2);
+  hiddenTris[0] += (bin.tris.length - open1.length) / 3; hiddenTris[1] += (bin.tris.length - open2.length) / 3;
+  const l1 = simplify(bin, 0, e1, ['Prune', 'ErrorAbsolute'], open1), l2 = simplify(bin, 0, e2, ['Prune', 'ErrorAbsolute'], open2);
   [l0, l1, l2].forEach((idx, li) => { outTris[li] += idx.length / 3; (byGroup[bin.group] ??= [0, 0, 0])[li] += idx.length / 3; });
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   for (const t of l0) { const v = bin.v[t]; for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], v.p[k]); hi[k] = Math.max(hi[k], v.p[k]); } }
@@ -172,6 +251,7 @@ for (const [key, bin] of bins) {
   outVerts[0] += nv.length;
   chunks.push(ch);
 }
+console.log('lower layers left out of the middle / far levels', hiddenTris);
 console.log('levels tris', outTris, 'verts near/far', outVerts, 'chunks', chunks.length);
 console.log('by group', JSON.stringify(byGroup));
 // layout: 'LQLM' u32 2, u32 dirBytes, u32 farBytes | directory JSON (padded to 4) | gzip(far section) | near segments
