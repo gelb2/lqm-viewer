@@ -708,11 +708,11 @@ ${nightSky(true)}
   let el = asin(clamp(d.y, -1.0, 1.0));
   let pw = length(fwidth(d));
   // pure sky: the horizon silhouette is real geometry (coarse basemap + tiles); fog colour below the horizon blends
-  var rad = airCol(d);
-  if (d.y > 0.0) {
-    let cl = clouds(d, G.camPos.xyz, G.sun.w, 5);
-    rad = mix(skyDome(d), cl.rgb, cl.a) + nightSky(d, pw, BG.h.w, G.sun.w, cl.a);
-  }
+  // the sky above the horizon is worked out for every pixel and chosen after, so derivatives stay defined at the edge
+  let du = normalize(vec3<f32>(d.x, max(d.y, 1e-4), d.z));
+  let cl = clouds(du, G.camPos.xyz, G.sun.w, 5);
+  let up = mix(skyDome(du), cl.rgb, cl.a) + nightSky(du, pw, BG.h.w, G.sun.w, cl.a);
+  let rad = select(airCol(d), up, d.y > 0.0);
   let c = toneMap(rad);
   let n = fract(sin(dot(floor(i.pos.xy), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
   return vec4<f32>(c + vec3<f32>(n / 255.0), ${SKY_DIST.toFixed(1)});
@@ -1285,11 +1285,11 @@ void main() {
   vec3 d = normalize(uBgF.xyz + uBgR.xyz * vNdc.x + uBgU.xyz * vNdc.y);
   float el = asin(clamp(d.y, -1.0, 1.0));
   float pw = length(fwidth(d));
-  vec3 rad = airCol(d);
-  if (d.y > 0.0) {
-    vec4 cl = clouds(d, uCam.xyz, uSun.w, 5);
-    rad = mix(skyDome(d), cl.rgb, cl.a) + nightSky(d, pw, uBgH.w, uSun.w, cl.a);
-  }
+  // the sky above the horizon is worked out for every pixel and chosen after, so derivatives stay defined at the edge
+  vec3 du = normalize(vec3(d.x, max(d.y, 1e-4), d.z));
+  vec4 cl = clouds(du, uCam.xyz, uSun.w, 5);
+  vec3 up = mix(skyDome(du), cl.rgb, cl.a) + nightSky(du, pw, uBgH.w, uSun.w, cl.a);
+  vec3 rad = d.y > 0.0 ? up : airCol(d);
   vec3 c = toneMap(rad);
   float n = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
   oC = vec4(c + n / 255.0, ${SKY_DIST.toFixed(1)});
