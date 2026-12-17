@@ -5,11 +5,5 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS"
-  },
-  "r2_buckets": [
-    {
-      "binding": "MAPS",
-      "bucket_name": "lqm-viewer-maps"
-    }
-  ]
+  }
 }

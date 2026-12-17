@@ -6,7 +6,8 @@ import { coverage } from './coverage.js';
 import { buildSkyline, skylineVisible } from './skyline.js';
 import { pickBackend } from './backend.js';
 import { openLandmarks, landmarkStreamer } from './landmarks.js';
-import { loadLeafAtlas, loadTreeAtlas, MAP_BASE } from './treeatlas.js';
+import { loadLeafAtlas, loadTreeAtlas } from './treeatlas.js';
+import { MAP_URLS } from './mapfiles.js';
 
 const $ = id => document.getElementById(id);
 const stage = $('stage');
@@ -36,7 +37,7 @@ function sweep(s) {
 }
 
 (async function main() {
-  const basemapReady = fetchRaw(MAP_BASE + '/basemap.bin.gz').catch(() => null);
+  const basemapReady = fetchRaw(MAP_URLS.basemap).catch(() => null);
   const packInfo = await loadPackInfo();
   const cityReady = loadOverview(packInfo).catch(error => {
     console.warn('Overview unavailable, streaming detail tiles', error);
@@ -116,7 +117,7 @@ function sweep(s) {
       (async () => {
         try {
           // the landmarks ported from LocationQuest replace the pack's own tower model when present
-          const file = await openLandmarks(MAP_BASE + '/landmarks.lqb').catch(err => { console.warn('landmarks.lqb', err); return null; });
+          const file = await openLandmarks(MAP_URLS.landmarks).catch(err => { console.warn('landmarks.lqb', err); return null; });
           if (file) {
             const res = R.buildLandmarkSet(file);
             landmarkStream = landmarkStreamer(file, res, { onChange: invalidate, onError: err => console.warn('landmarks', err) });

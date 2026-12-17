@@ -1,8 +1,8 @@
 // LQM pack access: HTTP Range block loader, header/dir/table, part decoding (CPU).
 import { v3 } from './math.js';
-import { MAP_BASE } from './treeatlas.js';
+import { MAP_URLS } from './mapfiles.js';
 
-export const PACK = MAP_BASE + '/seoul.lqm';
+export const PACK = MAP_URLS.pack;
 export const BLK = 65536, YMAX = 1024, TILE = 960, MARGIN = 160;
 
 let statsListener = null;

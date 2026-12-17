@@ -1,6 +1,7 @@
 // Loaders for the two small gzip'd atlases beside the pack: the procedural leaf-spray card (leaf_atlas.lqa) and the
 // angle-dependent tree impostors (tree_atlas.lqa, built by tools/bake_tree_impostors.mjs).
-export const MAP_BASE = 'https://pub-1741ff347bb14909ae64d6bc052829f3.r2.dev';
+import { MAP_URLS } from './mapfiles.js';
+export { MAP_BASE } from './mapfiles.js';
 async function fetchGz(url, onBytes) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(url + ': ' + res.status);
@@ -12,14 +13,14 @@ async function fetchGz(url, onBytes) {
 const ascii = (b, at, s) => String.fromCharCode(...b.subarray(at, at + s.length)) === s;
 
 export async function loadLeafAtlas(onBytes) {
-  const raw = await fetchGz(MAP_BASE + '/leaf_atlas.lqa', onBytes);
+  const raw = await fetchGz(MAP_URLS.leafAtlas, onBytes);
   if (!ascii(raw, 0, 'LQLE')) throw new Error('leaf_atlas.lqa: bad magic');
   const size = raw[4] | (raw[5] << 8) | (raw[6] << 16) | (raw[7] << 24);
   return { size, data: raw.subarray(8, 8 + size * size * 4) };
 }
 
 export async function loadTreeAtlas(onBytes) {
-  const raw = await fetchGz(MAP_BASE + '/tree_atlas.lqa', onBytes);
+  const raw = await fetchGz(MAP_URLS.treeAtlas, onBytes);
   if (!ascii(raw, 0, 'LQTA')) throw new Error('tree_atlas.lqa: bad magic');
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const cfg = {
