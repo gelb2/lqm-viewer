@@ -1,7 +1,7 @@
 // Rendering backends: WebGPU/WGSL (primary) and WebGL2/GLSL ES 3.00 (automatic fallback).
 import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
-import { buildPropMeshes, instanceGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_TINTS, SIGN_COLS } from './props.js';
+import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_TINTS, SIGN_COLS } from './props.js';
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
 import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, CLEAR } from './shading.js';
 const PROPS = buildPropMeshes();
@@ -77,12 +77,25 @@ function visibleCell(g, vp) {
 function propDraws(td, eye, draw, vp, impostor = false) {
   let tris = 0;
   const dist = g => Math.max(0, Math.hypot(eye[0] - g.x, eye[2] - g.z) - g.r);
-  if (td.trees && td.trees.count) for (const g of td.trees.groups) {
-    const d = dist(g);
-    if (d >= TREE_FAR || !visibleCell(g, vp)) continue;
-    if (d < TREE_NEAR) { const r = PROPS.ranges.treeNear[g.kind]; draw('tree', true, r, g, td.trees); tris += r[1] / 3 * g.count; }
-    if (impostor) { draw('tree', false, null, g, td.trees); tris += 2 * g.count; }
-    else { const r = PROPS.ranges.treeFar[g.kind]; draw('tree', false, r, g, td.trees); tris += r[1] / 3 * g.count; }
+  const distG = g => Math.max(0, Math.hypot(eye[0] - g.x, eye[2] - g.z) - (g.hr ?? g.r));
+  if (td.trees && td.trees.count) {
+    if (impostor) {
+      // far impostors: one 2-triangle quad per instance, grouped per coarse 240 m cell
+      for (const g of td.trees.groups) {
+        if (distG(g) >= TREE_FAR || !visibleCell(g, vp)) continue;
+        const r = PROPS.ranges.treeFar[g.kind]; draw('tree', false, r, g, td.trees); tris += 2 * g.count;
+      }
+      // near 3D meshes: fine 60 m cells, so only the trees actually around the eye submit their leaf cards
+      for (const g of td.trees.fineGroups) {
+        if (distG(g) >= TREE_NEAR || !visibleCell(g, vp)) continue;
+        const r = PROPS.ranges.treeNear[g.kind]; draw('tree', true, r, g, td.trees); tris += r[1] / 3 * g.count;
+      }
+    } else for (const g of td.trees.groups) {
+      const d = distG(g);
+      if (d >= TREE_FAR || !visibleCell(g, vp)) continue;
+      if (d < TREE_NEAR) { const r = PROPS.ranges.treeNear[g.kind]; draw('tree', true, r, g, td.trees); tris += r[1] / 3 * g.count; }
+      const r = PROPS.ranges.treeFar[g.kind]; draw('tree', false, r, g, td.trees); tris += r[1] / 3 * g.count;
+    }
   }
   if (td.points && td.points.count) for (const g of td.points.groups) {
     if (dist(g) >= (POINT_FAR[g.kind] ?? 0) || !visibleCell(g, vp)) continue;
@@ -664,7 +677,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
         destroy() { gone = true; for (const b of own) b.destroy(); for (const ch of chunks) { if (ch.far) free(ch.far.all); if (ch.near) free(ch.near); } },
       };
     },
-    buildTrees(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, true); const vb = wbuf(inst, GPUBufferUsage.VERTEX); return { type: 'tree', vb, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { vb.destroy(); } }; },
+    buildTrees(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, true); const vb = wbuf(inst, GPUBufferUsage.VERTEX); return { type: 'tree', vb, count: kinds.length, ...treeGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { vb.destroy(); } }; },
     buildPoints(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, false); const vb = wbuf(inst, GPUBufferUsage.VERTEX); return { type: 'point', vb, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { vb.destroy(); } }; },
     render(st) {
       const { eye, target, vp, now, tiles, landmarks, basemap, basemapUbo } = st;
@@ -1223,7 +1236,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
       gl.bindVertexArray(null); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
       return { type: 'building', vao, vb, ib, indexCount: m, count: n, destroy() { gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } };
     },
-    buildTrees(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, true); const { vao, ib } = instVao(propBuf, inst); return { type: 'tree', vao, ib, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
+    buildTrees(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, true); const { vao, ib } = instVao(propBuf, inst); return { type: 'tree', vao, ib, count: kinds.length, ...treeGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
     buildPoints(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, false); const { vao, ib } = instVao(propBuf, inst); return { type: 'point', vao, ib, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
     render(st) {
       const { vp, eye, target, now, tiles, landmarks } = st;

@@ -534,7 +534,7 @@ def approach_edges(decks, terrain=None):
 # vertices turned a large park or ridge road into one planar sheet hovering over valleys and sinking under ridges.
 # Split the longest edge of any triangle whose plane leaves the rendered terrain by more than GROUND_TOL, keeping the
 # mesh conforming through shared midpoints, and refine near bridge ends so the road ramp still follows the deck.
-GROUND_TOL = 0.30
+GROUND_TOL = 0.42
 GROUND_MIN_EDGE = 2.0
 GROUND_LEVELS = 16
 
@@ -630,16 +630,16 @@ def build_grounds(d, terrain, tx, tz):
                               and min(zs)-24 <= max(a[1],b[1]) and max(zs)+24 >= min(a[1],b[1])]
                 cm.poly(rings, off, terrain, col, mat, nearby)
     surf = d.get("surface") or {}
-    poly(surf.get("green") or [], 0.60, (0.30, 0.41, 0.22), 1)        # grass / park
+    poly(surf.get("green") or [], 0.72, (0.30, 0.41, 0.22), 1)        # grass / park
     bodies = build_water(cm, surf.get("water") or [], terrain)
     mob = d.get("mobility") or {}
-    for k in ("roads", "bikePaths"): poly(mob.get(k) or [], 0.87, (0.36, 0.37, 0.38), 3, k == "roads")   # asphalt
+    for k in ("roads", "bikePaths"): poly(mob.get(k) or [], 0.98, (0.36, 0.37, 0.38), 3, k == "roads")   # asphalt
     build_bridges(cm, decks, terrain, bodies)
     st = d.get("street") or {}
-    poly(st.get("roadSurfaces") or [], 1.10, (0.56, 0.54, 0.50), 4, True)   # paved area
-    poly(st.get("crosswalks") or [], 1.30, (0.86, 0.86, 0.84), 5, True)     # paint
-    poly(st.get("humps") or [], 1.45, (0.88, 0.66, 0.22), 5, True)
-    poly(st.get("parkingLots") or [], 1.10, (0.44, 0.45, 0.46), 4)
+    poly(st.get("roadSurfaces") or [], 1.22, (0.56, 0.54, 0.50), 4, True)   # paved area
+    poly(st.get("crosswalks") or [], 1.42, (0.86, 0.86, 0.84), 5, True)     # paint
+    poly(st.get("humps") or [], 1.57, (0.88, 0.66, 0.22), 5, True)
+    poly(st.get("parkingLots") or [], 1.22, (0.44, 0.45, 0.46), 4)
     # sensitive zones: terrain-draped forest floor (small cells so hills do not poke through; buildings were filtered out)
     forest_col = rgb('#3a5230')
     for ring in tile_sensitive_rings(tx, tz):
@@ -801,7 +801,7 @@ def build_water(cm, items, terrain):
         if level_flat:
             cm.flat([cr] + chs, body.level, WATER_COL, M_WATER)
         else:
-            cm.poly([cr] + chs, 0.60, terrain, WATER_COL, M_WATER)
+            cm.poly([cr] + chs, 0.72, terrain, WATER_COL, M_WATER)
         # revetment: a 2.6 m strip rising from the waterline onto the bank, outward from every shore edge
         for rr, cc in [(cr, cut)] + [(c, [False] * len(c)) for c in chs]:
             outward = 1.0 if ring_signed_area(rr) > 0 else -1.0
@@ -1432,10 +1432,11 @@ def _inside_tile(pt):
     return abs(pt[0]) <= TILE_HALF and abs(pt[1]) <= TILE_HALF
 
 def _cell(x, z):
-    """Which of the tile's 4x4 cells (240 m) a point is in: within a kind, instances are sorted by it, so the viewer
-    can drop whole cells that are too far away or behind the camera (props.js cellOf mirrors this)."""
-    cx = min(3, max(0, int((x + TILE_HALF) // 240.0))); cz = min(3, max(0, int((z + TILE_HALF) // 240.0)))
-    return cz * 4 + cx
+    """Sort key inside one kind: 240 m coarse cell first, then a 60 m subcell. The viewer draws far impostors per
+    coarse cell and near 3D meshes per fine subcell, so only trees around the eye pay for near geometry."""
+    fx = min(15, max(0, int((x + TILE_HALF) // 60.0))); fz = min(15, max(0, int((z + TILE_HALF) // 60.0)))
+    coarse = (fz >> 2) * 4 + (fx >> 2); fine = fz * 16 + fx
+    return coarse * 256 + fine
 
 # ---------------------------------------------------------------- woodland (ported from LocationQuest mapped/woodland.js)
 # Trees stand on a 7 m lattice where the satellite cover ('0' = tree cover) or an OSM wood/forest polygon says so,

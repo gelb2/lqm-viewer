@@ -353,6 +353,12 @@ const cellOf = (lx, lz) => Math.min(3, Math.max(0, Math.floor((lz + 480) / 240))
 
 /** Contiguous runs of one kind in one cell, as the bake sorted them: [{ kind, first, count, x, y, z, r }], with the
  * centre and radius of the run's instances for culling. `inst` holds x, y, z, w per instance in world metres. */
+function finishGroup(g) {
+  g.x = (g.x0 + g.x1) / 2; g.y = (g.y0 + g.y1) / 2 + 5; g.z = (g.z0 + g.z1) / 2;
+  g.r = Math.hypot(g.x1 - g.x0, g.y1 - g.y0 + 20, g.z1 - g.z0) / 2;
+  g.hr = Math.hypot(g.x1 - g.x0, g.z1 - g.z0) / 2;
+  return g;
+}
 export function instanceGroups(kinds, inst, cx, cz) {
   const groups = [];
   for (let i = 0; i < kinds.length; i++) {
@@ -362,9 +368,30 @@ export function instanceGroups(kinds, inst, cx, cz) {
     g.count++;
     g.x0 = Math.min(g.x0, x); g.x1 = Math.max(g.x1, x); g.y0 = Math.min(g.y0, y); g.y1 = Math.max(g.y1, y); g.z0 = Math.min(g.z0, z); g.z1 = Math.max(g.z1, z);
   }
-  for (const g of groups) {
-    g.x = (g.x0 + g.x1) / 2; g.y = (g.y0 + g.y1) / 2 + 5; g.z = (g.z0 + g.z1) / 2;
-    g.r = Math.hypot(g.x1 - g.x0, g.y1 - g.y0 + 20, g.z1 - g.z0) / 2;
+  return groups.map(finishGroup);
+}
+/** Trees carry two nested group levels over the same sorted instances: coarse 4x4 cells (240 m) for far impostor
+ * draws, and fine 16x16 cells (60 m) for near 3D draws, so only trees around the eye pay for near geometry. */
+export function treeGroups(kinds, inst, cx, cz) {
+  const fine = [];
+  for (let i = 0; i < kinds.length; i++) {
+    const x = inst[i * 4], y = inst[i * 4 + 1], z = inst[i * 4 + 2], k = kinds[i];
+    const lx = x - cx, lz = z - cz;
+    const fx = Math.min(15, Math.max(0, Math.floor((lx + 480) / 60))), fz = Math.min(15, Math.max(0, Math.floor((lz + 480) / 60)));
+    const coarse = (fz >> 2) * 4 + (fx >> 2), fineIdx = fz * 16 + fx;
+    let g = fine[fine.length - 1];
+    if (!g || g.kind !== k || g.coarse !== coarse || g.fine !== fineIdx) { g = { kind: k, coarse, fine: fineIdx, first: i, count: 0, x0: x, x1: x, y0: y, y1: y, z0: z, z1: z }; fine.push(g); }
+    g.count++;
+    g.x0 = Math.min(g.x0, x); g.x1 = Math.max(g.x1, x); g.y0 = Math.min(g.y0, y); g.y1 = Math.max(g.y1, y); g.z0 = Math.min(g.z0, z); g.z1 = Math.max(g.z1, z);
   }
-  return groups;
+  fine.forEach(finishGroup);
+  const groups = [];
+  for (const f of fine) {
+    let g = groups[groups.length - 1];
+    if (!g || g.kind !== f.kind || g.cell !== f.coarse) { g = { kind: f.kind, cell: f.coarse, first: f.first, count: 0, x0: f.x0, x1: f.x1, y0: f.y0, y1: f.y1, z0: f.z0, z1: f.z1 }; groups.push(g); }
+    g.count += f.count;
+    g.x0 = Math.min(g.x0, f.x0); g.x1 = Math.max(g.x1, f.x1); g.y0 = Math.min(g.y0, f.y0); g.y1 = Math.max(g.y1, f.y1); g.z0 = Math.min(g.z0, f.z0); g.z1 = Math.max(g.z1, f.z1);
+  }
+  groups.forEach(finishGroup);
+  return { groups, fineGroups: fine };
 }
