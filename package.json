@@ -8,10 +8,11 @@
     "start": "node server.mjs",
     "test:state": "node verify-state.mjs",
     "test:scale": "node verify-scale.mjs",
-    "test:ui": "node verify-ui.mjs"
+    "test:ui": "node verify-ui.mjs",
+    "build:web": "node tools/build_web.mjs"
   },
-  "dependencies": {
-    "playwright-core": "^1.66.0",
-    "solid-js": "^1.9.21"
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.0"
   }
 }
