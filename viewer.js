@@ -15,7 +15,6 @@ const stage = $('stage');
 
 // ---------------- imperative shell: resources + command executor ----------------
 const resources = new Map();
-const alphaCache = new Map();
 let nextResId = 1;
 function register(obj) { const id = 'r' + (nextResId++); resources.set(id, obj); return id; }
 function collectIds(s) {
@@ -33,7 +32,7 @@ function sweep(s) {
   for (const [id, obj] of resources) {
     if (used.has(id)) continue;
     try { obj.destroy?.(); } catch (e) { console.error(e); }
-    resources.delete(id); alphaCache.delete(id);
+    resources.delete(id);
   }
 }
 
@@ -179,7 +178,6 @@ function sweep(s) {
           const made = [];
           for (let i = 0; i < ps.length; i++) made.push({ res: R.buildBuilding(blobs[i], ps[i]), ubo: R.makeUbo(e, 0) });
           const recs = made.map(m => ({ resId: register(m.res), uboId: register(m.ubo) }));
-          for (const r of recs) alphaCache.set(r.uboId, 0);
           dispatch({ type: 'scaleReady', jobId: job.id, key: job.key, scale: job.scale, recs, now: performance.now() });
         }
       } catch (err) {
@@ -202,19 +200,12 @@ function sweep(s) {
   }
 
   // ---------------- renderer ----------------
-  function syncAlphas(s) {
-    for (const k in s.tiles) {
-      const t = s.tiles[k];
-      for (const sc in t.visuals) {
-        const v = t.visuals[sc]; if (!v) continue;
-        for (const r of v.recs) {
-          if (alphaCache.get(r.uboId) !== v.alpha) { resources.get(r.uboId)?.setAlpha(v.alpha); alphaCache.set(r.uboId, v.alpha); }
-        }
-      }
-    }
+  // Assign disjoint half-open intervals of one screen-space mask. The
+  // overview fills only the remaining pixels, even during a three-way fade.
+  function setMask(ubo, start, end) {
+    if (ubo.alpha !== end || (ubo.start ?? 0) !== start) ubo.setAlpha(end, start);
   }
   function renderState(s, now) {
-    syncAlphas(s);
     const eye = camPos(s.camera);
     const vp = matMul(perspective(FOV, s.viewport.w / Math.max(1, s.viewport.h), s.camera.near, s.camera.far), lookAt(eye, s.camera.target, [0, 1, 0]));
     const tiles = s.layers.far ? skyline.filter(batch => skylineVisible(batch.entry, vp)) : [];
@@ -226,13 +217,21 @@ function sweep(s) {
       if (city && !inFrustum(entry, vp, eye, 1.06)) continue;
       const wide = overviewOnly(entry, eye, s.viewport, s.layers);
       const visuals = new Map();
-      if (!wide && td) {
+      let covered = 0;
+      if (td) {
         for (const [sc, v] of Object.entries(td.visuals)) {
-          if (v.alpha <= 0.004 || !(+sc === 0 ? s.layers.near : s.layers.far)) continue;
-          visuals.set(+sc, v.recs.map(r => ({ res: resources.get(r.resId), ubo: resources.get(r.uboId), alpha: v.alpha })));
+          if (v.alpha <= 0 || !(+sc === 0 ? s.layers.near : s.layers.far)) continue;
+          const end = Math.min(1, covered + v.alpha);
+          visuals.set(+sc, v.recs.map(r => {
+            const ubo = resources.get(r.uboId);
+            setMask(ubo, covered, end);
+            return { res: resources.get(r.resId), ubo, alpha: end };
+          }));
+          covered = end;
         }
       }
-      if (city && s.layers.far && (!visuals.size || td?.activeScale == null || td.visuals[td.activeScale]?.alpha < 0.5)) {
+      if (city && s.layers.far && covered < 1 - 1e-6) {
+        setMask(city.baseUbo, covered, 1);
         visuals.set(3, city.buildings);
         coarseCount++;
       }
@@ -453,6 +452,7 @@ function sweep(s) {
     lastSched = performance.now();
     landmarkStream?.(camPos(state().camera));
     dispatch({ type: 'schedule', now: lastSched, force: true });
+    invalidate();
   }
   function frame(now) {
     queued = false;

@@ -239,7 +239,25 @@ export function decodeTerrain(e, bytes) {
     const a = iz * cols + ix, b = a + 1, c = a + cols, d = c + 1;
     idx[o++] = a; idx[o++] = c; idx[o++] = b; idx[o++] = b; idx[o++] = c; idx[o++] = d;
   }
-  return { vdata, idx };
+  // Optional plan after the elevation grid. RG = coverage and premultiplied material value.
+  const off = 8 + hs.byteLength;
+  if (off === bytes.length) return { vdata, idx, size: 1, plan: new Uint8Array(2) };
+  const size = dv.getUint32(off, true), runs = dv.getUint32(off + 4, true);
+  if (![128,1024].includes(size) || off + 8 + runs*3 !== bytes.length) throw Error('Invalid terrain plan');
+  const plan = new Uint16Array(size*size);
+  let cursor = 0;
+  for (let j = 0; j < runs; j++) {
+    const value = bytes[off + 8 + runs*2 + j];
+    const next = cursor + dv.getUint16(off + 8 + j*2, true);
+    if (value) {
+      const coverage = (value >> 6) + 1;
+      const shade = (value & 63) - 1;
+      plan.fill(Math.min(255, coverage*64) | ((shade*coverage) << 8), cursor, next);
+    }
+    cursor = next;
+  }
+  if (cursor !== plan.length) throw Error('Incomplete terrain plan');
+  return { vdata, idx, size, plan: new Uint8Array(plan.buffer) };
 }
 /** Tree or point instances: x, y, z (world metres) and w = byte6 * 256 + byte7 (see make_lqm.py), plus the kind of
  * each (tree shape, or furniture kind), which the bake has sorted into contiguous runs. */

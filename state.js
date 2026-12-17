@@ -92,14 +92,19 @@ function panOffset(cam, dx, dy, viewport) {
 }
 
 // ---------------- tile transitions ----------------
-function activateVisual(tile, scale, now, animate = true) {
-  const vis = tile.visuals[scale]; if (!vis) return tile;
+// All visible scales share one clock. Retarget from the last rendered
+// weights, including partially faded levels on a rapid zoom reversal.
+// A null scale hands the whole tile back to its resident overview.
+function activateVisual(tile, scale, now) {
   if (tile.activeScale === scale) return tile;
   const visuals = { ...tile.visuals };
-  if (animate && (vis.alpha < 1 || vis.fade)) visuals[scale] = { ...vis, alpha: 0, fade: { from: 0, to: 1, start: now, dur: FADE_MS, remove: false } };
-  else visuals[scale] = { ...vis, alpha: 1, fade: null };
-  const prev = tile.activeScale;
-  if (prev !== null && visuals[prev]) visuals[prev] = { ...visuals[prev], fade: { from: visuals[prev].alpha, to: 0, start: now, dur: FADE_MS, remove: true } };
+  for (const [key, vis] of Object.entries(visuals)) {
+    const selected = Number(key) === scale;
+    if (!selected && !vis.alpha && !vis.fade) continue; // prefetched
+    visuals[key] = { ...vis, fade: {
+      from: vis.alpha, to: selected ? 1 : 0, start: now, dur: FADE_MS, remove: !selected,
+    } };
+  }
   return { ...tile, visuals, activeScale: scale };
 }
 
@@ -131,6 +136,10 @@ function planSchedule(state, now) {
   const unused = [];
   for (const k of Object.keys(tiles)) {
     if (used.has(k)) continue;
+    if (tiles[k].activeScale !== null && overviewOnly(tiles[k].entry, eye, viewport, layers)) {
+      touch();
+      tiles[k] = activateVisual(tiles[k], null, now);
+    }
     const t = tiles[k];
     if (now - (t.lastUsed ?? -1e9) >= GRACE_MS) { touch(); delete tiles[k]; }
     else unused.push(t);
@@ -193,9 +202,7 @@ function planSchedule(state, now) {
     const tt = tiles[e.key], curVis = tt.visuals[want];
     if (tt.activeScale !== want) {
       if (curVis) {
-        if (curVis.alpha > 0.99 && !curVis.fade) {
-          touch(); tiles[e.key] = activateVisual(tt, want, now);
-        }
+        touch(); tiles[e.key] = activateVisual(tt, want, now);
       } else if (!tt.scaleJobs[want] && !busyScale.has(e.key + ':' + want)) {
         wantReq('scale', e.key, want, (tt.activeScale === null || Math.abs(want - tt.activeScale) >= 2 ? 0 : 1e6) + d + mp);
       }
@@ -340,7 +347,7 @@ export function reduce(state, ev) {
       let nt = { ...t, scaleJobs, visuals: { ...t.visuals, [ev.scale]: { recs: ev.recs, alpha: 0, fade: null } } };
       const px = tilePx(t.entry, camPos(state.camera), state.viewport);
       const want = desiredScale(nt, px, state.layers);
-      if (nt.activeScale !== want && want === ev.scale) nt = activateVisual(nt, ev.scale, ev.now);
+      if (nt.activeScale !== want && want === ev.scale && !overviewOnly(t.entry, camPos(state.camera), state.viewport, state.layers)) nt = activateVisual(nt, ev.scale, ev.now);
       return { state: { ...state, tiles: { ...state.tiles, [ev.key]: nt }, jobs }, commands: [] };
     }
     case 'jobFail': {
@@ -404,8 +411,8 @@ export function advance(state, now, dt, input) {
     const td = tiles[key]; let nt = null, visuals = null;
     for (const s in td.visuals) {
       const vis = td.visuals[s]; if (!vis.fade) continue;
-      const f = vis.fade, t = Math.min(1, (now - f.start) / f.dur);
-      const a = f.from + (f.to - f.from) * t;
+      const f = vis.fade, t = Math.max(0, Math.min(1, (now - f.start) / f.dur));
+      const a = f.from + (f.to - f.from) * (t*t*(3 - 2*t));
       if (t >= 1) {
         if (f.remove && td.activeScale !== Number(s)) {
           if (!nt) nt = { ...td };

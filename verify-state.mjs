@@ -105,4 +105,31 @@ assert.ok(!area.hidden(480,480));
   const ad = Math.hypot(adv.camera.target[0] - t0[0], adv.camera.target[2] - t0[2]);
   assert.ok(Math.abs(ad - vd) < 1e-6, 'mouse drag shares the pitch-compensated pan');
 }
+// 13) A prefetched scale starts at zero. Reverse halfway without losing
+// coverage, then zoom out to the resident city before the reversal ends.
+{
+  const e = {...entry, detailParts: parts};
+  const old = s.tiles[entry.key];
+  const tile = {...old, entry:e, visuals:{...old.visuals,1:{recs:[],alpha:0,fade:null}}};
+  let st = {...s, leaves:[e], tiles:{[e.key]:tile}};
+  const zoom = (height,now) => {
+    const camera = {...st.camera, target:[e.centerX,25,e.centerZ], offset:[0,height,1]};
+    st = reduce({...st,camera},{type:'schedule',force:true,now}).state;
+  };
+  const step = now => { st = advance(st,now,0.016,null); return st.tiles[e.key].visuals; };
+  zoom(1500,2000);
+  assert.equal(st.tiles[e.key].activeScale,1);
+  let v = step(2115);
+  assert.equal(v[0].alpha,0.5);
+  assert.equal(v[1].alpha,0.5);
+  zoom(500,2115);
+  assert.equal(step(2114)[0].alpha,0.5);
+  v = step(2200);
+  assert.ok(v[0].alpha>0.5);
+  assert.ok(Math.abs(v[0].alpha+v[1].alpha-1)<1e-6);
+  zoom(6000,2200);
+  v = step(2315);
+  assert.ok(Math.abs(v[0].alpha+v[1].alpha-0.5)<1e-6);
+  assert.deepEqual(step(2500),{});
+}
 console.log('state-machine and boundary tests passed');

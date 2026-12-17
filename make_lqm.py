@@ -610,6 +610,64 @@ def drape_ground(flat, tris, terrain, offset, ends=(), tol=GROUND_TOL):
             ys[use] = target + (ground - target) * (t * t * (3.0 - 2.0 * t))
     return pts, np.asarray(faces, dtype=np.int64), ys
 
+def ground_plan(d, tx, tz, size):
+    """Tile-local material plan. RLE keeps the random-access terrain part small."""
+    from PIL import Image, ImageDraw
+    side = size * 2 if size > 128 else size
+    img = Image.new("L", (side, side))
+    draw = ImageDraw.Draw(img)
+    def points(ring):
+        return [(math.floor((x+480)*side/960), math.floor((z+480)*side/960)) for x,z in ring]
+    def paint(items, value):
+        for it in items or []:
+            r = it.get("ring") or []
+            if len(r) < 3: continue
+            if size == 128:
+                if value == 1 and abs(ring_signed_area(clean_ring(r))) < 3000: continue
+                if value == 92 and (it.get("widthM") or 0) < 12: continue
+            if not it.get("holes"):
+                draw.polygon(points(r), fill=value)
+            else:
+                mask = Image.new("1", img.size)
+                pen = ImageDraw.Draw(mask)
+                pen.polygon(points(r), fill=1)
+                for h in it["holes"]:
+                    if len(h) >= 3: pen.polygon(points(h), fill=0)
+                img.paste(value, (0,0,side,side), mask)
+    mob, street = d["mobility"], d.get("street") or {}
+    paint((d.get("surface") or {}).get("green"), 1)
+    paint(mob.get("roads"), 92)
+    if size > 128:
+        paint(mob.get("bikePaths"), 92)
+        paint(street.get("parkingLots"), 113)
+        paint(street.get("roadSurfaces"), 142)
+        paint(street.get("crosswalks"), 219)
+        paint(street.get("humps"), 199)
+    if (tx, tz) == (-12, 0):
+        # shotsIn(-12_0), local metres. Mirror namsan-summit.js pave()'s
+        # 60 cm flagstone grid, including the area beneath the pavilion so
+        # missing landmark chunks cannot expose a bright hole in the middle.
+        px, pz = -290.939155, 321.415555
+        for j in range(-21, 28):
+            for i in range(-19, 48):
+                x, z = (i+.5)*.6, (j+.5)*.6
+                if math.hypot(x,z) < 12.5 or (6 < x < 24 and -3 < z < min(16,19-x*.25)):
+                    draw.rectangle(points([(px+x-.3,pz+z-.3),(px+x+.3,pz+z+.3)]), fill=96)
+    for ring in tile_sensitive_rings(tx, tz):
+        draw.polygon(points(ring), fill=1)
+    # Store 1..4 covered subsamples and their average material in a byte.
+    # Zero is reserved for bare terrain. Keep coverage separate from brightness.
+    target = (size, size)
+    weight = np.asarray(img.point([0]+[4]*255).resize(target, Image.Resampling.BOX), dtype=np.uint16)
+    value = np.asarray(img.resize(target, Image.Resampling.BOX), dtype=np.uint16)
+    shade = np.minimum(62, (value + weight//2) // np.maximum(1,weight))
+    pixels = np.where(weight, (weight-1)*64+shade+1, 0).astype(np.uint8).ravel()
+    # Force periodic breaks so even a uniform tile fits 16-bit run lengths.
+    starts = np.union1d(np.flatnonzero(pixels[1:] != pixels[:-1])+1, np.arange(0,len(pixels),65535))
+    lengths = np.diff(starts, append=len(pixels)).astype("<u2")
+    return struct.pack("<II", size, len(starts)) + lengths.tobytes() + pixels[starts].tobytes()
+
+
 def build_grounds(d, terrain, tx, tz):
     cm = ColoredMesh()
     decks = tile_decks(d)
@@ -617,52 +675,21 @@ def build_grounds(d, terrain, tx, tz):
         if deck.get("sourceId") in DECK_HEIGHTS:
             deck["deckY"] = DECK_HEIGHTS[deck["sourceId"]]
     ends = approach_edges(decks, terrain)
-    def poly(items, off, col, mat, grade=False):
-        for it in items:
-            r = it.get("ring")
-            if r:
-                rings = [clean_ring(r)] + [clean_ring(h) for h in (it.get("holes") or []) if h and len(h) >= 4]
-                nearby = []
-                if grade and ends and it.get("role") not in ("cycleway", "footway", "steps", "path", "pedestrian") and rings[0]:
-                    xs,zs = zip(*rings[0])
-                    nearby = [(a,b,y) for a,b,y in ends
-                              if min(xs)-24 <= max(a[0],b[0]) and max(xs)+24 >= min(a[0],b[0])
-                              and min(zs)-24 <= max(a[1],b[1]) and max(zs)+24 >= min(a[1],b[1])]
-                cm.poly(rings, off, terrain, col, mat, nearby)
-    surf = d.get("surface") or {}
-    poly(surf.get("green") or [], 0.72, (0.30, 0.41, 0.22), 1)        # grass / park
-    bodies = build_water(cm, surf.get("water") or [], terrain)
-    mob = d.get("mobility") or {}
-    for k in ("roads", "bikePaths"): poly(mob.get(k) or [], 0.98, (0.36, 0.37, 0.38), 3, k == "roads")   # asphalt
+    bodies = build_water(cm, (d.get("surface") or {}).get("water") or [], terrain)
+    # Only the elevated approach needs geometry. Taper it back into the painted road.
+    if ends:
+        for it in d["mobility"].get("roads") or []:
+            if it.get("role") in ("cycleway","footway","steps","path","pedestrian"): continue
+            ring = clean_ring(it.get("ring") or [])
+            if len(ring) < 3: continue
+            xs,zs = zip(*ring)
+            nearby = [(a,b,y) for a,b,y in ends
+                      if min(xs)-24 <= max(a[0],b[0]) and max(xs)+24 >= min(a[0],b[0])
+                      and min(zs)-24 <= max(a[1],b[1]) and max(zs)+24 >= min(a[1],b[1])]
+            if nearby:
+                cm.poly([ring]+[clean_ring(h) for h in it.get("holes") or [] if len(h)>=3],
+                        0.0, terrain, (0.36,0.37,0.38), 3, nearby, tol=.08)
     build_bridges(cm, decks, terrain, bodies)
-    st = d.get("street") or {}
-    poly(st.get("roadSurfaces") or [], 1.22, (0.56, 0.54, 0.50), 4, True)   # paved area
-    poly(st.get("crosswalks") or [], 1.42, (0.86, 0.86, 0.84), 5, True)     # paint
-    poly(st.get("humps") or [], 1.57, (0.88, 0.66, 0.22), 5, True)
-    poly(st.get("parkingLots") or [], 1.22, (0.44, 0.45, 0.46), 4)
-    # sensitive zones: terrain-draped forest floor (small cells so hills do not poke through; buildings were filtered out)
-    forest_col = rgb('#3a5230')
-    for ring in tile_sensitive_rings(tx, tz):
-        xs_ = [q[0] for q in ring]; zs_ = [q[1] for q in ring]
-        step = 16.0
-        x0 = max(-TILE_HALF, math.floor(min(xs_) / step) * step); x1 = min(TILE_HALF, math.ceil(max(xs_) / step) * step)
-        z0 = max(-TILE_HALF, math.floor(min(zs_) / step) * step); z1 = min(TILE_HALF, math.ceil(max(zs_) / step) * step)
-        base = cm.n; fvx = []; fvy = []; fvz = []; ftris = []
-        for gz in np.arange(z0, z1, step):
-            for gx in np.arange(x0, x1, step):
-                if not _ring_contains(ring, gx + step * 0.5, gz + step * 0.5): continue
-                o = len(fvx)
-                for (px, pz) in ((gx, gz), (gx + step, gz), (gx + step, gz + step), (gx, gz + step)):
-                    px = min(TILE_HALF, max(-TILE_HALF, float(px))); pz = min(TILE_HALF, max(-TILE_HALF, float(pz)))
-                    fvx.append(px); fvz.append(pz); fvy.append(float(terrain.mesh_at(px, pz)) + 0.55)
-                if fvx[o] == fvx[o + 1] or fvz[o] == fvz[o + 3]: continue
-                ftris += [base + o, base + o + 1, base + o + 2, base + o, base + o + 2, base + o + 3]
-        if fvx:
-            cm.x += fvx; cm.y += fvy; cm.z += fvz
-            cm.c.extend(list(forest_col) * len(fvx)); cm.m.extend([1] * len(fvx))
-            nxs, _, nzs = terrain.normal_at(np.asarray(fvx), np.asarray(fvz))
-            cm.nw.extend(int(c) for c in encode_normal(nxs, nzs))
-            cm.idx.extend(ftris); cm.n += len(fvx)
     if cm.n == 0: return []
     GROUND_STATS.append(cm.n)
     # chunk if > 65535 verts (rare)
@@ -857,7 +884,7 @@ CUR_ORIGIN = [0.0, 0.0]
 # agrees on them.
 DECK_GRADE = 0.06
 DECK_MAX_GRADE = 0.12   # where the carriageway is too short to climb at DECK_GRADE
-DECK_LANDING = 0.8      # the deck's height above the ground where it lands: the level of the streets leading on
+DECK_LANDING = 0.12      # the deck's height above the ground where it lands: the level of the streets leading on
 DECK_BLEND = 4.0
 _DECK_RAMPS = {}
 
@@ -1739,6 +1766,12 @@ class ColoredMesh:
         if len(tris) == 0: return
         col = rgb(col) if isinstance(col, str) else tuple(int(round(v * 255.0)) for v in col[:3])
         pts, faces, ys = drape_ground(flat, tris, terrain, yoff, ends, tol)
+        if ends:
+            lifted = ys > terrain.mesh_at(pts[:,0], pts[:,1]) + .01
+            faces = faces[lifted[faces].any(axis=1)]
+            if not len(faces): return
+            used, remap = np.unique(faces.ravel(), return_inverse=True)
+            pts, ys, faces = pts[used], ys[used], remap.reshape(-1,3)
         base = self.n
         nx, _, nz = terrain.normal_at(pts[:, 0], pts[:, 1])
         ncode = encode_normal(nx, nz)
@@ -2000,31 +2033,8 @@ def build_horizon(dirs):
 
 def overview_tile(layers, terrain, parts, payload, tx, tz):
     """Resident scenery plus the detail directory, so buildings can stream independently."""
-    grid = np.frombuffer(parts[0][4], dtype="<u2", offset=8).reshape(81, 81)[::4, ::4]
-    coarse = [(0, 0, grid.size, 0, struct.pack("<II", 21, 21) + grid.tobytes())]
-    # The overview is drawn on the 21x21 coarse terrain mesh (48 m spacing), so its ground cover must drape on that
-    # same mesh rather than the detailed 12 m terrain, or it would float over / sink under the coarse hills.
-    coarse_terrain = Terrain({"cols": 21, "rows": 21, "origin": [-480.0, -480.0], "pitch": 48.0, "heights": (grid.astype(np.float64) / 10.0).ravel().tolist()})
-    mesh = ColoredMesh()
-    surface = layers.get("surface") or {}
-    for items, color, material, lift in [
-        (surface.get("green", []), (0.30, 0.41, 0.22), M_GRASS, 1.00),
-        (layers["mobility"].get("roads", []), (0.36, 0.37, 0.38), M_ASPHALT, 1.35),
-    ]:
-        for item in items:
-            ring = clean_ring(item.get("ring") or [])
-            if len(ring) < 3:
-                continue
-            if material == M_ASPHALT and (item.get("widthM") or 0) < 12:
-                continue
-            if material == M_GRASS and abs(ring_signed_area(ring)) < 3000:
-                continue
-            clipped, _ = clip_square(ring)
-            if len(clipped) >= 3:
-                holes = [clip_square(clean_ring(h))[0] for h in item.get("holes") or []]
-                mesh.poly([clipped] + [h for h in holes if len(h) >= 3], lift, coarse_terrain, color, material, tol=0.60)
-    for ring in tile_sensitive_rings(tx, tz):
-        mesh.poly([ring], 1.10, coarse_terrain, (0.23, 0.32, 0.19), M_GRASS, tol=0.60)
+    grid = np.frombuffer(parts[0][4], dtype="<u2", count=81*81, offset=8).reshape(81, 81)[::4, ::4]
+    coarse = [(0, 0, grid.size, 0, struct.pack("<II", 21, 21) + grid.tobytes() + ground_plan(layers, tx, tz, 128))]
     # Reuse the surveyed water levels and deduplicated deck tops from the detailed mesh.
     for part in parts:
         if part[0] != 5:
@@ -2039,8 +2049,7 @@ def overview_tile(layers, terrain, parts, payload, tx, tz):
             positions = np.frombuffer(data, dtype="<u2", count=n*4).reshape(-1,4)
             packed = positions[vertices].tobytes() + colors[vertices].tobytes() + remap.astype("<u2").tobytes()
             coarse.append((5, 0, len(vertices), remap.size, packed))
-    if mesh.n:
-        coarse.append(pack_colored(mesh, 5))
+
     coarse.extend(part for part in parts if part[0] == 1 and len(part) > 5 and part[5] == 3)
     directory = payload[:32 + 20*len(parts)]
     result = bytearray(struct.pack("<II", len(directory), len(coarse)) + directory)
@@ -2061,7 +2070,7 @@ def build_leaf_payload(d, terrain, boxes, tx, tz):
     gx, gz = np.meshgrid(ix, ix)
     hs = terrain.at(gx, gz)
     hq = np.clip(np.rint(hs * 10.0), 0, 65535).astype(np.uint16)
-    parts.append((0, 0, hq.size, 0, struct.pack("<II", cols, cols) + hq.tobytes()))
+    parts.append((0, 0, hq.size, 0, struct.pack("<II", cols, cols) + hq.tobytes() + ground_plan(d, tx, tz, 1024)))
     # base parts form the first contiguous block run so one Range request loads the whole ground/base layer
     parts.extend(build_grounds(d, terrain, tx, tz))
     parts.extend(build_trees(d, terrain, tx, tz))
