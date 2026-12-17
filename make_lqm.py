@@ -105,8 +105,40 @@ def box_mesh(boxes, half, scale=0):
         mb.add(vx, vy, vz, tris)
     return mb.finish()
 
+def quant_lin(v):
+    return np.clip(np.rint(np.asarray(v, dtype=np.float64) / 0.05), 0, 65535).astype(np.uint16)
+
+class FacadeBuilder:
+    def __init__(self, half=480.0):
+        self.half = half; self.chunks = []; self._new()
+    def _new(self):
+        self.x = []; self.y = []; self.z = []; self.u = []; self.v = []; self.st = []; self.idx = []; self.n = 0
+    def add(self, xs, ys, zs, us, vs, tris, style_q):
+        xs = np.asarray(xs); ys = np.asarray(ys); zs = np.asarray(zs); us = np.asarray(us); vs = np.asarray(vs)
+        tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+        if len(xs) == 0 or len(tris) == 0: return
+        if self.n + len(xs) > CHUNK_V:
+            self.flush(); base = 0
+        else: base = self.n
+        self.x.append(xs); self.y.append(ys); self.z.append(zs); self.u.append(us); self.v.append(vs)
+        self.st.append(np.full(len(xs), style_q, dtype=np.uint16))
+        self.idx.append((tris + base).astype(np.uint16).ravel())
+        self.n += len(xs)
+    def flush(self):
+        if not self.x: self._new(); return
+        x = np.concatenate(self.x); y = np.concatenate(self.y); z = np.concatenate(self.z)
+        u = np.concatenate(self.u); v = np.concatenate(self.v); st = np.concatenate(self.st); idx = np.concatenate(self.idx)
+        n = len(x); zero = np.zeros(n, dtype=np.uint16)
+        pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), zero], axis=1).astype("<u2")
+        fac = np.stack([quant_lin(u), quant_lin(v), st, zero], axis=1).astype("<u2")
+        data = pos.tobytes() + fac.tobytes() + idx.astype("<u2").tobytes()
+        self.chunks.append((1, 0, n, len(idx), data, 0))
+        self._new()
+    def finish(self):
+        self.flush(); return self.chunks
+
 def building_mesh_near(items, terrain):
-    mb = MeshBuilder(0, 480.0)
+    fb = FacadeBuilder(480.0)
     for it in items:
         r = it.get("ring")
         if not r: continue
@@ -121,12 +153,14 @@ def building_mesh_near(items, terrain):
         rings = [outer] + holes
         offs = []; n_tot = 0
         for rg in rings: offs.append(n_tot); n_tot += len(rg)
-        if n_tot * 2 > CHUNK_V - 8: mb.flush()
-        vx = []; vy = []; vz = []
+        if n_tot * 2 > CHUNK_V - 8: fb.flush()
+        vx = []; vy = []; vz = []; vu = []; vv = []
         for rg in rings:
-            for (px, pz) in rg:
-                vx.append(px); vy.append(base); vz.append(pz)
-                vx.append(px); vy.append(top); vz.append(pz)
+            acc = 0.0
+            for i, (px, pz) in enumerate(rg):
+                if i > 0: acc += math.hypot(px - rg[i - 1][0], pz - rg[i - 1][1])
+                vx.append(px); vy.append(base); vz.append(pz); vu.append(acc); vv.append(0.0)
+                vx.append(px); vy.append(top); vz.append(pz); vu.append(acc); vv.append(h)
         tris = []
         for rg, off in zip(rings, offs):
             n = len(rg)
@@ -136,8 +170,10 @@ def building_mesh_near(items, terrain):
         _, cap = triangulate(rings)
         for t in cap.reshape(-1, 3):
             tris.append((2 * int(t[0]) + 1, 2 * int(t[1]) + 1, 2 * int(t[2]) + 1))
-        mb.add(vx, vy, vz, np.array(tris, dtype=np.int32))
-    return mb.finish()
+        key = str(it.get("id") or it.get("sourceId") or it.get("name") or "")
+        style_q = (int(hashlib.md5(key.encode()).hexdigest()[:8], 16) % 60000) + 500
+        fb.add(vx, vy, vz, vu, vv, np.array(tris, dtype=np.int32), style_q)
+    return fb.finish()
 
 def build_grounds(d, terrain):
     cm = ColoredMesh()
