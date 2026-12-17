@@ -9,8 +9,10 @@ export const INIT = { x: -11279.2, y: 255, z: 839.3 };   // 남산서울타워
 export const HOME_T = [INIT.x, INIT.y + 5, INIT.z];
 export const HOME_O = [200, 235, 400];
 const ORB_UP = [0, 1, 0];
-const MIN_DIST = 25, MAX_DIST = 11000, MAX_TILES = 90, MAX_DIST_CULL = 9000, MAX_JOBS = 3;
+const MIN_DIST = 25, MAX_DIST = 11000, MAX_TILES = 140, MAX_DIST_CULL = 9600, MAX_JOBS = 3;
 const SCHED_PERIOD = 140, FADE_MS = 230;
+// page-like residency: load a wider frustum than the view, and keep tiles after they leave it
+const PREFETCH_MARGIN = 1.28, GRACE_MS = 2500, MAX_RESIDENT = 160;
 
 export function makeInitialState({ dir, leaves }) {
   return {
@@ -39,16 +41,19 @@ function viewProj(camera, viewport) {
   const eye = camPos(camera);
   return matMul(perspective(FOV, viewport.w / Math.max(1, viewport.h), camera.near, camera.far), lookAt(eye, camera.target, ORB_UP));
 }
-function inFrustum(e, vp, eye) {
+function inFrustum(e, vp, eye, margin = 1) {
   if (eye[0] > e.originX - 120 && eye[0] < e.originX + e.tileMeters + 120 && eye[2] > e.originZ - 120 && eye[2] < e.originZ + e.tileMeters + 120) return true;
   const y0 = -150, y1 = 450;
   for (let i = 0; i < 8; i++) {
     const x = e.originX + ((i & 1) ? e.tileMeters : 0), z = e.originZ + ((i & 2) ? e.tileMeters : 0), y = (i & 4) ? y1 : y0;
     const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12], cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
     const cz = vp[2] * x + vp[6] * y + vp[10] * z + vp[14], cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
-    if (cw > 0 && cx >= -cw && cx <= cw && cy >= -cw && cy <= cw && cz >= 0 && cz <= cw) return true;
+    if (cw > 0 && cx >= -cw * margin && cx <= cw * margin && cy >= -cw * margin && cy <= cw * margin && cz >= 0 && cz <= cw) return true;
   }
   return false;
+}
+function makeTile(e, now) {
+  return { entry: e, baseLoaded: false, parts: null, terrainId: null, groundId: null, treesId: null, pointsId: null, baseUboId: null, visuals: {}, scaleJobs: {}, baseJob: null, activeScale: null, targetScale: null, failed: null, lastUsed: now };
 }
 function desiredScale(tile, px, layers) {
   let sc;
@@ -82,61 +87,79 @@ function activateVisual(tile, scale, now, animate = true) {
 function planSchedule(state, now) {
   const { camera, viewport, layers } = state;
   const eye = camPos(camera), vp = viewProj(camera, viewport);
+  // wanted set = visible frustum + margin ring (so tiles load/fade before they enter the screen)
   const vis = [];
   for (const e of state.leaves) {
     const d = distTo(eye, e); if (d > MAX_DIST_CULL) continue;
-    if (!inFrustum(e, vp, eye)) continue;
-    vis.push({ e, d });
+    const core = inFrustum(e, vp, eye, 1);
+    if (!core && !inFrustum(e, vp, eye, PREFETCH_MARGIN)) continue;
+    vis.push({ e, d, core });
   }
-  vis.sort((a, b) => a.d - b.d);
+  vis.sort((a, b) => (Number(b.core) - Number(a.core)) || (a.d - b.d));
   const capped = vis.slice(0, MAX_TILES);
-  const visSet = new Set(capped.map(v => v.e.key));
+  const used = new Set(capped.map(v => v.e.key));
 
-  // drop invisible tiles (resources are reclaimed by the shell's diff sweep)
   let tiles = state.tiles, tilesChanged = false;
-  for (const k of Object.keys(tiles)) {
-    if (!visSet.has(k)) { if (!tilesChanged) { tiles = { ...tiles }; tilesChanged = true; } delete tiles[k]; }
-  }
-  // ensure visible tiles exist in state
+  const touch = () => { if (!tilesChanged) { tiles = { ...tiles }; tilesChanged = true; } };
+  // ensure wanted tiles exist and mark them used now
   for (const { e } of capped) {
-    if (!tiles[e.key]) {
-      if (!tilesChanged) { tiles = { ...tiles }; tilesChanged = true; }
-      tiles[e.key] = { entry: e, baseLoaded: false, parts: null, terrainId: null, groundId: null, treesId: null, pointsId: null, baseUboId: null, visuals: {}, scaleJobs: {}, baseJob: null, activeScale: null, targetScale: null, failed: null };
+    const t = tiles[e.key];
+    if (!t) { touch(); tiles[e.key] = makeTile(e, now); }
+    else if (t.lastUsed !== now) { touch(); tiles[e.key] = { ...t, lastUsed: now }; }
+  }
+  // delayed unload (grace), then bounded by MAX_RESIDENT with LRU eviction
+  const unused = [];
+  for (const k of Object.keys(tiles)) {
+    if (used.has(k)) continue;
+    const t = tiles[k];
+    if (now - (t.lastUsed ?? -1e9) >= GRACE_MS) { touch(); delete tiles[k]; }
+    else unused.push(t);
+  }
+  let resident = Object.keys(tiles).length;
+  if (resident > MAX_RESIDENT && unused.length) {
+    unused.sort((a, b) => (a.lastUsed ?? 0) - (b.lastUsed ?? 0));
+    for (const t of unused) {
+      if (resident <= MAX_RESIDENT) break;
+      touch(); if (tiles[t.entry.key]) { delete tiles[t.entry.key]; resident--; }
     }
   }
 
+  // cancel jobs whose tile was evicted (late completions are ignored by jobId validation and swept)
+  const jobs = { ...state.jobs };
   const busyBase = new Set(), busyScale = new Set();
-  for (const id in state.jobs) {
-    const j = state.jobs[id];
+  for (const id in jobs) {
+    const j = jobs[id];
+    if (!tiles[j.key]) { delete jobs[id]; continue; }
     if (j.type === 'base') busyBase.add(j.key); else busyScale.add(j.key + ':' + j.scale);
   }
+
   const wanted = [], seen = new Set();
   const wantReq = (type, key, scale, prio) => {
     const k = type + ':' + key + ':' + (scale ?? '');
     if (seen.has(k)) return; seen.add(k);
     wanted.push({ type, key, scale, prio });
   };
-  for (const { e, d } of capped) {
+  for (const { e, d, core } of capped) {
     const t = tiles[e.key]; if (!t) continue;
+    // margin-only tiles load after everything visible (still ahead of speculative prefetches)
+    const mp = core ? 0 : 1.5e6;
     if (!t.baseLoaded) {
-      if (!t.baseJob && !t.failed && !busyBase.has(e.key)) wantReq('base', e.key, undefined, d);
+      if (!t.baseJob && !t.failed && !busyBase.has(e.key)) wantReq('base', e.key, undefined, d + mp);
       continue;
     }
     const px = tilePx(e, eye, viewport);
     const want = desiredScale(t, px, layers);
     if (t.targetScale !== want) {
-      if (!tilesChanged) { tiles = { ...tiles }; tilesChanged = true; }
-      tiles[e.key] = { ...tiles[e.key], targetScale: want };
+      touch(); tiles[e.key] = { ...tiles[e.key], targetScale: want };
     }
     const tt = tiles[e.key], curVis = tt.visuals[want];
     if (tt.activeScale !== want) {
       if (curVis) {
         if (curVis.alpha > 0.99 && !curVis.fade) {
-          if (!tilesChanged) { tiles = { ...tiles }; tilesChanged = true; }
-          tiles[e.key] = activateVisual(tt, want, now);
+          touch(); tiles[e.key] = activateVisual(tt, want, now);
         }
       } else if (!tt.scaleJobs[want] && !busyScale.has(e.key + ':' + want)) {
-        wantReq('scale', e.key, want, (tt.activeScale === null || Math.abs(want - tt.activeScale) >= 2 ? 0 : 1e6) + d);
+        wantReq('scale', e.key, want, (tt.activeScale === null || Math.abs(want - tt.activeScale) >= 2 ? 0 : 1e6) + d + mp);
       }
       // prefetch neighbours while waiting / approaching thresholds
       if (want < 3 && px < B[want] * 1.35 && !tt.visuals[want + 1] && !tt.scaleJobs[want + 1] && !busyScale.has(e.key + ':' + (want + 1))) wantReq('scale', e.key, want + 1, 3e6 + d);
@@ -146,9 +169,9 @@ function planSchedule(state, now) {
   }
 
   wanted.sort((a, b) => a.prio - b.prio);
-  const commands = [], jobs = { ...state.jobs };
+  const commands = [];
   let nextId = state.nextId, started = 0;
-  const slots = Math.max(0, MAX_JOBS - Object.keys(state.jobs).length);
+  const slots = Math.max(0, MAX_JOBS - Object.keys(jobs).length);
   for (const w of wanted) {
     if (started >= slots) break;
     const jid = 'j' + nextId++;

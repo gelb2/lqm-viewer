@@ -334,8 +334,9 @@ def mip_chain(rgb8):
     return levels, avg
 
 
-def build_atlas():
-    """Returns (stored_bytes_gz, raw_bytes, meta)."""
+def build_atlas(horizon=None):
+    """Returns (stored_bytes_gz, raw_bytes, meta). `horizon` = optional day horizon band panorama
+    {w, h, levels (count), elMin, elMax, mips: [RGBA8 sRGB bytes per level]} appended after the arrays."""
     wall_rgb = [wall_surface(i) for i in range(12)] + [hanok_tile()]
     roof_rgb = ([flat_roof_tile(DISTRICT_PALETTE[i]['roof'], 100 + i) for i in range(12)]
                 + [flat_roof_tile(FLAT_COLORS[i], 200 + i) for i in range(4)]
@@ -349,12 +350,20 @@ def build_atlas():
     raw = bytearray()
     raw += b'LQA1' + struct.pack('<IIIIII', WALL_SIZE, WALL_LAYERS, ROOF_SIZE, ROOF_LAYERS,
                                  int(math.log2(WALL_SIZE)) + 1, int(math.log2(ROOF_SIZE)) + 1)
+    if horizon:
+        raw += struct.pack('<IIIIffff', horizon['w'], horizon['h'], horizon['levels'], 0,
+                           float(horizon['elMin']), float(horizon['elMax']), 0.0, 0.0)
+    else:
+        raw += struct.pack('<IIIIffff', 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)
     for lv in range(len(wall_chains[0])):
         for layer in range(WALL_LAYERS):
             raw += wall_chains[layer][lv].tobytes()
     for lv in range(len(roof_chains[0])):
         for layer in range(ROOF_LAYERS):
             raw += roof_chains[layer][lv].tobytes()
+    if horizon:
+        for m in horizon['mips']:
+            raw += m
     raw = bytes(raw)
     stored = gzip.compress(raw, 9)
     meta = {

@@ -27,8 +27,9 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
   - `WorldState`: `{ epoch, camera, layers, viewport, tiles, jobs, nextId, landmarks, selection }` — 전부 불변 값.
   - 타일 상태: `{ baseLoaded, parts, terrainId…, visuals: { [scale]: { recs, alpha, fade } }, activeScale, targetScale, scaleJobs, baseJob, failed }`.
   - `reduce(state, event) -> { state, commands }`:
-    - `schedule`: 가시 타일(프러스텀·거리·최대 90개) 계산 → 타일 추가/제거, 화면 픽셀 크기 기반 스케일 결정(히스테리시스 ±15%),
-      스케일 전환 페이드 시작, 최대 3개 동시 작업 큐잉(프리페치 포함). 사라진 타일은 상태에서 제거(셸이 GPU 자원 회수).
+    - `schedule` (페이지 관리식 상주 집합): **원하는 집합 = 실제 프러스텀 ∪ 바깥 마진 링(클립 공간 ×1.28)**, 최대 140타일. 마진 타일은 우선순위를 낮춰(1.5e6+) 화면 안 타일 뒤에 로드해 화면에 들어오기 전에 준비됨.
+      화면 픽셀 크기 기반 스케일 결정(히스테리시스 ±15%), 스케일 전환 페이드, 최대 3개 동시 작업 큐잉(프리페치 포함).
+    - **지연 언로드 + LRU 상한**: 원하는 집합에서 빠진 타일도 `lastUsed` 기준 2.5초(`GRACE_MS`) 동안 상주 유지(팬·회전 왕복 시 재로드 없음). 상주 타일이 160개(`MAX_RESIDENT`)를 넘을 때만 오래된 `lastUsed` 순으로 축출하고, 축출된 타일의 진행 중 작업도 함께 취소. 실제 GPU 자원 회수는 셸의 diff sweep.
     - `baseReady / scaleReady / jobFail`: **jobId가 현재 `state.jobs`에 있을 때만 반영** → 늦게 온 응답·언로드된 타일의 완료가 새 상태를 오염시키지 못함.
     - 카메라 액션(`camera.fly/home/zoomBy/north/toggle2d/zoomAt/dblzoom`), `layer.set`(타일·작업 초기화), `reset`(epoch 증가) 등.
   - `advance(state, now, dt, input) -> state`: fly 보간, 키보드/드래그 카메라, 페이드 알파(종료 시 이전 스케일 제거), near/far 클립.
@@ -58,6 +59,7 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
   - 물(`waterRad`): 방향이 다른 7개 파열을 도메인 왜곡으로 휘어 반복 무늬가 없고, 픽셀보다 작아진 파열은 지우고 그 기울기 분산을 햇빛 반짝임의 거칠기로 넘긴다. 느리게 흐르는 바람장이 잔잔한 곳과 거친 곳을 만든다. 프레넬로 가까이는 녹회색 물빛, 멀리는 하늘, 수평선 바로 위에는 건너편 둑이 어둡게 비친다.
   - 칸이 화면에서 몇 픽셀 이하가 되면 계열별 평균 유리 비율로 섞은 평균색으로 사라진다. 상자 LOD 색도 같은 표(`FAM_COVER`, `GLASS_ALB`)로 구워서 **확대/축소 시 건물 색이 바뀌지 않는다**.
 - **`backend.js`**: `pickBackend(stage, atlas)` → WebGPU/WGSL(어댑터 있으면) 또는 WebGL2/GLSL ES 3.00(자동 폴백). 같은 자원 빌더 API(`makeUbo/buildTerrain/buildColored/buildBuilding/buildTrees/buildPoints/render`).
+  - **지평선 배경(구면 메시 아님)**: 전체 화면 삼각형 하나를 깊이 쓰기 없이 먼저 그리고, 카메라 basis로 월드 시선 광선을 복원해 `az=atan2(x,z)`, `el=asin(y)`로 **지평선 대(帯) 파노라마**(2048×128, el −6.9°..+17.2°)를 샘플. 원천 표고 타일 전체(12m 격자)에서 중심 시점 기준 방위별 최고 고도각을 레이캐스팅해 능선 실루엣·거리별 대기 원근·먼 시가지 안개 띠·지면 안개를 선형 광으로 베이크했고, 밴드 밖은 같은 하늘/지면 그라디언트로 이어지며 태양 글로우·톤맵은 다른 셰이더와 동일(`toneMap`). 마지막 타일 뒤가 허공이 아니라 서울 분지의 산 능선과 안개로 이어짐.
   `texture_2d_array`/`sampler2DArray` 2개(벽 13층 512px, 지붕 22층 256px, sRGB 포맷)를 밉맵+repeat+선형 필터로 샘플. 면 법선은 카메라 기준 상대 좌표의 미분으로 구한다(월드 좌표 x≈-11700m에서는 f32가 1mm 단위라 근접 시 법선이 픽셀마다 튀었다).
   겹치는 원천 외곽선 때문에 몇 mm 차이로 겹친 벽은 건물마다 `seed & 7` × 1.2cm만큼 카메라 쪽으로 당겨 한쪽이 항상 이기게 한다.
 - **`pack.js`**: LQM 팩 Range 로더(64KB 블록 gzip 해제·LRU 캐시), 파트 파서, CPU 디코더, 아틀라스 로더(팩 끝의 gzip 아틀라스 Range 요청·해제·밉체인 파싱).
@@ -66,7 +68,7 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
 ## 팩 포맷 (`LQM1`)
 
 - 페이지 4096B, 블록 65536B 고정 슬롯(블록 i 파일 오프셋 = `dataStart + i*BLK`). 블록별 gzip(codec 1) 또는 raw(codec 0).
-- 헤더 페이지 → 타일 디렉터리(32B/엔트리: level, tx, tz, partCount, flags, firstBlock, blockCount, payloadBytes) → 블록 테이블(12B) → 데이터 블록. 헤더 offset 64: `atlasOff(Q), atlasStored(Q), atlasRaw(Q), codec(B)` — 블록 뒤 4096 정렬 위치에 gzip 아틀라스(벽 13×512px + 지붕 22×256px RGBA8 밉체인, raw 25.86MB → 저장 1.56MB).
+- 헤더 페이지 → 타일 디렉터리(32B/엔트리: level, tx, tz, partCount, flags, firstBlock, blockCount, payloadBytes) → 블록 테이블(12B) → 데이터 블록. 헤더 offset 64: `atlasOff(Q), atlasStored(Q), atlasRaw(Q), codec(B)` — 블록 뒤 4096 정렬 위치에 gzip 아틀라스(벽 13×512px + 지붕 22×256px RGBA8 sRGB 밉체인 + 지평선 대 2048×128 RGBA8 sRGB 12밉, raw 27.26MB → 저장 3.47MB; 지평선 대 자체는 raw 1.40MB).
 - 타일 payload: 헤드 32B + 파트 테이블 20B×N(`kind, pal, scale, count, indexCount, byteOffset, byteLength`) + 파트 데이터.
   - `0` 표고 격자: `u32 cols, u32 rows, u16 dm[cols*rows]`
   - `1` 건물: 인터리브 16B/정점 = `unorm16x4` 위치(8B) + `unorm16x4` facade(8B) + `u16` 인덱스.
@@ -80,8 +82,8 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
 
 ## 검증
 
-- `node verify-state.mjs` — 순수 상태 기계 11개 테스트(중복/늦은 완료 무시, 실패 기록, 레이어 토글, fly 보간 등, 브라우저 불필요)
-- `node verify-scale.mjs` — 헤드리스 Chrome: 부팅→중거리→원거리→복귀 스트리밍(타일/스케일/바이트/랜드마크 유지)
+- `node verify-state.mjs` — 순수 상태 기계 11개 테스트(중복/늦은 완료 무시, 실패 기록, 레이어 토글, fly 보간, 유예 후 지연 언로드 등, 브라우저 불필요)
+- `node verify-scale.mjs` — 헤드리스 Chrome: 부팅→중거리→원거리→복귀 스트리밍(타일/스케일/바이트/랜드마크 유지; 마진 프리페치로 boot 34→43타일, far 59→78타일) + 지평선 배경
 - `FORCE_WEBGL=1 node verify-scale.mjs` — WebGL2 폴백 경로 동일 검증
 - `node verify-ui.mjs` — 버튼·드래그·휠·더블클릭·키보드·나침반·홈·좌표
 

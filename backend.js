@@ -145,6 +145,37 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   return finish(i.col * 0.9, i.wpos, i.pos.xy);
 }`;
 
+const WGSL_BG = WGSL_GLOBAL + `
+struct Bg { f: vec4<f32>, r: vec4<f32>, u: vec4<f32>, h: vec4<f32> };
+@group(0) @binding(4) var<uniform> BG: Bg;
+@group(0) @binding(5) var tHorizon: texture_2d<f32>;
+@group(0) @binding(6) var hSamp: sampler;
+struct VO { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  var o: VO;
+  o.pos = vec4<f32>(p[i], 0.99999, 1.0); o.ndc = p[i];
+  return o;
+}
+@fragment fn fs(i: VO) -> @location(0) vec4<f32> {
+  let d = normalize(BG.f.xyz + BG.r.xyz * i.ndc.x + BG.u.xyz * i.ndc.y);
+  let az = atan2(d.x, d.z);
+  let el = asin(clamp(d.y, -1.0, 1.0));
+  let v = (el - BG.h.x) * BG.h.z;
+  let uv = vec2<f32>(az / 6.2831853 + 0.5, clamp(v, 0.0, 1.0));
+  let hc = textureSampleGrad(tHorizon, hSamp, uv, dpdx(uv), dpdy(uv)).rgb;
+  var rad = hc;
+  if (v < 0.0) {
+    rad = HAZE * 0.45 + SKY_GRD * 0.44;
+  } else if (v > 1.0) {
+    rad = mix(SKY_HOR, SKY_ZEN, pow(clamp(el / 0.34, 0.0, 1.0), 0.7));
+  }
+  rad = rad + SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
+  let c = toneMap(rad);
+  let n = fract(sin(dot(floor(i.pos.xy), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
+  return vec4<f32>(c + vec3<f32>(n / 255.0), 1.0);
+}`;
+
 async function makeWGPU(device, stage, atlas) {
   const canvas = document.createElement('canvas');
   stage.appendChild(canvas);
@@ -162,17 +193,43 @@ async function makeWGPU(device, stage, atlas) {
   const wallsView = mkTexArray(atlas.walls, atlas.wallSize, atlas.wallLayers, atlas.wallLevels);
   const roofsView = mkTexArray(atlas.roofs, atlas.roofSize, atlas.roofLayers, atlas.roofLevels);
   const atlasSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 4 });
+  // horizon band panorama (not a sphere mesh): sampled by world ray direction in a full-screen pass
+  let horizonCfg = null, horizonView, horizonSampler;
+  if (atlas.horizon) {
+    const hz = atlas.horizon;
+    const hTex = device.createTexture({ size: [hz.w, hz.h, 1], format: 'rgba8unorm-srgb', mipLevelCount: hz.levels, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    for (let lv = 0; lv < hz.levels; lv++) {
+      const w = Math.max(1, hz.w >> lv), h = Math.max(1, hz.h >> lv);
+      device.queue.writeTexture({ texture: hTex, mipLevel: lv }, hz.mips[lv], { bytesPerRow: w * 4, rowsPerImage: h }, { width: w, height: h, depthOrArrayLayers: 1 });
+    }
+    horizonView = hTex.createView();
+    horizonSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'clamp-to-edge', maxAnisotropy: 2 });
+    horizonCfg = { elMin: hz.elMin, elMax: hz.elMax, k: 1 / (hz.elMax - hz.elMin) };
+  } else {
+    const dummy = device.createTexture({ size: [1, 1, 1], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    device.queue.writeTexture({ texture: dummy }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, { width: 1, height: 1 });
+    horizonView = dummy.createView();
+    horizonSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  }
   const globalBGL = device.createBindGroupLayout({ entries: [
     { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
     { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
     { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
     { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+    { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
   ] });
   const tileBGL = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [globalBGL, tileBGL] });
+  const bgTileBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const bgTileBg = device.createBindGroup({ layout: tileBGL, entries: [{ binding: 0, resource: { buffer: bgTileBuf } }] });
   const gubo = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const bgbuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const bgdata = new Float32Array(16);
   const gbg = device.createBindGroup({ layout: globalBGL, entries: [
     { binding: 0, resource: { buffer: gubo } }, { binding: 1, resource: wallsView }, { binding: 2, resource: roofsView }, { binding: 3, resource: atlasSamp },
+    { binding: 4, resource: { buffer: bgbuf } }, { binding: 5, resource: horizonView }, { binding: 6, resource: horizonSampler },
   ] });
   const mk = (code, vbl) => device.createRenderPipeline({
     layout, vertex: { module: device.createShaderModule({ code }), entryPoint: 'vs', buffers: vbl },
@@ -185,6 +242,14 @@ async function makeWGPU(device, stage, atlas) {
   const pTerrain = mk(WGSL_TERRAIN, [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }]);
   const vblInst = [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }, { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }];
   const pTree = mk(WGSL_TREE, vblInst), pPoint = mk(WGSL_POINT, vblInst);
+  const pBg = device.createRenderPipeline({
+    layout,
+    vertex: { module: device.createShaderModule({ code: WGSL_BG }), entryPoint: 'vs' },
+    fragment: { module: device.createShaderModule({ code: WGSL_BG }), entryPoint: 'fs', targets: [{ format: fmt }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+    multisample: { count: 4 },
+  });
   const wbuf = (data, usage) => {
     const len = data.byteLength, size = Math.max(4, (len + 3) & ~3);
     const b = device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
@@ -237,6 +302,15 @@ async function makeWGPU(device, stage, atlas) {
       gdata.set(vp, 0); gdata.set([eye[0], eye[1], eye[2], 1], 16); gdata.set([-0.52, 0.78, 0.34, now * 0.001], 20);
       gdata.set([0.043, 0.055, 0.075, 4800], 24); gdata.set([14000, 0, 0, 0], 28);
       device.queue.writeBuffer(gubo, 0, gdata);
+      {
+        const fwd = v3.norm(v3.sub(target, eye));
+        const rgt = v3.norm(v3.cross(fwd, [0, 1, 0]));
+        const upv = v3.cross(rgt, fwd);
+        const aspect = canvas.width / Math.max(1, canvas.height), th = Math.tan(25 * Math.PI / 180);
+        bgdata.set(fwd, 0); bgdata.set(v3.scale(rgt, th * aspect), 4); bgdata.set(v3.scale(upv, th), 8);
+        bgdata.set([horizonCfg ? horizonCfg.elMin : 0, horizonCfg ? horizonCfg.elMax : 1, horizonCfg ? horizonCfg.k : 1, 0], 12);
+        device.queue.writeBuffer(bgbuf, 0, bgdata);
+      }
       const swap = ctx.getCurrentTexture().createView();
       const enc = device.createCommandEncoder();
       const pass = enc.beginRenderPass({
@@ -244,6 +318,7 @@ async function makeWGPU(device, stage, atlas) {
         depthStencilAttachment: { view: depthView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
       });
       pass.setBindGroup(0, gbg);
+      if (horizonCfg) { pass.setBindGroup(1, bgTileBg); pass.setPipeline(pBg); pass.draw(3); }
       let tris = 0;
       for (const td of tiles) {
         const bg = td.baseUbo.bg;
@@ -368,6 +443,29 @@ void main() {
 const GL_TREE_FS = GLS_PRE + `
 in vec3 vW; in vec3 vN; in vec3 vCol; out vec4 oC;
 void main() { oC = finish(shade(vCol, normalize(vN)), vW, gl_FragCoord.xy); }`;
+const GL_BG_VS = `#version 300 es
+precision highp float;
+out vec2 vNdc;
+void main() {
+  vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  vNdc = p; gl_Position = vec4(p, 0.99999, 1.0);
+}`;
+const GL_BG_FS = GLS_PRE + `
+uniform highp sampler2D uHorizon;
+uniform vec4 uBgF; uniform vec4 uBgR; uniform vec4 uBgU; uniform vec4 uBgH;
+in vec2 vNdc; out vec4 oC;
+void main() {
+  vec3 d = normalize(uBgF.xyz + uBgR.xyz * vNdc.x + uBgU.xyz * vNdc.y);
+  float az = atan(d.x, d.z);
+  float el = asin(clamp(d.y, -1.0, 1.0));
+  float v = (el - uBgH.x) * uBgH.z;
+  vec3 hc = texture(uHorizon, vec2(az / 6.2831853 + 0.5, clamp(v, 0.0, 1.0))).rgb;
+  vec3 rad = v < 0.0 ? (HAZE * 0.45 + SKY_GRD * 0.44) : (v > 1.0 ? mix(SKY_HOR, SKY_ZEN, pow(clamp(el / 0.34, 0.0, 1.0), 0.7)) : hc);
+  rad += SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
+  vec3 c = toneMap(rad);
+  float n = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+  oC = vec4(c + n / 255.0, 1.0);
+}`;
 const GL_POINT_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec4 aInst;
@@ -397,7 +495,7 @@ function makeWGL(stage, atlas) {
     for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name] = gl.getUniformLocation(p, info.name); }
     return { p, u };
   }
-  const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTR = prog(GL_TREE_VS, GL_TREE_FS), PP = prog(GL_POINT_VS, GL_POINT_FS);
+  const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTR = prog(GL_TREE_VS, GL_TREE_FS), PP = prog(GL_POINT_VS, GL_POINT_FS), PBG = prog(GL_BG_VS, GL_BG_FS);
   function texArray(arr, size, layers, levels) {
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
@@ -417,6 +515,24 @@ function makeWGL(stage, atlas) {
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D_ARRAY, wallsTex);
   gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D_ARRAY, roofsTex);
   gl.useProgram(PB.p); gl.uniform1i(PB.u.uWalls, 1); gl.uniform1i(PB.u.uRoofs, 2);
+  let horizonCfg = null;
+  if (atlas.horizon) {
+    const hz = atlas.horizon;
+    const hTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, hTex);
+    gl.texStorage2D(gl.TEXTURE_2D, hz.levels, gl.SRGB8_ALPHA8, hz.w, hz.h);
+    for (let lv = 0; lv < hz.levels; lv++) {
+      const w = Math.max(1, hz.w >> lv), h = Math.max(1, hz.h >> lv);
+      gl.texSubImage2D(gl.TEXTURE_2D, lv, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, hz.mips[lv]);
+    }
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.useProgram(PBG.p); gl.uniform1i(PBG.u.uHorizon, 0);
+    horizonCfg = { elMin: hz.elMin, elMax: hz.elMax, k: 1 / (hz.elMax - hz.elMin) };
+  }
+  const bgVao = gl.createVertexArray();
   const coneBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, coneBuf); gl.bufferData(gl.ARRAY_BUFFER, CONE_V, gl.STATIC_DRAW);
   const octaBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, octaBuf); gl.bufferData(gl.ARRAY_BUFFER, OCTA_V, gl.STATIC_DRAW);
   const buf = (target, data) => { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; };
@@ -480,10 +596,24 @@ function makeWGL(stage, atlas) {
     buildTrees(td, bytes) { const inst = decodeInstances(td, bytes, true); const { vao, ib } = instVao(coneBuf, inst); return { type: 'tree', vao, ib, count: bytes.byteLength >> 3, destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
     buildPoints(td, bytes) { const inst = decodeInstances(td, bytes, false); const { vao, ib } = instVao(octaBuf, inst); return { type: 'point', vao, ib, count: bytes.byteLength >> 3, destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
     render(st) {
-      const { vp, eye, now, tiles, landmarks } = st;
+      const { vp, eye, target, now, tiles, landmarks } = st;
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clearColor(CLEAR[0], CLEAR[1], CLEAR[2], 1); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
+      if (horizonCfg) {
+        const fwd = v3.norm(v3.sub(target, eye));
+        const rgt = v3.norm(v3.cross(fwd, [0, 1, 0]));
+        const upv = v3.cross(rgt, fwd);
+        const aspect = canvas.width / Math.max(1, canvas.height), th = Math.tan(25 * Math.PI / 180);
+        gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
+        gl.useProgram(PBG.p);
+        gl.uniform4f(PBG.u.uBgF, fwd[0], fwd[1], fwd[2], 0);
+        gl.uniform4f(PBG.u.uBgR, rgt[0] * th * aspect, rgt[1] * th * aspect, rgt[2] * th * aspect, 0);
+        gl.uniform4f(PBG.u.uBgU, upv[0] * th, upv[1] * th, upv[2] * th, 0);
+        gl.uniform4f(PBG.u.uBgH, horizonCfg.elMin, horizonCfg.elMax, horizonCfg.k, 0);
+        gl.bindVertexArray(bgVao); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.bindVertexArray(null);
+        gl.depthMask(true); gl.enable(gl.DEPTH_TEST);
+      }
       let tris = 0;
       for (const td of tiles) {
         const e = td.entry, ox = e.originX - MARGIN, oz = e.originZ - MARGIN, qr = e.qRange;

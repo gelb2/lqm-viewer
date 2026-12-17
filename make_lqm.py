@@ -839,30 +839,63 @@ def build_arch(cm, ring, c, ax, sc, y, a):
     for i in range(4, seg - 3, 3):
         cm.beam(ribs[0][1][i], ribs[1][1][i], 0.45, col, 4, M_STEEL)
 
+# ---------------------------------------------------------------- trees and street furniture
+# Instances keep the 8-byte layout (x, z, y as u16, then two bytes), sorted so each kind is one contiguous run:
+#   trees   byte 6 = shape * 16 + tint, byte 7 = height in decimetres
+#   points  byte 6 = kind, byte 7 = yaw (local +z turned towards the road), 256 steps a turn
+# Shapes: 0 round broadleaf, 1 upright oval, 2 pine, 3 cone. Tints index the table in props.js.
+TREE_SPECIES = {   # species -> (shape, tint, height m)
+    "은행나무": (1, 1, 11.0), "은행나무 암나무": (1, 1, 11.0), "양버즘나무": (0, 2, 13.0), "느티나무": (0, 3, 11.0),
+    "이팝나무": (0, 4, 7.0), "벚나무류": (0, 5, 7.0), "왕벚나무": (0, 5, 7.5), "회화나무": (0, 3, 9.0), "소나무": (2, 6, 7.0),
+    "금강송": (2, 6, 9.0), "반송": (0, 6, 3.5), "칠엽수": (0, 2, 9.0), "대왕참나무": (1, 3, 9.0), "메타세쿼이아": (3, 7, 15.0),
+    "배롱나무": (0, 8, 4.0), "단풍나무": (0, 8, 6.0), "복자기": (0, 8, 6.0), "튜울립나무": (1, 2, 10.0), "꽃사과나무": (0, 5, 4.5),
+    "살구나무": (0, 5, 5.0), "팽나무": (0, 3, 9.0), "산수유": (0, 4, 4.0), "라일락": (0, 4, 3.5), "공작단풍": (0, 8, 2.5),
+    "중국단풍": (0, 8, 7.0), "목련": (0, 4, 6.0), "무궁화": (0, 4, 3.0), "향나무": (3, 7, 4.0), "측백나무": (3, 7, 5.0),
+    "히말라야시다": (3, 7, 10.0), "선주목": (3, 7, 3.0), "잣나무류": (3, 7, 8.0), "느릅나무": (0, 3, 9.0),
+}
+TREE_DEFAULT = (0, 0, 7.0)
+POINT_KIND = {("lamps", None): 0, ("stops", None): 1, ("signals", None): 2, ("signals", "traffic_sign"): 3,
+              ("signals", "hydrant"): 4, ("signals", "subway_entrance"): 5, ("signals", "bench"): 6, ("signals", "power_box"): 7}
+
+def _inside_tile(pt):
+    return abs(pt[0]) <= TILE_HALF and abs(pt[1]) <= TILE_HALF
+
 def build_trees(d, terrain):
-    xs = []; ys = []; zs = []; sp = []; sc = []
+    rows = []
     for it in (d.get("vegetation") or {}).get("trees", []):
         pt = it.get("point")
-        if not pt: continue
+        if not pt or not _inside_tile(pt): continue
         name = it.get("speciesCode") or ""
-        hsh = int(hashlib.md5((name + "|" + str(it.get("id", ""))).encode()).hexdigest()[:8], 16)
-        xs.append(pt[0]); zs.append(pt[1]); ys.append(float(terrain.at(pt[0], pt[1])))
-        sp.append(int(hashlib.md5(name.encode()).hexdigest()[:2], 16) % 6); sc.append(2 + hsh % 4)
-    if not xs: return []
-    data = quant(xs, 480.0).tobytes() + quant(zs, 480.0).tobytes() + qy(ys).tobytes() + np.array(sp, dtype=np.uint8).tobytes() + np.array(sc, dtype=np.uint8).tobytes()
-    return [(2, 0, len(xs), 0, data)]
+        shape, tint, h = TREE_SPECIES.get(name, TREE_DEFAULT)
+        hsh = int(hashlib.md5(str(it.get("id", "")).encode()).hexdigest()[:8], 16)
+        h = h * (0.82 + 0.36 * ((hsh & 255) / 255.0))
+        rows.append((shape, pt[0], pt[1], float(terrain.at(pt[0], pt[1])), shape * 16 + tint, min(255, int(round(h * 10)))))
+    if not rows: return []
+    rows.sort(key=lambda r: r[0])
+    xs, zs, ys = [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]
+    data = quant(xs, 480.0).tobytes() + quant(zs, 480.0).tobytes() + qy(ys).tobytes() + np.array([r[4] for r in rows], dtype=np.uint8).tobytes() + np.array([r[5] for r in rows], dtype=np.uint8).tobytes()
+    return [(2, 0, len(rows), 0, data)]
 
 def build_points(d, terrain):
-    xs = []; ys = []; zs = []; kd = []
+    rows = []
     st = d.get("street") or {}
-    for k, code in (("lamps", 0), ("stops", 1), ("signals", 2)):
+    for k in ("lamps", "stops", "signals"):
         for it in (st.get(k) or []):
             pt = it.get("point")
-            if not pt: continue
-            xs.append(pt[0]); zs.append(pt[1]); ys.append(float(terrain.at(pt[0], pt[1]))); kd.append(code)
-    if not xs: return []
-    data = quant(xs, 480.0).tobytes() + quant(zs, 480.0).tobytes() + qy(ys).tobytes() + np.array(kd, dtype=np.uint8).tobytes() + b"\0" * len(xs)
-    return [(3, 0, len(xs), 0, data)]
+            if not pt or not _inside_tile(pt): continue
+            kind = POINT_KIND.get((k, it.get("role")))
+            if kind is None: continue
+            tr = it.get("toRoad")
+            if tr and (tr[0] or tr[1]):
+                a = math.atan2(tr[0], tr[1])
+            else:
+                a = (int(hashlib.md5(str(it.get("id", "")).encode()).hexdigest()[:4], 16) / 65536.0) * 2 * math.pi
+            rows.append((kind, pt[0], pt[1], float(terrain.at(pt[0], pt[1])), int(round(a / (2 * math.pi) * 256)) % 256))
+    if not rows: return []
+    rows.sort(key=lambda r: r[0])
+    xs, zs, ys = [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]
+    data = quant(xs, 480.0).tobytes() + quant(zs, 480.0).tobytes() + qy(ys).tobytes() + np.array([r[0] for r in rows], dtype=np.uint8).tobytes() + np.array([r[4] for r in rows], dtype=np.uint8).tobytes()
+    return [(3, 0, len(rows), 0, data)]
 
 def grid_part(level, px, pz, leaf_terrain):
     tileM = 960.0 * (1 << level); half = tileM / 2.0
@@ -1080,6 +1113,101 @@ def pack_payload(parts, level, tx, tz):
     head = struct.pack("<2shhHHII", b"TL", tx, tz, len(parts), level, 0, 0).ljust(32, b"\0")
     return head + bytes(table) + bytes(body), len(parts)
 
+def build_horizon(dirs):
+    """Bake a 360-degree horizon band (azimuth x elevation) from the surveyed tile elevations:
+    distant ridge silhouette + hazy city band + ground haze, so the world does not end at the last tile."""
+    tiles = []
+    for dd in dirs:
+        tx, tz = [int(x) for x in dd.split("_")]
+        p = os.path.join(SRC, dd)
+        f = next((x for x in os.listdir(p) if x.startswith("elevation")), None)
+        if not f: continue
+        el = json.load(gzip.open(os.path.join(p, f)))["data"]
+        tiles.append((tx, tz, el))
+    if not tiles: return None
+    tx0 = min(t[0] for t in tiles); tx1 = max(t[0] for t in tiles)
+    tz0 = min(t[1] for t in tiles); tz1 = max(t[1] for t in tiles)
+    nx = (tx1 - tx0) * 80 + 89; nz = (tz1 - tz0) * 80 + 89
+    H = np.zeros((nz, nx), dtype=np.float32)
+    for tx, tz, el in tiles:
+        cols = int(el.get("cols") or 89); rows = int(el.get("rows") or 89)
+        ox, oz = el.get("origin") or [-528, -528]
+        h = np.asarray(el.get("heights"), dtype=np.float32).reshape(rows, cols)
+        gx = int(round(((tx - tx0) * 960 + (ox + 528)) / 12.0))
+        gz = int(round(((tz - tz0) * 960 + (oz + 528)) / 12.0))
+        if gx < 0 or gz < 0 or gx + cols > nx or gz + rows > nz: continue
+        H[gz:gz + rows, gx:gx + cols] = h
+    X0 = tx0 * 960 + 480 - 528.0; Z0 = tz0 * 960 + 480 - 528.0
+    ex = X0 + (nx - 1) * 6.0; ez = Z0 + (nz - 1) * 6.0
+    ix0 = int(round((ex - X0) / 12.0)); iz0 = int(round((ez - Z0) / 12.0))
+    eye_h = float(H[iz0, ix0]) + 60.0
+    W, HH = 2048, 128
+    el_min, el_max = -0.12, 0.30
+    az = (np.arange(W, dtype=np.float64) + 0.5) / W * 2.0 * np.pi - np.pi
+    max_el = np.full(W, 0.004); max_d = np.full(W, 14000.0)
+    dists = 260.0 * (1.028 ** np.arange(0, 200))
+    sx = np.sin(az)[:, None]; cz = np.cos(az)[:, None]
+    cols = np.arange(W)
+    for st in range(0, len(dists), 25):
+        d = dists[st:st + 25][None, :]
+        wx = ex + sx * d; wz = ez + cz * d
+        ix = np.rint((wx - X0) / 12.0).astype(np.int32); iz = np.rint((wz - Z0) / 12.0).astype(np.int32)
+        inside = (ix >= 0) & (ix < nx) & (iz >= 0) & (iz < nz)
+        hgt = np.zeros_like(wx)
+        hgt[inside] = H[np.clip(iz, 0, nz - 1), np.clip(ix, 0, nx - 1)][inside]
+        ang = np.arctan2(hgt - eye_h, d)
+        ang[~inside] = -1.0
+        k = np.argmax(ang, axis=1)
+        top = ang[cols, k]; topd = d[0, k]
+        upd = top > max_el
+        max_el = np.where(upd, top, max_el); max_d = np.where(upd, topd, max_d)
+    north = 0.5 - 0.5 * np.cos(az)
+    ridge = 0.5 + 0.25 * np.sin(az * 5.0 + 0.4) + 0.17 * np.sin(az * 11.0 + 1.7) + 0.12 * np.sin(az * 23.0 + 0.3) + 0.10 * np.sin(az * 47.0 + 2.1)
+    ridge = np.clip(ridge, 0.0, 1.0)
+    far_el = 0.006 + (0.010 + 0.018 * north) * ridge + 0.004 * north
+    use_far = far_el > max_el
+    max_el = np.where(use_far, far_el, max_el); max_d = np.where(use_far, 24000.0, max_d)
+    def lin(h):
+        v = np.array(TX.hex_rgba(h)[:3], dtype=np.float64) / 255.0
+        return np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
+    HAZE = lin('#a3bfdf'); SKY_HOR = lin('#b9d3e4'); SKY_ZEN = lin('#2f70b8')
+    MGREEN = lin('#33473a'); CITY_A = lin('#8a7f70'); CITY_B = lin('#6f7680'); GROUND = lin('#6a6a5e')
+    rows = (np.arange(HH) + 0.5) / HH
+    el = (el_min + rows * (el_max - el_min))[:, None]
+    E = max_el[None, :]; D = max_d[None, :]
+    tsky = np.clip(el / 0.34, 0.0, 1.0) ** 0.7
+    sky = SKY_HOR[None, None, :] * (1.0 - tsky[:, :, None]) + SKY_ZEN[None, None, :] * tsky[:, :, None]
+    hz = (1.0 - np.exp(-D * 6.0e-5))
+    mcol = MGREEN[None, None, :] * (1.0 - hz[:, :, None]) + HAZE[None, None, :] * hz[:, :, None]
+    depth = np.maximum(E - el, 0.0)
+    shade = 1.0 + 0.12 * np.exp(-((depth - 0.004) / 0.006) ** 2) - 0.08 * np.clip((depth - 0.02) / 0.06, 0.0, 1.0)
+    mcol = mcol * shade[:, :, None]
+    low = (HAZE * 0.55 + SKY_HOR * 0.45) * 1.02
+    lf = np.clip((depth - 0.008) / 0.10, 0.0, 1.0) * 0.85
+    mcol = mcol * (1.0 - lf[:, :, None]) + low[None, None, :] * lf[:, :, None]
+    streak = 0.5 + 0.25 * np.sin(az * 131.0 + 0.3) * np.sin(az * 53.0 + 1.1) + 0.25 * np.sin(az * 311.0 + 2.0)
+    mixc = (0.5 + 0.5 * streak)[None, :, None]
+    city = CITY_A[None, None, :] * (1.0 - mixc) + CITY_B[None, None, :] * mixc
+    city = city * (0.88 + 0.14 * np.sin(az * 293.0))[None, :, None]
+    city = city * 0.55 + HAZE * 0.45
+    cmask_top = np.minimum(E, 0.030)
+    cm = np.clip((cmask_top - el) / 0.012, 0.0, 1.0) * np.clip((el + 0.05) / 0.01, 0.0, 1.0)
+    mcol = mcol * (1.0 - cm[:, :, None]) + city * cm[:, :, None]
+    rad = np.where((el < E)[:, :, None], mcol, sky)
+    g = np.clip(-el / 0.12, 0.0, 1.0)
+    ground = HAZE[None, None, :] * (1.0 - 0.55 * g[:, :, None]) + GROUND[None, None, :] * (0.44 * g[:, :, None])
+    rad = np.where((el < 0.0)[:, :, None], ground, rad)
+    lin_img = np.clip(rad, 0.0, 1.0)
+    mips = []
+    while True:
+        rgba = np.concatenate([TX.lin_to_srgb8(lin_img), np.full(lin_img.shape[:2] + (1,), 255, dtype=np.uint8)], axis=2)
+        mips.append(rgba.tobytes())
+        if lin_img.shape[1] == 1 and lin_img.shape[0] == 1: break
+        v = (lin_img[0::2] + lin_img[1::2]) * 0.5 if lin_img.shape[0] >= 2 else lin_img
+        lin_img = (v[:, 0::2] + v[:, 1::2]) * 0.5
+    print("horizon %dx%d levels=%d el %.3f..%.3f raw %.2fMB" % (W, HH, len(mips), el_min, el_max, sum(len(m) for m in mips) / 1e6))
+    return {'w': W, 'h': HH, 'levels': len(mips), 'elMin': el_min, 'elMax': el_max, 'mips': mips}
+
 def build_leaf_payload(d, terrain, boxes, tx, tz):
     parts = []
     parts.extend(grid_part(0, 0, 0, None) if False else [])
@@ -1104,11 +1232,12 @@ def build_leaf_payload(d, terrain, boxes, tx, tz):
     return parts
 
 t0 = time.time()
-atlas_stored, atlas_raw, atlas_meta = TX.build_atlas()
-WALL_AVG = atlas_meta['wall_avg']; ROOF_AVG = atlas_meta['roof_avg']
-print('atlas raw %.2fMB stored %.2fMB' % (len(atlas_raw)/1e6, len(atlas_stored)/1e6))
 dirs = sorted(dd for dd in os.listdir(SRC) if os.path.isdir(os.path.join(SRC, dd)))
 if os.environ.get("LQM_ONLY"): dirs = [dd for dd in dirs if dd in os.environ["LQM_ONLY"].split(",")]
+horizon = build_horizon(dirs)
+atlas_stored, atlas_raw, atlas_meta = TX.build_atlas(horizon)
+WALL_AVG = atlas_meta['wall_avg']; ROOF_AVG = atlas_meta['roof_avg']
+print('atlas raw %.2fMB stored %.2fMB' % (len(atlas_raw)/1e6, len(atlas_stored)/1e6))
 find_arch_sites(sorted(dd for dd in os.listdir(SRC) if os.path.isdir(os.path.join(SRC, dd))))
 leaf_entries = []   # (level, tx, tz, payload, partCount)
 leaf_terrain = {}   # (tx,tz) -> Terrain

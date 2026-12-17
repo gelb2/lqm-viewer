@@ -66,7 +66,9 @@ export async function loadAtlas(header) {
   if (new TextDecoder().decode(raw.subarray(0, 4)) !== 'LQA1') throw new Error('아틀라스 형식 오류');
   const wallSize = dv.getUint32(4, true), wallLayers = dv.getUint32(8, true), roofSize = dv.getUint32(12, true), roofLayers = dv.getUint32(16, true);
   const wallLevels = dv.getUint32(20, true), roofLevels = dv.getUint32(24, true);
-  let off = 28;
+  const horW = dv.getUint32(28, true), horH = dv.getUint32(32, true), horLevels = dv.getUint32(36, true);
+  const elMin = dv.getFloat32(44, true), elMax = dv.getFloat32(48, true);
+  let off = 60;
   const walls = [], roofs = [];
   for (let lv = 0; lv < wallLevels; lv++) {
     const w = wallSize >> lv, row = [];
@@ -78,7 +80,16 @@ export async function loadAtlas(header) {
     for (let l = 0; l < roofLayers; l++) { row.push(raw.subarray(off, off + w * w * 4)); off += w * w * 4; }
     roofs.push(row);
   }
-  return { wallSize, wallLayers, roofSize, roofLayers, wallLevels, roofLevels, walls, roofs };
+  let horizon = null;
+  if (horLevels > 0) {
+    const mips = [];
+    for (let lv = 0; lv < horLevels; lv++) {
+      const w = Math.max(1, horW >> lv), h = Math.max(1, horH >> lv);
+      mips.push(raw.subarray(off, off + w * h * 4)); off += w * h * 4;
+    }
+    horizon = { w: horW, h: horH, levels: horLevels, elMin, elMax, mips };
+  }
+  return { wallSize, wallLayers, roofSize, roofLayers, wallLevels, roofLevels, walls, roofs, horizon };
 }
 
 export function makeBlockReader(header, table) {
@@ -149,24 +160,19 @@ export function decodeTerrain(e, bytes) {
   }
   return { vdata, idx };
 }
+/** Tree or point instances: x, y, z (world metres) and w = byte6 * 256 + byte7 (see make_lqm.py), plus the kind of
+ * each (tree shape, or furniture kind), which the bake has sorted into contiguous runs. */
 export function decodeInstances(td, bytes, isTree) {
   const n = Math.floor(bytes.byteLength / 8), base = bytes.byteOffset;
   const x = new Uint16Array(bytes.buffer, base, n), z = new Uint16Array(bytes.buffer, base + n * 2, n), y = new Uint16Array(bytes.buffer, base + n * 4, n);
-  const out = new Float32Array(n * 4), e = td.entry, R = e.qRange;
-  if (isTree) {
-    const sp = bytes.subarray(n * 6, n * 7), sc = bytes.subarray(n * 7, n * 8);
-    for (let i = 0; i < n; i++) {
-      out[i * 4] = e.originX - MARGIN + (x[i] / 65535) * R; out[i * 4 + 1] = (y[i] / 65535) * YMAX;
-      out[i * 4 + 2] = e.originZ - MARGIN + (z[i] / 65535) * R; out[i * 4 + 3] = sp[i] * 100 + sc[i];
-    }
-  } else {
-    const kind = bytes.subarray(n * 6, n * 7);
-    for (let i = 0; i < n; i++) {
-      out[i * 4] = e.originX - MARGIN + (x[i] / 65535) * R; out[i * 4 + 1] = (y[i] / 65535) * YMAX + 0.6;
-      out[i * 4 + 2] = e.originZ - MARGIN + (z[i] / 65535) * R; out[i * 4 + 3] = kind[i];
-    }
+  const b6 = bytes.subarray(n * 6, n * 7), b7 = bytes.subarray(n * 7, n * 8);
+  const out = new Float32Array(n * 4), kinds = new Uint8Array(n), e = td.entry, R = e.qRange, lift = isTree ? 0.4 : 0.75;
+  for (let i = 0; i < n; i++) {
+    out[i * 4] = e.originX - MARGIN + (x[i] / 65535) * R; out[i * 4 + 1] = (y[i] / 65535) * YMAX + lift;
+    out[i * 4 + 2] = e.originZ - MARGIN + (z[i] / 65535) * R; out[i * 4 + 3] = b6[i] * 256 + b7[i];
+    kinds[i] = isTree ? b6[i] >> 4 : b6[i];
   }
-  return out;
+  return { inst: out, kinds };
 }
 export function staticCone() {
   const sides = 5, rad = 1.8, hgt = 5.6, out = [];

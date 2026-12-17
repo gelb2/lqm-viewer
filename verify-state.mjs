@@ -50,10 +50,13 @@ s = advance(s, NOW + 500 + 300, 0.016, null);
 assert.equal(s.tiles[entry.key].visuals[0].alpha, 1);
 assert.equal(s.tiles[entry.key].visuals[0].fade, null);
 
-// 7) moving far beyond cull distance removes the tile from state (shell sweep frees GPU resources)
+// 7) moving far beyond cull distance keeps the tile for the grace period, then unloads (shell sweep frees resources)
 const far = { ...s, camera: { ...s.camera, target: [50000, 10, 50000], offset: [200, 235, 400], fly: null } };
 r = reduce({ ...far, _lastSched: -1e9 }, { type: 'schedule', now: NOW + 2000, force: true });
-assert.equal(Object.keys(r.state.tiles).length, 0);
+assert.equal(Object.keys(r.state.tiles).length, 1, 'grace keeps recently wanted tile');
+s = r.state;
+r = reduce({ ...s, _lastSched: -1e9 }, { type: 'schedule', now: NOW + 400 + 2600, force: true });
+assert.equal(Object.keys(r.state.tiles).length, 0, 'tile unloads after grace');
 
 // 8) failure is recorded on the tile and does not leave a stuck job
 let s2 = reduce(makeInitialState(packInfo), { type: 'schedule', now: NOW, force: true });
