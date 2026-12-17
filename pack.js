@@ -44,6 +44,7 @@ export async function loadPackInfo() {
       qRange: tileMeters + 2 * MARGIN,
       partCount: mdv.getUint16(p + 6, true), flags: mdv.getUint16(p + 8, true),
       firstBlock: mdv.getUint32(p + 10, true), blockCount: mdv.getUint32(p + 14, true), payloadBytes: mdv.getUint32(p + 18, true),
+      baseBlocks: mdv.getUint32(p + 22, true),
     };
     dir.set(e.key, e);
     if (level === 0) leaves.push(e);
@@ -94,37 +95,83 @@ export async function loadAtlas(header) {
 
 export function makeBlockReader(header, table) {
   const blockCache = new Map();
-  async function getBlock(i) {
-    if (blockCache.has(i)) return blockCache.get(i);
-    const m = table[i], off = header.dataStart + i * BLK;
-    const buf = new Uint8Array(await (await fetch(PACK, { headers: { Range: `bytes=${off}-${off + m.storedLen - 1}` } })).arrayBuffer());
-    let out = buf;
-    if (m.codec === 1) {
-      const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
-      out = new Uint8Array(await new Response(stream).arrayBuffer());
-    }
-    blockCache.set(i, out);
-    if (blockCache.size > 4000) blockCache.delete(blockCache.keys().next().value);
-    return out;
+  // blocks are stored back-to-back: block i starts at dataStart + prefix sum of storedLen
+  const offsets = new Float64Array(table.length + 1);
+  for (let i = 0; i < table.length; i++) offsets[i + 1] = offsets[i] + table[i].storedLen;
+  const blockOff = i => header.dataStart + offsets[i];
+  const CACHE_MAX = 1200;
+  async function inflate(buf, codec) {
+    if (codec !== 1) return buf;
+    const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
   }
-  async function getBytes(absOff, len) {
-    const out = new Uint8Array(len); let done = 0;
-    while (done < len) {
-      const pos = absOff + done, bi = Math.floor(pos / BLK), inBlk = pos - bi * BLK;
-      const take = Math.min(len - done, BLK - inBlk), blk = await getBlock(bi);
-      out.set(blk.subarray(inBlk, inBlk + take), done); done += take;
+  // Load blocks [b0..b1]: each contiguous run of missing blocks is one HTTP Range request.
+  async function loadBlocks(b0, b1) {
+    let b = b0;
+    while (b <= b1) {
+      if (blockCache.has(b)) { b++; continue; }
+      let end = b;
+      while (end + 1 <= b1 && !blockCache.has(end + 1)) end++;
+      const startOff = blockOff(b), endOff = blockOff(end + 1) - 1;
+      const raw = new Uint8Array(await (await fetch(PACK, { headers: { Range: `bytes=${startOff}-${endOff}` } })).arrayBuffer());
+      const parts = []; let pos = 0;
+      for (let k = b; k <= end; k++) {
+        const m = table[k];
+        parts.push({ k, data: raw.subarray(pos, pos + m.storedLen), codec: m.codec });
+        pos += m.storedLen;
+      }
+      const outs = await Promise.all(parts.map(async p => ({ k: p.k, out: await inflate(p.data, p.codec) })));
+      for (const o of outs) {
+        blockCache.set(o.k, o.out);
+        if (blockCache.size > CACHE_MAX) blockCache.delete(blockCache.keys().next().value);
+      }
+      b = end + 1;
+    }
+  }
+  async function getBlock(i) {
+    if (!blockCache.has(i)) await loadBlocks(i, i);
+    return blockCache.get(i);
+  }
+  // Fetch relative payload blocks [firstRel .. firstRel+count-1] of tile e in one request (if contiguous and missing).
+  async function fetchBlocks(e, firstRel, count) {
+    if (count <= 0) return;
+    await loadBlocks(e.firstBlock + firstRel, e.firstBlock + firstRel + count - 1);
+  }
+  function slicePart(e, part) {
+    const out = new Uint8Array(part.byteLength);
+    const b0 = Math.floor(part.byteOffset / BLK);
+    let k = b0, off = part.byteOffset - b0 * BLK, done = 0;
+    while (done < part.byteLength) {
+      const blk = blockCache.get(e.firstBlock + k);
+      const take = Math.min(part.byteLength - done, blk.length - off);
+      out.set(blk.subarray(off, off + take), done); done += take; k++; off = 0;
     }
     return out;
   }
   async function fetchPartBytes(e, part) {
-    const abs = e.firstBlock * BLK + part.byteOffset;
-    const b0 = Math.floor(abs / BLK), b1 = Math.floor((abs + part.byteLength - 1) / BLK);
-    const need = [];
-    for (let b = b0; b <= b1; b++) if (!blockCache.has(b)) need.push(getBlock(b));
-    if (need.length) await Promise.all(need);
-    return getBytes(abs, part.byteLength);
+    const b0 = Math.floor(part.byteOffset / BLK), b1 = Math.floor((part.byteOffset + part.byteLength - 1) / BLK);
+    await loadBlocks(e.firstBlock + b0, e.firstBlock + b1);
+    return slicePart(e, part);
   }
-  return { blockCache, getBlock, getBytes, fetchPartBytes };
+  // Fetch many parts of one tile; missing blocks from all parts are merged into contiguous Range runs.
+  async function fetchParts(e, parts) {
+    const need = [];
+    for (const p of parts) {
+      if (!p) continue;
+      const b0 = e.firstBlock + Math.floor(p.byteOffset / BLK);
+      const b1 = e.firstBlock + Math.floor((p.byteOffset + p.byteLength - 1) / BLK);
+      for (let k = b0; k <= b1; k++) if (!blockCache.has(k)) need.push(k);
+    }
+    need.sort((a, b) => a - b);
+    for (let i = 0; i < need.length;) {
+      let j = i;
+      while (j + 1 < need.length && need[j + 1] === need[j] + 1) j++;
+      await loadBlocks(need[i], need[j]);
+      i = j + 1;
+    }
+    return parts.map(p => p ? slicePart(e, p) : null);
+  }
+  return { blockCache, getBlock, loadBlocks, fetchBlocks, fetchPartBytes, fetchParts };
 }
 
 export function parseParts(block) {

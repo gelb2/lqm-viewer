@@ -1304,7 +1304,7 @@ def pack_colored(m, kind, pal=0):
 
 def pack_payload(parts, level, tx, tz):
     head_len = 32; table_len = 20 * len(parts)
-    body = bytearray(); table = bytearray()
+    body = bytearray(); table = bytearray(); base_blocks = 0
     for p in parts:
         kind, pal, cnt, idxc, data = p[:5]
         scale = p[5] if len(p) > 5 else 0
@@ -1315,10 +1315,12 @@ def pack_payload(parts, level, tx, tz):
         pad = (-len(body)) % 8; body += b"\0" * pad; rel += pad
         table += struct.pack("<BBHIIII", kind, pal, scale, cnt, idxc, rel, len(data))
         body += data
+        if kind in (0, 2, 3, 5):   # base parts come first; the whole base + parts table is one block run
+            base_blocks = max(base_blocks, (rel + len(data) + BLK - 1) // BLK)
         if kind == 1:
             body += b"\0" * ((-(head_len + table_len + len(body))) % BLK)
     head = struct.pack("<2shhHHII", b"TL", tx, tz, len(parts), level, 0, 0).ljust(32, b"\0")
-    return head + bytes(table) + bytes(body), len(parts)
+    return head + bytes(table) + bytes(body), len(parts), base_blocks
 
 def build_horizon(dirs):
     """Bake a 360-degree horizon band (azimuth x elevation) from the surveyed tile elevations:
@@ -1425,15 +1427,16 @@ def build_leaf_payload(d, terrain, boxes, tx, tz):
     hs = terrain.at(gx, gz)
     hq = np.clip(np.rint(hs * 10.0), 0, 65535).astype(np.uint16)
     parts.append((0, 0, hq.size, 0, struct.pack("<II", cols, cols) + hq.tobytes()))
+    # base parts form the first contiguous block run so one Range request loads the whole ground/base layer
+    parts.extend(build_grounds(d, terrain, tx, tz))
+    parts.extend(build_trees(d, terrain, tx, tz))
+    parts.extend(build_points(d, terrain, tx, tz))
     b = (d.get("structures") or {}).get("buildings") or []
     parts.extend(building_mesh_near(b, terrain))
     # building detail scales (mip chain): 1 = most buildings, 2 = larger, 3 = landmark-scale boxes only
     for (sc, minA, minH) in ((1, 50.0, 12.0), (2, 200.0, 24.0), (3, 700.0, 40.0)):
         kept = [bx for bx in boxes if (bx[1] - bx[0]) * (bx[3] - bx[2]) >= minA or (bx[5] - bx[4]) >= minH]
         parts.extend(box_mesh(kept, 480.0, sc))
-    parts.extend(build_grounds(d, terrain, tx, tz))
-    parts.extend(build_trees(d, terrain, tx, tz))
-    parts.extend(build_points(d, terrain, tx, tz))
     if (tx, tz) == (-12, 0):
         parts.extend(build_namsan_tower(terrain, tx, tz))
     return parts
@@ -1462,8 +1465,8 @@ for ti, td in enumerate(dirs):
     leaf_terrain[(tx, tz)] = terrain
     leaf_boxes_world[(tx, tz)] = [(tx * 960 + 480 + x0, tx * 960 + 480 + x1, tz * 960 + 480 + z0, tz * 960 + 480 + z1, base, top) for (x0, x1, z0, z1, base, top, _wr, _rr) in boxes]
     parts = build_leaf_payload(layers, terrain, boxes, tx, tz)
-    payload, pc = pack_payload(parts, 0, tx, tz)
-    leaf_entries.append((0, tx, tz, payload, pc))
+    payload, pc, bb = pack_payload(parts, 0, tx, tz)
+    leaf_entries.append((0, tx, tz, payload, pc, bb))
     if ti % 30 == 0: print("  leaf", ti, td, f"{len(payload)/1e6:.2f}MB", round(time.time() - t0, 1), "s")
 
 # detail scales are stored inside each leaf tile as separate parts (mip chain)
@@ -1471,7 +1474,7 @@ all_entries = leaf_entries
 
 # pack
 entries = []; data_blocks = []; block_meta = []; first_block = 0
-for level, tx, tz, payload, partCount in all_entries:
+for level, tx, tz, payload, partCount, baseBlocks in all_entries:
     padlen = (-len(payload)) % BLK
     padded = payload + b"\0" * padlen
     nblocks = len(padded) // BLK
@@ -1481,20 +1484,20 @@ for level, tx, tz, payload, partCount in all_entries:
         if len(gz) < len(raw): data_blocks.append(gz); block_meta.append((len(raw), len(gz), 1))
         else: data_blocks.append(raw); block_meta.append((len(raw), len(raw), 0))
     flags_lm = 1 if (level == 0 and (tx, tz) == (-12, 0)) else 0
-    entries.append((level, tx, tz, partCount, flags_lm, first_block, nblocks, len(payload)))
+    entries.append((level, tx, tz, partCount, flags_lm, first_block, nblocks, len(payload), baseBlocks))
     first_block += nblocks
 
 dir_buf = bytearray(struct.pack("<I", len(entries)))
-for level, tx, tz, partCount, fl, fb, nb, pb in entries:
-    dir_buf += struct.pack("<BxhhHHIIII6x", level, tx, tz, partCount, fl, fb, nb, pb, 0)
+for level, tx, tz, partCount, fl, fb, nb, pb, bb in entries:
+    dir_buf += struct.pack("<BxhhHHIIII6x", level, tx, tz, partCount, fl, fb, nb, pb, bb)
 table_buf = bytearray()
 for rawLen, storedLen, codec in block_meta:
     table_buf += struct.pack("<IIBB2x", rawLen, storedLen, codec, 0)
 
 dir_off = PAGE
 table_off = dir_off + len(dir_buf); table_off += (-table_off) % 16
-data_start = table_off + len(table_buf); data_start += (-data_start) % BLK   # block aligned!
-blocks_end = data_start + len(block_meta) * BLK
+data_start = table_off + len(table_buf); data_start += (-data_start) % PAGE
+blocks_end = data_start + sum(m[1] for m in block_meta)
 atlas_off = blocks_end + (-blocks_end) % PAGE
 atlas_stored_len = len(atlas_stored)
 file_bytes = atlas_off + atlas_stored_len
@@ -1507,10 +1510,9 @@ with open(OUT, "wb") as f:
     f.write(table_buf)
     f.write(b"\0" * (data_start - (table_off + len(table_buf))))
     pos = data_start
-    for i, (b, (rawLen, storedLen, codec)) in enumerate(zip(data_blocks, block_meta)):
-        f.write(b); pos += storedLen
-        nxt = data_start + (i + 1) * BLK
-        if nxt > pos: f.write(b"\0" * (nxt - pos)); pos = nxt
+    for b in data_blocks:
+        f.write(b)
+    pos = data_start + sum(m[1] for m in block_meta)
     f.write(b"\0" * (atlas_off - pos))
     f.write(atlas_stored)
 raw_total = sum(m[0] for m in block_meta) + len(atlas_raw); comp_total = sum(m[1] for m in block_meta) + atlas_stored_len

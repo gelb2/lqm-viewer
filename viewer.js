@@ -73,15 +73,22 @@ function sweep(s) {
       try {
         const e = packInfo.dir.get(job.key);
         if (job.type === 'base') {
+          // base parts (terrain/ground/trees/points) occupy the first contiguous block run: one Range request
+          await reader.fetchBlocks(e, 0, Math.max(1, e.baseBlocks || 1));
           const first = await reader.getBlock(e.firstBlock);
           const parts = parseParts(first);
           const L = cmd.layers;
           const raw = { terrain: null, ground: null, trees: null, points: null };
-          for (const part of parts) {
-            if (part.kind === 0 && L.terrain) raw.terrain = R.buildTerrain(e, await reader.fetchPartBytes(e, part));
-            else if (part.kind === 5 && L.ground) raw.ground = R.buildColored(e, await reader.fetchPartBytes(e, part), part);
-            else if (part.kind === 2 && L.trees) raw.trees = R.buildTrees({ entry: e }, await reader.fetchPartBytes(e, part));
-            else if (part.kind === 3 && L.points) raw.points = R.buildPoints({ entry: e }, await reader.fetchPartBytes(e, part));
+          const want = parts.filter(part =>
+            (part.kind === 0 && L.terrain) || (part.kind === 5 && L.ground) ||
+            (part.kind === 2 && L.trees) || (part.kind === 3 && L.points));
+          const blobs = await reader.fetchParts(e, want);
+          for (let i = 0; i < want.length; i++) {
+            const part = want[i], bytes = blobs[i];
+            if (part.kind === 0) raw.terrain = R.buildTerrain(e, bytes);
+            else if (part.kind === 5) raw.ground = R.buildColored(e, bytes, part);
+            else if (part.kind === 2) raw.trees = R.buildTrees({ entry: e }, bytes);
+            else if (part.kind === 3) raw.points = R.buildPoints({ entry: e }, bytes);
           }
           const baseUbo = R.makeUbo(e, 1);
           const res = {
@@ -91,10 +98,11 @@ function sweep(s) {
           };
           dispatch({ type: 'baseReady', jobId: job.id, key: job.key, parts, res });
         } else {
+          // one building part per scale: all its blocks in a single Range request
+          const ps = cmd.parts || [];
+          const blobs = await reader.fetchParts(e, ps);
           const made = [];
-          for (const part of (cmd.parts || [])) {
-            made.push({ res: R.buildBuilding(await reader.fetchPartBytes(e, part), part), ubo: R.makeUbo(e, 0) });
-          }
+          for (let i = 0; i < ps.length; i++) made.push({ res: R.buildBuilding(blobs[i], ps[i]), ubo: R.makeUbo(e, 0) });
           const recs = made.map(m => ({ resId: register(m.res), uboId: register(m.ubo) }));
           for (const r of recs) alphaCache.set(r.uboId, 0);
           dispatch({ type: 'scaleReady', jobId: job.id, key: job.key, scale: job.scale, recs, now: performance.now() });

@@ -70,19 +70,21 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
   - **지평선 배경(구면 메시 아님)**: 전체 화면 삼각형 하나를 깊이 쓰기 없이 먼저 그리고, 카메라 basis로 월드 시선 광선을 복원해 `az=atan2(x,z)`, `el=asin(y)`로 **지평선 대(帯) 파노라마**(2048×128, el −6.9°..+17.2°)를 샘플. 원천 표고 타일 전체(12m 격자)에서 중심 시점 기준 방위별 최고 고도각을 레이캐스팅해 능선 실루엣·거리별 대기 원근·먼 시가지 안개 띠·지면 안개를 선형 광으로 베이크했고, 밴드 밖은 같은 하늘/지면 그라디언트로 이어지며 태양 글로우·톤맵은 다른 셰이더와 동일(`toneMap`). 마지막 타일 뒤가 허공이 아니라 서울 분지의 산 능선과 안개로 이어짐.
   `texture_2d_array`/`sampler2DArray` 2개(벽 13층 512px, 지붕 22층 256px, sRGB 포맷)를 밉맵+repeat+선형 필터로 샘플. 면 법선은 카메라 기준 상대 좌표의 미분으로 구한다(월드 좌표 x≈-11700m에서는 f32가 1mm 단위라 근접 시 법선이 픽셀마다 튀었다).
   겹치는 원천 외곽선 때문에 몇 mm 차이로 겹친 벽은 건물마다 `seed & 7` × 1.2cm만큼 카메라 쪽으로 당겨 한쪽이 항상 이기게 한다.
-- **`pack.js`**: LQM 팩 Range 로더(64KB 블록 gzip 해제·LRU 캐시), 파트 파서, CPU 디코더, 아틀라스 로더(팩 끝의 gzip 아틀라스 Range 요청·해제·밉체인 파싱).
+- **`pack.js`**: LQM 팩 Range 로더, 파트 파서, CPU 디코더, 아틀라스 로더(팩 끝의 gzip 아틀라스 Range 요청·해제·밉체인 파싱).
+  - 블록은 파일에 **빈틈없이 연속 저장**되고 블록 i 파일 오프셋은 블록 테이블 `storedLen`의 누적합(`dataStart + Σ_{j<i} storedLen_j`)입니다. 예전 64KB 고정 슬롯 패딩(파일 284MB 중 실제 101MB)이 사라졌습니다.
+  - **Range 요청 배치**: 미캐시 블록의 연속 구간을 하나의 Range 요청으로 묶고(`loadBlocks`), 한 파트의 모든 블록(`fetchPartBytes`)·한 타일의 여러 파트(`fetchParts`)를 연속 구간별 1요청으로 받습니다. 베이크는 타일 payload 앞머리에 base 파트(지형·지면·수목·시설점)를 연속 블록 런으로 배치하고 디렉터리에 `baseBlocks`를 기록하므로, base 작업은 **타일당 Range 요청 1회**로 파트 테이블+base 전체를 받고, 스케일 작업은 건물 파트당 1회로 끝납니다. 디코드한 블록 캐시는 1200블록 LRU(약 75MB 상한)로 제한합니다.
 - **`math.js`**: 벡터·투영/뷰 행렬.
 
 ## 팩 포맷 (`LQM1`)
 
-- 페이지 4096B, 블록 65536B 고정 슬롯(블록 i 파일 오프셋 = `dataStart + i*BLK`). 블록별 gzip(codec 1) 또는 raw(codec 0).
-- 헤더 페이지 → 타일 디렉터리(32B/엔트리: level, tx, tz, partCount, flags, firstBlock, blockCount, payloadBytes) → 블록 테이블(12B) → 데이터 블록. 헤더 offset 64: `atlasOff(Q), atlasStored(Q), atlasRaw(Q), codec(B)` — 블록 뒤 4096 정렬 위치에 gzip 아틀라스(벽 13×512px + 지붕 22×256px RGBA8 sRGB 밉체인 + 지평선 대 2048×128 RGBA8 sRGB 12밉, raw 27.26MB → 저장 3.47MB; 지평선 대 자체는 raw 1.40MB).
+- 페이지 4096B, 블록 원본 65536B 단위 gzip(codec 1) 또는 raw(codec 0)을 **연속 저장**(파일 오프셋 = `dataStart + Σ_{j<i} storedLen_j`; 고정 슬롯/패딩 없음).
+- 헤더 페이지 → 타일 디렉터리(32B/엔트리: level, tx, tz, partCount, flags, firstBlock, blockCount, payloadBytes, `baseBlocks`(base 파트가 차지하는 앞쪽 연속 블록 수)) → 블록 테이블(12B: rawLen, storedLen, codec) → 데이터 블록(연속) → 아틀라스. 헤더 offset 64: `atlasOff(Q), atlasStored(Q), atlasRaw(Q), codec(B)` — 데이터 블록 끝 4096 정렬 위치에 gzip 아틀라스(벽 13×512px + 지붕 22×256px RGBA8 sRGB 밉체인 + 지평선 대 2048×128 RGBA8 sRGB 12밉, raw 27.26MB → 저장 3.47MB).
 - 타일 payload: 헤드 32B + 파트 테이블 20B×N(`kind, pal, scale, count, indexCount, byteOffset, byteLength`) + 파트 데이터.
   - `0` 표고 격자: `u32 cols, u32 rows, u16 dm[cols*rows]`
   - `1` 건물: 인터리브 16B/정점 = `unorm16x4` 위치(8B) + `unorm16x4` facade(8B) + `u16` 인덱스.
     - facade.xy: 벽 = (칸 수 + 16, 층 수 + 8) × 100 (셰이더 `×655.35`), 지붕 = (미터 + 640) / 0.05 (셰이더 `×3276.75`; 640m 오프셋은 타일 로컬 음수 좌표가 0으로 잘리지 않게 하고 지붕 텍스처 주기 8m·4m의 배수), 상자 = 선형 RGB.
     - facade.z: `matId | seed<<6`. facade.w(kind word): bit 0-1 kind(0 벽, 1 지붕, 2 상자), bit 2-4 창 계열, bit 5-6 1층 처리, bit 8-15 지붕선(층 수, 파라펫이 있을 때).
-    - `pal 0` = 근접 메시(scale 0): 벽 재질은 원본 `buildingStyle()` 그대로, `roof=pitched`는 박공지붕(박공벽은 무창), `roof=hanok`은 한옥 벽+기와 우진각지붕, 평지붕은 캡+파라펫. `pal 1` = 상자(scale 1~3, 면적·높이로 솎아냄, 벽면=벽 평균색과 유리를 계열별 비율로 섞고 건물별 색조를 곱한 색, 윗면=지붕 평균색). 64KB 블록 경계 정렬. 팩 크기 284.7MB(아틀라스 포함) / 101.54MB stored(4,290블록).
+    - `pal 0` = 근접 메시(scale 0): 벽 재질은 원본 `buildingStyle()` 그대로, `roof=pitched`는 박공지붕(박공벽은 무창), `roof=hanok`은 한옥 벽+기와 우진각지붕, 평지붕은 캡+파라펫. `pal 1` = 상자(scale 1~3, 면적·높이로 솎아냄, 벽면=벽 평균색과 유리를 계열별 비율로 섞고 건물별 색조를 곱한 색, 윗면=지붕 평균색). 64KB 블록 경계 정렬. 팩 크기 105.41MB(아틀라스 포함, 블록 연속 저장으로 슬롯 패딩 제거) / 105.35MB stored(4,279블록; 아틀라스 3.47MB 포함).
   - `2` 수목 인스턴스(8B: x·z·y u16, 형태×16+색조, 높이 dm), `3` 시설점 인스턴스(8B: x·z·y u16, 종류, 방위 256분할) — 둘 다 종류 → 240m 셀 순 정렬
   - `4` 랜드마크 컬러 메시(위치 unorm16x4 + rgba unorm8x4 + 인덱스) — 남산서울타워(타일 `-12_0`, dir flags bit0)
   - `5` 지면 컬러 메시(같은 레이아웃, alpha=재질ID: 1 잔디·2 물·3 아스팔트·4 포장·5 페인트·6 콘크리트·7 도장 강재) — 다리·석축 포함
