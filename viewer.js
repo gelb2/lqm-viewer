@@ -41,6 +41,25 @@ function sweep(s) {
   const reader = makeBlockReader(packInfo.header, packInfo.table);
   const R = await pickBackend(stage, atlas);
   const canvas = R.canvas;
+  // always-resident coarse basemap (make_basemap.py): real DEM terrain + far mountain ring in world space,
+  // drawn under detail tiles so wide views never show sky through unloaded/out-of-range areas
+  let basemap = null, basemapUbo = null;
+  try {
+    const res = await fetchRaw('/basemap.bin.gz', { cache: 'no-store' });
+    if (res.ok) {
+      const gz = new Uint8Array(await res.arrayBuffer());
+      setTelemetry(t => ({ bytes: t.bytes + gz.length, requests: t.requests + 1 }));
+      const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
+      const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+      const dv = new DataView(raw.buffer, raw.byteOffset);
+      if (new TextDecoder().decode(raw.subarray(0, 4)) === 'LQB1') {
+        const nv = dv.getUint32(4, true), ni = dv.getUint32(8, true);
+        basemap = R.buildBasemap({ vertexCount: nv, indexCount: ni, vertices: raw.subarray(12, 12 + nv * 24), indices: raw.subarray(12 + nv * 24, 12 + nv * 24 + ni * 2) });
+        basemapUbo = R.makeUbo({ originX: 0, originZ: 0 }, 1);
+        if (basemapUbo.data) { basemapUbo.data[6] = 1; basemapUbo.setAlpha(1); }
+      }
+    }
+  } catch (err) { console.warn('basemap', err); }
 
   // ---------------- Solid state ----------------
   const [state, setState] = createSignal(makeInitialState(packInfo));
@@ -152,7 +171,7 @@ function sweep(s) {
       tiles.push({ entry: td.entry, terrain: resources.get(td.terrainId), ground: resources.get(td.groundId), trees: resources.get(td.treesId), points: resources.get(td.pointsId), baseUbo: resources.get(td.baseUboId), visuals: vmap });
     }
     const landmarks = s.landmarks.map(l => ({ e: l.e, res: resources.get(l.resId), ubo: resources.get(l.uboId) }));
-    return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks });
+    return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo });
   }
 
   // ---------------- input ----------------

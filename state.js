@@ -9,10 +9,10 @@ export const INIT = { x: -11279.2, y: 255, z: 839.3 };   // 남산서울타워
 export const HOME_T = [INIT.x, INIT.y + 5, INIT.z];
 export const HOME_O = [200, 235, 400];
 const ORB_UP = [0, 1, 0];
-const MIN_DIST = 25, MAX_DIST = 11000, MAX_TILES = 140, MAX_DIST_CULL = 9600, MAX_JOBS = 3;
+const MIN_DIST = 25, MAX_DIST = 11000, MAX_TILES = 150, MAX_DIST_CULL = 14000, MAX_JOBS = 3;
 const SCHED_PERIOD = 140, FADE_MS = 230;
 // page-like residency: load a wider frustum than the view, and keep tiles after they leave it
-const PREFETCH_MARGIN = 1.28, GRACE_MS = 2500, MAX_RESIDENT = 160;
+const PREFETCH_MARGIN = 1.28, GRACE_MS = 2500, MAX_RESIDENT = 190;
 
 export function makeInitialState({ dir, leaves }) {
   return {

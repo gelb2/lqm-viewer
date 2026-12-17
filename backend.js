@@ -142,8 +142,14 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let n = normalize(i.nrm);
   let nz = vnoise(i.wpos.xz * 0.06) * 0.6 + vnoise(i.wpos.xz * 0.25) * 0.4;
   // built-up ground (lanes, yards, concrete) below the hills; woodland up the slopes
-  let wood = clamp(smoothstep(62.0, 105.0, i.h + nz * 20.0) + smoothstep(0.93, 0.80, n.y), 0.0, 1.0);
-  let built = vec3<f32>(0.16, 0.155, 0.14) * (0.85 + 0.3 * nz);
+  var wood = clamp(smoothstep(62.0, 105.0, i.h + nz * 20.0) + smoothstep(0.93, 0.80, n.y), 0.0, 1.0);
+  var built = vec3<f32>(0.16, 0.155, 0.14) * (0.85 + 0.3 * nz);
+  // coarse basemap (T.misc.z = 1): distant lowland reads as a muted city/field patchwork, low hills get woods
+  if (T.misc.z > 0.5) {
+    let carpet = vnoise(i.wpos.xz * 0.011) * 0.6 + vnoise(i.wpos.xz * 0.037 + vec2<f32>(7.0, 3.0)) * 0.4;
+    built = mix(vec3<f32>(0.07, 0.08, 0.065), vec3<f32>(0.14, 0.135, 0.12), carpet) * (0.82 + 0.36 * nz);
+    wood = clamp(wood + smoothstep(0.45, 0.75, vnoise(i.wpos.xz * 0.02 + vec2<f32>(31.0, 17.0))) * smoothstep(18.0, 55.0, i.h + nz * 8.0) * 0.7, 0.0, 1.0);
+  }
   // tree crowns: clumps a few metres across, dark gaps between them, sunlit tops a shade yellower
   let q = vec2<f32>(i.wpos.x * 0.8 - i.wpos.z * 0.6, i.wpos.x * 0.6 + i.wpos.z * 0.8);
   let cn = vnoise(q * 0.13) * 0.5 + vnoise(q * 0.37 + vec2<f32>(17.0, 3.0)) * 0.35 + vnoise(q * 0.9) * 0.15;
@@ -233,18 +239,14 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
 }
 @fragment fn fs(i: VO) -> @location(0) vec4<f32> {
   let d = normalize(BG.f.xyz + BG.r.xyz * i.ndc.x + BG.u.xyz * i.ndc.y);
-  let az = atan2(d.x, d.z);
   let el = asin(clamp(d.y, -1.0, 1.0));
-  let v = (el - BG.h.x) * BG.h.z;
-  let uv = vec2<f32>(az / 6.2831853 + 0.5, clamp(v, 0.0, 1.0));
-  let hc = textureSampleGrad(tHorizon, hSamp, uv, dpdx(uv), dpdy(uv)).rgb;
-  var rad = hc;
-  if (v < 0.0) {
-    rad = HAZE * 0.45 + SKY_GRD * 0.44;
-  } else if (v > 1.0) {
+  // pure sky: the horizon silhouette is real geometry (coarse basemap + tiles); fog colour below the horizon blends
+  var rad = HAZE;
+  if (el > 0.0) {
     rad = mix(SKY_HOR, SKY_ZEN, pow(clamp(el / 0.34, 0.0, 1.0), 0.7));
+    rad = mix(rad, HAZE, (1.0 - smoothstep(0.0, 0.10, el)) * 0.85);
+    rad = rad + SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
   }
-  rad = rad + SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
   let c = toneMap(rad);
   let n = fract(sin(dot(floor(i.pos.xy), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
   return vec4<f32>(c + vec3<f32>(n / 255.0), 1.0);
@@ -324,6 +326,16 @@ async function makeWGPU(device, stage, atlas) {
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
     multisample: { count: 4 },
   });
+  // basemap is a colour-only underlay: no depth write/test, so detail tiles always paint over it regardless
+  // of small height differences between the coarse mesh and the fine tile terrain
+  const pBasemap = device.createRenderPipeline({
+    layout,
+    vertex: { module: device.createShaderModule({ code: WGSL_TERRAIN }), entryPoint: 'vs', buffers: [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }] },
+    fragment: { module: device.createShaderModule({ code: WGSL_TERRAIN }), entryPoint: 'fs', targets: [{ format: fmt }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+    multisample: { count: 4 },
+  });
   const wbuf = (data, usage) => {
     const len = data.byteLength, size = Math.max(4, (len + 3) & ~3);
     const b = device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
@@ -359,6 +371,10 @@ async function makeWGPU(device, stage, atlas) {
       const vb = wbuf(vdata, GPUBufferUsage.VERTEX), ib = wbuf(idx, GPUBufferUsage.INDEX);
       return { type: 'terrain', vb, ib, indexCount: idx.length, destroy() { vb.destroy(); ib.destroy(); } };
     },
+    buildBasemap(bytes) {
+      const vb = wbuf(bytes.vertices, GPUBufferUsage.VERTEX), ib = wbuf(bytes.indices, GPUBufferUsage.INDEX);
+      return { type: 'basemap', vb, ib, indexCount: bytes.indexCount, destroy() { vb.destroy(); ib.destroy(); } };
+    },
     buildColored(e, bytes, part) {
       const n = part.count, m = part.indexCount;
       const posVB = wbuf(bytes.subarray(0, n * 8), GPUBufferUsage.VERTEX), colVB = wbuf(bytes.subarray(n * 8, n * 12), GPUBufferUsage.VERTEX), ib = wbuf(bytes.subarray(n * 12, n * 12 + m * 2), GPUBufferUsage.INDEX);
@@ -372,7 +388,7 @@ async function makeWGPU(device, stage, atlas) {
     buildTrees(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, true); const vb = wbuf(inst, GPUBufferUsage.VERTEX); return { type: 'tree', vb, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { vb.destroy(); } }; },
     buildPoints(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, false); const vb = wbuf(inst, GPUBufferUsage.VERTEX); return { type: 'point', vb, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { vb.destroy(); } }; },
     render(st) {
-      const { eye, target, vp, now, tiles, landmarks } = st;
+      const { eye, target, vp, now, tiles, landmarks, basemap, basemapUbo } = st;
       gdata.set(vp, 0); gdata.set([eye[0], eye[1], eye[2], 1], 16); gdata.set([-0.52, 0.78, 0.34, now * 0.001], 20);
       gdata.set([0.043, 0.055, 0.075, 4800], 24); gdata.set([14000, 0, 0, 0], 28);
       device.queue.writeBuffer(gubo, 0, gdata);
@@ -394,6 +410,11 @@ async function makeWGPU(device, stage, atlas) {
       pass.setBindGroup(0, gbg);
       if (horizonCfg) { pass.setBindGroup(1, bgTileBg); pass.setPipeline(pBg); pass.draw(3); }
       let tris = 0; PROP_STATS.tris = PROP_STATS.acc; PROP_STATS.acc = 0;
+      if (basemap && basemapUbo) {
+        pass.setPipeline(pBasemap); pass.setBindGroup(1, basemapUbo.bg);
+        pass.setVertexBuffer(0, basemap.vb); pass.setIndexBuffer(basemap.ib, 'uint16');
+        pass.drawIndexed(basemap.indexCount); tris += basemap.indexCount / 3;
+      }
       for (const td of tiles) {
         const bg = td.baseUbo.bg;
         if (td.terrain) { pass.setPipeline(pTerrain); pass.setBindGroup(1, bg); pass.setVertexBuffer(0, td.terrain.vb); pass.setIndexBuffer(td.terrain.ib, 'uint16'); pass.drawIndexed(td.terrain.indexCount); tris += td.terrain.indexCount / 3; }
@@ -498,6 +519,11 @@ void main() {
   float nz = vnoise(vW.xz * 0.06) * 0.6 + vnoise(vW.xz * 0.25) * 0.4;
   float wood = clamp(smoothstep(62.0, 105.0, vH + nz * 20.0) + smoothstep(0.93, 0.80, n.y), 0.0, 1.0);
   vec3 built = vec3(0.16, 0.155, 0.14) * (0.85 + 0.3 * nz);
+  if (uMisc.z > 0.5) {   // coarse basemap: muted distant city/field patchwork, low hills get woods
+    float carpet = vnoise(vW.xz * 0.011) * 0.6 + vnoise(vW.xz * 0.037 + vec2(7.0, 3.0)) * 0.4;
+    built = mix(vec3(0.07, 0.08, 0.065), vec3(0.14, 0.135, 0.12), carpet) * (0.82 + 0.36 * nz);
+    wood = clamp(wood + smoothstep(0.45, 0.75, vnoise(vW.xz * 0.02 + vec2(31.0, 17.0))) * smoothstep(18.0, 55.0, vH + nz * 8.0) * 0.7, 0.0, 1.0);
+  }
   vec2 q = vec2(vW.x * 0.8 - vW.z * 0.6, vW.x * 0.6 + vW.z * 0.8);
   float cn = vnoise(q * 0.13) * 0.5 + vnoise(q * 0.37 + vec2(17.0, 3.0)) * 0.35 + vnoise(q * 0.9) * 0.15;
   vec3 forest = mix(vec3(0.024, 0.044, 0.018), vec3(0.066, 0.100, 0.035), smoothstep(0.28, 0.78, cn)) * (0.8 + 0.4 * nz);
@@ -566,12 +592,13 @@ uniform vec4 uBgF; uniform vec4 uBgR; uniform vec4 uBgU; uniform vec4 uBgH;
 in vec2 vNdc; out vec4 oC;
 void main() {
   vec3 d = normalize(uBgF.xyz + uBgR.xyz * vNdc.x + uBgU.xyz * vNdc.y);
-  float az = atan(d.x, d.z);
   float el = asin(clamp(d.y, -1.0, 1.0));
-  float v = (el - uBgH.x) * uBgH.z;
-  vec3 hc = texture(uHorizon, vec2(az / 6.2831853 + 0.5, clamp(v, 0.0, 1.0))).rgb;
-  vec3 rad = v < 0.0 ? (HAZE * 0.45 + SKY_GRD * 0.44) : (v > 1.0 ? mix(SKY_HOR, SKY_ZEN, pow(clamp(el / 0.34, 0.0, 1.0), 0.7)) : hc);
-  rad += SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
+  vec3 rad = HAZE;
+  if (el > 0.0) {
+    rad = mix(SKY_HOR, SKY_ZEN, pow(clamp(el / 0.34, 0.0, 1.0), 0.7));
+    rad = mix(rad, HAZE, (1.0 - smoothstep(0.0, 0.10, el)) * 0.85);
+    rad += SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
+  }
   vec3 c = toneMap(rad);
   float n = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
   oC = vec4(c + n / 255.0, 1.0);
@@ -666,6 +693,14 @@ function makeWGL(stage, atlas) {
       gl.bindVertexArray(null); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
       return { type: 'terrain', vao, vb, ib, indexCount: idx.length, destroy() { gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } };
     },
+    buildBasemap(bytes) {
+      const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+      const vb = buf(gl.ARRAY_BUFFER, bytes.vertices), ib = buf(gl.ELEMENT_ARRAY_BUFFER, bytes.indices);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+      gl.bindVertexArray(null); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+      return { type: 'basemap', vao, vb, ib, indexCount: bytes.indexCount, destroy() { gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } };
+    },
     buildColored(e, bytes, part) {
       const n = part.count, m = part.indexCount;
       const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
@@ -709,6 +744,14 @@ function makeWGL(stage, atlas) {
         gl.depthMask(true); gl.enable(gl.DEPTH_TEST);
       }
       let tris = 0; PROP_STATS.tris = PROP_STATS.acc; PROP_STATS.acc = 0;
+      if (st.basemap) {
+        gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
+        setGlobals(PT, vp, eye, now); gl.uniform4f(PT.u.uMisc, 0, 0, 1, 0);
+        gl.bindVertexArray(st.basemap.vao); gl.drawElements(gl.TRIANGLES, st.basemap.indexCount, gl.UNSIGNED_SHORT, 0);
+        gl.bindVertexArray(null);
+        gl.depthMask(true); gl.enable(gl.DEPTH_TEST);
+        tris += st.basemap.indexCount / 3;
+      }
       for (const td of tiles) {
         const e = td.entry, ox = e.originX - MARGIN, oz = e.originZ - MARGIN, qr = e.qRange;
         if (td.terrain) {

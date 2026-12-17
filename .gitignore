@@ -3,3 +3,4 @@ seoul.lqm
 *.png
 *.log
 __pycache__/
+basemap.bin.gz
