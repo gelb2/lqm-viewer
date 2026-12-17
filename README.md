@@ -13,6 +13,7 @@ python make_lqm.py         # 원본 타일 JSON → seoul.lqm (병렬 빌드 및
 python make_basemap_data.py # 최초 1회(네트워크): terrarium DEM z11 + OSM 수계·토지피복 → .lqm-cache/basemap/
 python make_basemap.py     # 캐시로 basemap.bin.gz 생성 (광역 지형·강·피복, 약 1분)
 node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, 없으면 자동 WebGL2 폴백; PORT=, LQM_PACK=다른 팩)
+                           #   지도 파일은 R2 대신 이 폴더의 seoul.lqm 등을 쓴다(mapfiles.js를 로컬 주소로 바꿔 내준다). LQM_REMOTE=1이면 R2 그대로
 ```
 
 `make_lqm.py`의 `SRC`는 LocationQuest 저장소의 `game-map/public/cities/seoul/tiles`를 가리킵니다.

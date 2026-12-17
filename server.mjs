@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream, readFileSync, statSync } from 'node:fs';
 import { join, normalize, extname, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,8 +22,17 @@ const server = createServer((req, res) => {
   const rel = pathname === '/' ? 'index.html' : normalize(pathname).replace(/^([\\/])+/, '');
   const file = PACK_FILE && rel === 'seoul.lqm' ? PACK_FILE : join(ROOT, rel);
   if (!(file === PACK_FILE || file.startsWith(ROOT)) || !statSync(file, { throwIfNoEntry: false })?.isFile()) { res.writeHead(404); return res.end('not found'); }
-  const size = statSync(file).size;
   const type = MIME[extname(file)] || 'application/octet-stream';
+  if (rel === 'mapfiles.js' && !process.env.LQM_REMOTE) {
+    // local testing: the map files from this folder instead of R2 (which refuses other origins), the content hash in a
+    // file name dropped (seoul.<hash>.lqm is seoul.lqm here). LQM_REMOTE=1 serves the R2 addresses as they are.
+    const body = Buffer.from(readFileSync(file, 'utf8')
+      .replace(/https:\/\/[^"'\/]+\.r2\.dev/g, '')
+      .replace(/\/([\w-]+)\.[0-9a-f]{12}(\.[\w.]+)(?=["'?])/g, '/$1$2'));
+    res.writeHead(200, { 'Content-Type': type, 'Content-Length': body.length, 'Cache-Control': 'no-store' });
+    return res.end(req.method === 'HEAD' ? undefined : body);
+  }
+  const size = statSync(file).size;
   if (pathname.endsWith('.lqm') || pathname.endsWith('.lqb')) {
     const range = req.headers.range;
     let start = 0, end = size - 1, status = 200;
