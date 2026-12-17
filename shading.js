@@ -119,12 +119,15 @@ export function lightAt(hour) {
   if (e > -9) { L.sunDir = sd; k = smooth(-1.5, 3, e); halo = smooth(-10, -2, e); }
   else { L.sunDir = LIGHTS.night.sunDir; k = halo = 1 - smooth(-13, -9, e); }
   L.sun = mul(L.sun, k); L.fill = mul(L.fill, k); L.halo = mul(L.halo, halo); L.glare *= halo * (L.sunDir[1] > -0.03 ? 1 : 0);
-  const dark = 1 - smooth(-6, 5, e);
+  // the switch signals: a few lights first, then a rush, as the sky darkens (in reverse at dawn)
+  const cascade = (a, b) => { const s = Math.min(1, Math.max(0, (a - e) / (a - b))); return s * s; };
+  const dark = cascade(5, -6);
   // share of rooms with someone up: all evening, a quarter in the small hours, back up from five
   const awake = hour >= 17 ? (hour < 23 ? 1 : 1 - 0.75 * smooth(23, 27, hour)) : hour < 3 ? 1 - 0.75 * smooth(-1, 3, hour) : hour < 5 ? 0.25 : 0.25 + 0.6 * smooth(5, 7, hour);
   L.lamps = dark * awake;
   L.shops = dark * (hour >= 12 ? 1 - smooth(22.5, 23.5, hour) : smooth(8.5, 9.5, hour));
-  L.street = 1 - smooth(-2, 4, e);
+  L.street = cascade(4, -2);
+  L.rising = hour > NOON ? 1 : 0;
   L.flood = dark * (hour >= 12 ? 1 - smooth(23.5, 24, hour) : 0);
   L.gain = level(L).map((x, i) => x / BAKED[i]);
   L.hour = hour; L.elevation = e;
@@ -139,7 +142,7 @@ export const LIGHT_SLOTS = [
   ['HEMI_GND', 'hemiGround', 'EXPOSURE', 'exposure'], ['ENV_SKY', 'envSky', 'MIST', 'mist'], ['ENV_GND', 'envGround', 'MIST_Y0', 'mistY0'],
   ['FILL', 'fill', 'MIST_H', 'mistH'], ['SKY_ZEN', 'zenith', 'CLOUD_LO', L => L.cloud[0]], ['SKY_HOR', 'horizon', 'CLOUD_HI', L => L.cloud[1]],
   ['SKY_LOW', 'low', 'GLOW', 'glow'], ['SKY_GRD', 'ground', 'STREET_ON', 'street'], ['HAZE', 'haze', 'FLOOD_ON', 'flood'],
-  ['SKY_Z', 'skyZen'], ['SKY_H', 'skyHor'], ['HALO', 'halo'], ['CLOUD_DK', 'cloudDark'], ['AIR', 'air'], ['CITY_GLOW', 'cityGlow'],
+  ['SKY_Z', 'skyZen', 'RISING', 'rising'], ['SKY_H', 'skyHor'], ['HALO', 'halo'], ['CLOUD_DK', 'cloudDark'], ['AIR', 'air'], ['CITY_GLOW', 'cityGlow'],
   ['GAIN', 'gain'], ['WIN_GLOW', L => WIN_GLOW_FULL.map(x => x * L.lamps)],
 ];
 export const LIGHT_VEC4S = LIGHT_SLOTS.length;
@@ -386,7 +389,7 @@ fn facade(uvw: vec2<f32>, fwIn: vec2<f32>, wallTex: vec3<f32>, matId: i32, seedU
       let sk = u32(hash21(vec2<f32>(bay + sd * 0.13, 3.3)) * 8.0) % 8u;
       let letters = step(0.5, hash21(floor(vec2<f32>(fu * 26.0, fv * 30.0)) + vec2<f32>(bay, sd))) * rectMask(p, vec2<f32>(0.16, 0.80), vec2<f32>(0.70, 0.89), fw);
       let signAlb = mix(signs[sk], vec3<f32>(0.85, 0.84, 0.80), letters * 0.85);
-      rad = mix(rad, shade(signAlb, n) + signAlb * (0.10 + 0.9 * SHOPS), band);
+      rad = mix(rad, shade(signAlb, n) + signAlb * (0.10 + 0.9 * switchOn(SHOPS, hash21(vec2<f32>(bay + sd * 0.29, 7.7)))), band);
     }
     // glass: a room behind it, curtains or blinds per pane, the sky and the street mirrored on top
     let ph = hash21(vec2<f32>(bay + sd * 0.37, fl * 1.7 + sd * 0.11));
@@ -424,7 +427,7 @@ fn facade(uvw: vec2<f32>, fwIn: vec2<f32>, wallTex: vec3<f32>, matId: i32, seedU
     if (w.typ <= 5 || w.typ == 8) {
       // after dark the rooms light one by one (up to 28 % with everyone up), as many by white LEDs as by warm lamps,
       // dimmer behind curtains; most shops are open until late
-      let on = step(select(1.0 - 0.28 * LAMPS, 1.0 - 0.8 * SHOPS, w.typ == 5), fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
+      let on = select(switchOn(LAMPS, (1.0 - fract(ph * 7.3)) / 0.28), switchOn(SHOPS, (1.0 - fract(ph * 7.3)) / 0.8), w.typ == 5) * (0.25 + 0.55 * fract(ph * 23.0));
       let tone = select(vec3<f32>(1.0, 0.72, 0.42), vec3<f32>(0.82, 0.90, 1.0), fract(ph * 41.0) < 0.5);
       let room = mix(tone, tone * mix(cloth, vec3<f32>(1.0), 0.4), coverC) * (1.0 - 0.6 * coverC) * (0.75 + 0.25 * smoothstep(r.y, r.w, fv));
       glassRad = glassRad + room * on * select(LIT_ROOM, LIT_ROOM * 1.3, w.typ == 5) * (1.0 - F);
@@ -439,7 +442,18 @@ fn hash21(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7)
 fn vnoise(p: vec2<f32>) -> f32 {
   let i = floor(p); let f = fract(p); let u = f * f * (3.0 - 2.0 * f);
   return mix(mix(hash21(i), hash21(i + vec2<f32>(1.0, 0.0)), u.x), mix(hash21(i + vec2<f32>(0.0, 1.0)), hash21(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
-}`;
+}
+// One light on a city-wide switch s (0..1): it comes on once s passes its own threshold, set by u, its random number
+// (spread so the share lit follows s; u over 1 never lights). While the city is lighting up (RISING) it catches with a
+// flicker or two; it goes off cleanly. lampOn is a sodium street lamp: no flicker, it warms up over a few minutes.
+fn switchOn(s: f32, u: f32) -> f32 {
+  if (u > 1.0) { return 0.0; }
+  let x = (s - 0.01 - 0.95 * u) / 0.04;
+  if (x <= 0.0) { return 0.0; }
+  if (x >= 0.75 || RISING < 0.5) { return 1.0; }
+  return step(0.3, fract(x * 2.7 + u * 11.0));
+}
+fn lampOn(s: f32, u: f32) -> f32 { let x = clamp((s - 0.01 - 0.9 * u) / 0.08, 0.0, 1.0); return x * x; }`;
 
 // ---------------------------------------------------------------- GLSL (mechanical counterpart of the WGSL above)
 const g3 = a => `vec3(${a.map(x => x.toFixed(5)).join(', ')})`;
@@ -455,6 +469,14 @@ vec3 airCol(vec3 d) {
   float mu = dot(normalize(vec3(d.x, 0.0, d.z) + vec3(0.0, 1e-4, 0.0)), normalize(vec3(SUN_DIR.x, 0.0, SUN_DIR.z)));
   return mix(AIR, HAZE, 0.62 + 0.38 * mu) * (1.0 + 0.10 * mu) + HALO * GLOW * pow(max(mu, 0.0), 6.0);
 }
+float switchOn(float s, float u) {
+  if (u > 1.0) return 0.0;
+  float x = (s - 0.01 - 0.95 * u) / 0.04;
+  if (x <= 0.0) return 0.0;
+  if (x >= 0.75 || RISING < 0.5) return 1.0;
+  return step(0.3, fract(x * 2.7 + u * 11.0));
+}
+float lampOn(float s, float u) { float x = clamp((s - 0.01 - 0.9 * u) / 0.08, 0.0, 1.0); return x * x; }
 float airDepth(vec3 w) {
   vec3 v = w - uCam.xyz; float d = length(v);
   float ec = exp(min(-(uCam.y - MIST_Y0) / MIST_H, 20.0)), ew = exp(min(-(w.y - MIST_Y0) / MIST_H, 20.0));
@@ -605,7 +627,7 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, 
       uint sk = uint(hash21(vec2(bay + sd * 0.13, 3.3)) * 8.0) % 8u;
       float letters = step(0.5, hash21(floor(vec2(fu * 26.0, fv * 30.0)) + vec2(bay, sd))) * rectMask(p, vec2(0.16, 0.80), vec2(0.70, 0.89), fw);
       vec3 signAlb = mix(SIGNS[sk], vec3(0.85, 0.84, 0.80), letters * 0.85);
-      rad = mix(rad, shade(signAlb, n) + signAlb * (0.10 + 0.9 * SHOPS), band);
+      rad = mix(rad, shade(signAlb, n) + signAlb * (0.10 + 0.9 * switchOn(SHOPS, hash21(vec2(bay + sd * 0.29, 7.7)))), band);
     }
     float ph = hash21(vec2(bay + sd * 0.37, fl * 1.7 + sd * 0.11));
     float k = fract(ph * 5.7);
@@ -632,7 +654,7 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, 
     if (typ == 7) glassRad = shade(vec3(0.10, 0.075, 0.055), n);
     rad = mix(rad, shade(frameAlb, n), frameM);
     if (typ <= 5 || typ == 8) {
-      float on = step(typ == 5 ? 1.0 - 0.8 * SHOPS : 1.0 - 0.28 * LAMPS, fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
+      float on = (typ == 5 ? switchOn(SHOPS, (1.0 - fract(ph * 7.3)) / 0.8) : switchOn(LAMPS, (1.0 - fract(ph * 7.3)) / 0.28)) * (0.25 + 0.55 * fract(ph * 23.0));
       vec3 tone = fract(ph * 41.0) < 0.5 ? vec3(0.82, 0.90, 1.0) : vec3(1.0, 0.72, 0.42);
       vec3 room = mix(tone, tone * mix(cloth, vec3(1.0), 0.4), coverC) * (1.0 - 0.6 * coverC) * (0.75 + 0.25 * smoothstep(r.y, r.w, fv));
       glassRad += room * on * (typ == 5 ? LIT_ROOM * 1.3 : LIT_ROOM) * (1.0 - F);

@@ -6,8 +6,11 @@ import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
 import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, lightAt, packLight, clearOf, dynWGSL, LIGHT_VEC4S, START } from './shading.js';
 // after dark (scaled by the clock's STREET_ON / FLOOD_ON): the light a lamp head gives off, the light the street lamps
 // leave on the roads and the floodlights on the landmarks (radiance per albedo)
-const LAMP_HEAD = '(6.0 * STREET_ON)', LIT_K = '0.6',
-  FLOOD = '(vec3(1.4, 1.064, 0.672) * FLOOD_ON)', STREET = '(vec3(0.45, 0.36, 0.252) * STREET_ON)';
+// night lights, each switched on its own (shading.js switchOn, lampOn): a lamp head by its instance, the floodlights
+// by landmark, the street glow on the paving by 24 m patch
+const LAMP_HEAD = id => `(6.0 * lampOn(STREET_ON, ${id}))`, LIT_K = '0.6',
+  FLOOD = o => `(vec3(1.4, 1.064, 0.672) * switchOn(FLOOD_ON, hash21(${o}.xz * 0.013)))`,
+  STREET = p => `(vec3(0.45, 0.36, 0.252) * lampOn(STREET_ON, hash21(floor(${p}.xz / 24.0))))`;
 // the light when the viewer passes none: the clock's start (?time=day|dusk|night, else the morning)
 const DEFAULT_LIGHT = lightAt(START[(/[?&]time=(day|dusk|night)\b/.exec(globalThis.location?.search || '') || [0, 'dawn'])[1]]);
 const PROPS = buildPropMeshes();
@@ -210,14 +213,14 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let lit = smoothstep(0.64,0.72,seed);
     let hue = mix(vec3<f32>(1.0,0.63,0.30),vec3<f32>(0.60,0.81,1.0),step(0.88,seed));
     // Subpixel windows merge into a neighbourhood glow instead of sparkling on pan.
-    let rooms = hue * (0.018 + lit * (pane * 1.05 + 0.05));
+    let rooms = hue * (0.018 * LAMPS + lit * switchOn(LAMPS, (1.0 - seed) / 0.36) * (pane * 1.05 + 0.05));
     let block = vec3<f32>(0.046,0.029,0.015) * (0.5 + vnoise(i.wpos.xz / 26.0));
     let cluster = uv * 0.29;
     let groupSeed = hash21(floor(cluster));
     let off = fract(cluster) - vec2<f32>(0.5);
     let spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
-    let windows = block + spot * mix(vec3<f32>(1.3,0.74,0.29), vec3<f32>(0.67,0.9,1.1),step(0.86,groupSeed));
-    rad = rad + LAMPS * far * mix(rooms, windows, unresolved);
+    let windows = block * LAMPS + spot * switchOn(LAMPS, (1.0 - groupSeed) / 0.52) * mix(vec3<f32>(1.3,0.74,0.29), vec3<f32>(0.67,0.9,1.1),step(0.86,groupSeed));
+    rad = rad + far * mix(rooms, windows, unresolved);
   }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
@@ -261,7 +264,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let R = reflect(normalize(i.rel), n);
     return finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
   }
-  return finish(shade(alb, n) + alb * ${STREET} * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 2.5 && mat < 4.5), i.wpos, i.pos.xy);
+  return finish(shade(alb, n) + alb * ${STREET('i.wpos')} * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 2.5 && mat < 4.5), i.wpos, i.pos.xy);
 }`;
 // Landmarks: positions relative to the chunk centre (T.origin.xyz) in units of its half-extent (T.misc.xyz), smooth
 // normals from the original models, two-sided (the originals draw both sides), a sun glint on metal and glass.
@@ -303,9 +306,9 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let slats = mix(0.72 + 0.28 * step(0.5, fract(fv * 18.0)), 0.86, far);
     let tone = select(vec3<f32>(1.0, 0.72, 0.42), vec3<f32>(0.82, 0.90, 1.0), fract(h * 41.0) < 0.5);
     let room = tone * mix((0.35 + 0.65 * smoothstep(0.18, 0.86, fv)) * pane, 0.47, far) * mix(1.0, 0.45 * slats, blind);
-    let on = step(1.0 - 0.25 * LAMPS, h) * (0.35 + 0.65 * fract(h * 23.0));
+    let on = switchOn(LAMPS, (1.0 - h) / 0.25) * (0.35 + 0.65 * fract(h * 23.0));
     rad = rad * mix(1.0, 0.55, (1.0 - pane) * (1.0 - far));
-    rad = rad + select(room * on * ${LIT_K}, vec3<f32>(1.0, 0.70, 0.36) * ${LIT_K} * 1.8 * STREET_ON, (fl & 8u) != 0u) * (1.0 - F);
+    rad = rad + select(room * on * ${LIT_K}, vec3<f32>(1.0, 0.70, 0.36) * ${LIT_K} * 1.8 * lampOn(STREET_ON, h), (fl & 8u) != 0u) * (1.0 - F);
   } else if ((fl & 1u) != 0u) {
     // metal: the sky and the sun mirrored in the metal's own colour, less light scattered
     rad = shade(alb, n) * 0.6 + alb * (skyRad(R) * (0.35 + 0.5 * F) + SUN_COL * 0.8 * pow(glint, 64.0));
@@ -319,7 +322,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   }
   // after dark the landmarks are floodlit from the ground: warm on the walls, fading up their first storeys
   if ((fl & 12u) == 0u) {
-    rad = rad + alb * ${FLOOD} * exp(-max(wp.y - (T.origin.y - T.misc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));
+    rad = rad + alb * ${FLOOD('T.origin')} * exp(-max(wp.y - (T.origin.y - T.misc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));
   }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
@@ -368,8 +371,10 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let spark = glow*glow*glow;
     let warm = vec3<f32>(1.0,0.54,0.19);
     let lamp = mix(warm, vec3<f32>(0.66,0.83,1.0), smoothstep(0.50,0.68,nz));
-    light = light + warm * STREET_ON * street * (0.052 + 0.22*nz*nz)
-      + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*STREET_ON + 0.76*LAMPS);
+    // each 30 m patch of street and of distant lamps switches on its own
+    let cellU = hash21(floor(i.wpos.xz / 30.0));
+    light = light + warm * lampOn(STREET_ON, cellU) * street * (0.052 + 0.22*nz*nz)
+      + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*lampOn(STREET_ON, cellU) + 0.76*switchOn(LAMPS, fract(cellU * 7.31)));
   }
   return finish(light, i.wpos, i.pos.xy);
 }`;
@@ -543,7 +548,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   }
   if (i.col.x > 1.0 && i.col.x < 2.0) {
     alb = vec3<f32>(i.col.x - 1.0, i.col.yz);
-    return finish(shade(alb, n) + alb * ${LAMP_HEAD}, i.wpos, i.pos.xy);
+    return finish(shade(alb, n) + alb * ${LAMP_HEAD('i.info.x')}, i.wpos, i.pos.xy);
   }
   if (i.col.x >= 2.0) {
     ${arrW('SIGN', SIGN_COLS)}
@@ -947,14 +952,14 @@ void main() {
     float lit = smoothstep(0.64,0.72,seed);
     vec3 hue = mix(vec3(1.0,0.63,0.30),vec3(0.60,0.81,1.0),step(0.88,seed));
     // Subpixel windows merge into a neighbourhood glow instead of sparkling on pan.
-    vec3 rooms = hue * (0.018 + lit * (pane * 1.05 + 0.05));
+    vec3 rooms = hue * (0.018 * LAMPS + lit * switchOn(LAMPS, (1.0 - seed) / 0.36) * (pane * 1.05 + 0.05));
     vec3 block = vec3(0.046,0.029,0.015) * (0.5 + vnoise(vW.xz / 26.0));
     vec2 cluster = uv * 0.29;
     float groupSeed = hash21(floor(cluster));
     vec2 off = fract(cluster) - vec2(0.5);
     float spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
-    vec3 windows = block + spot * mix(vec3(1.3,0.74,0.29), vec3(0.67,0.9,1.1),step(0.86,groupSeed));
-    rad = rad + LAMPS * distant * mix(rooms, windows, unresolved);
+    vec3 windows = block * LAMPS + spot * switchOn(LAMPS, (1.0 - groupSeed) / 0.52) * mix(vec3(1.3,0.74,0.29), vec3(0.67,0.9,1.1),step(0.86,groupSeed));
+    rad = rad + distant * mix(rooms, windows, unresolved);
   }
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
@@ -993,7 +998,7 @@ void main() {
     vec3 R = reflect(normalize(vRel), n);
     oC = finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), vW, gl_FragCoord.xy); return;
   }
-  oC = finish(shade(alb, n) + alb * ${STREET} * ((mat > 2.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0), vW, gl_FragCoord.xy);
+  oC = finish(shade(alb, n) + alb * ${STREET('vW')} * ((mat > 2.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0), vW, gl_FragCoord.xy);
 }`;
 const GL_T_VS = `#version 300 es
 precision highp float;
@@ -1036,8 +1041,10 @@ void main() {
     float spark = glow*glow*glow;
     vec3 warm = vec3(1.0,0.54,0.19);
     vec3 lamp = mix(warm, vec3(0.66,0.83,1.0), smoothstep(0.50,0.68,nz));
-    light = light + warm * STREET_ON * street * (0.052 + 0.22*nz*nz)
-      + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*STREET_ON + 0.76*LAMPS);
+    // each 30 m patch of street and of distant lamps switches on its own
+    float cellU = hash21(floor(vW.xz / 30.0));
+    light = light + warm * lampOn(STREET_ON, cellU) * street * (0.052 + 0.22*nz*nz)
+      + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*lampOn(STREET_ON, cellU) + 0.76*switchOn(LAMPS, fract(cellU * 7.31)));
   }
   oC = finish(light, vW, gl_FragCoord.xy);
 }`;
@@ -1089,7 +1096,7 @@ void main() {
   }
   if (vCol.x > 1.0 && vCol.x < 2.0) {
     alb = vec3(vCol.x - 1.0, vCol.yz);
-    oC = finish(shade(alb, n) + alb * ${LAMP_HEAD}, vW, gl_FragCoord.xy); return;
+    oC = finish(shade(alb, n) + alb * ${LAMP_HEAD('vInfo.x')}, vW, gl_FragCoord.xy); return;
   }
   if (vCol.x >= 2.0) {
     ${arrG('SIGN', SIGN_COLS)}
@@ -1153,9 +1160,9 @@ void main() {
     float slats = mix(0.72 + 0.28 * step(0.5, fract(fv * 18.0)), 0.86, far);
     vec3 tone = fract(h * 41.0) < 0.5 ? vec3(0.82, 0.90, 1.0) : vec3(1.0, 0.72, 0.42);
     vec3 room = tone * mix(vec3((0.35 + 0.65 * smoothstep(0.18, 0.86, fv)) * pane), vec3(0.47), far) * mix(1.0, 0.45 * slats, blind);
-    float on = step(1.0 - 0.25 * LAMPS, h) * (0.35 + 0.65 * fract(h * 23.0));
+    float on = switchOn(LAMPS, (1.0 - h) / 0.25) * (0.35 + 0.65 * fract(h * 23.0));
     rad *= mix(1.0, 0.55, (1.0 - pane) * (1.0 - far));
-    rad += ((fl & 8u) != 0u ? vec3(1.0, 0.70, 0.36) * ${LIT_K} * 1.8 * STREET_ON : room * on * ${LIT_K}) * (1.0 - F);
+    rad += ((fl & 8u) != 0u ? vec3(1.0, 0.70, 0.36) * ${LIT_K} * 1.8 * lampOn(STREET_ON, h) : room * on * ${LIT_K}) * (1.0 - F);
   } else if ((fl & 1u) != 0u) {
     rad = shade(alb, n) * 0.6 + alb * (skyRad(R) * (0.35 + 0.5 * F) + SUN_COL * 0.8 * pow(glint, 64.0));
   } else if ((fl & 2u) != 0u) {
@@ -1164,7 +1171,7 @@ void main() {
     float worn = vnoise(vec2(wp.x + wp.z, wp.y * 0.3) * 0.7) * 0.6 + vnoise(wp.xz * 0.15 + vec2(wp.y * 0.05)) * 0.4;
     rad = shade(alb * (0.90 + 0.20 * worn), n);
   }
-  if ((fl & 12u) == 0u) rad += alb * ${FLOOD} * exp(-max(wp.y - (uOrigin.y - uMisc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));
+  if ((fl & 12u) == 0u) rad += alb * ${FLOOD('uOrigin')} * exp(-max(wp.y - (uOrigin.y - uMisc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
 const GL_BW_VS = `#version 300 es
