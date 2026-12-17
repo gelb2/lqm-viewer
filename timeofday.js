@@ -2,14 +2,13 @@
 //
 // A bar at the foot of the map: play / pause, the time (HH:MM) and the part of the day, the sun's path over the 24
 // hours drawn on the day's own sky (scrub it to set the time) and the speed of the time-lapse (game minutes per
-// second). ?t=HH:MM opens at that time, ?time=day|dusk|night at 13:00, 19:15, 22:30, and the default is 7:00, the
+// second). ?t=HH:MM opens at that time, ?time=day|dusk|night at 13:00, 17:36, 22:30, and the default is 8:06, the
 // morning the city goes to work in. The light itself comes from shading.js (lightAt, sunAt).
-import { lightAt, sunAt, toneMap, START } from './shading.js';
+import { lightAt, sunAt, toneMap, START, NOON } from './shading.js';
 
 const SPEEDS = [[1, '1분/초'], [10, '10분/초'], [60, '1시간/초'], [240, '4시간/초']];   // game minutes per second
 const fmt = h => { const m = Math.floor(h * 60 + 1e-6) % 1440; return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); };
 const elev = h => Math.asin(sunAt(h)[1]) * 180 / Math.PI;
-const NOON = 12.53;
 
 function startHour(search) {
   const t = /[?&]t=(\d{1,2}):?(\d{2})?\b/.exec(search);

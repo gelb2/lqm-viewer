@@ -87,28 +87,34 @@ const smooth = (e0, e1, x) => { const t = clamp01((x - e0) / (e1 - e0)); return 
 const level = L => L.sun.map((x, i) => x * (0.5 * Math.max(L.sunDir[1], 0) + 0.25) + (L.hemiSky[i] + L.hemiGround[i] + L.envSky[i] + L.envGround[i]) / 2 + L.fill[i]);
 const BAKED = level(LIGHT);
 
-// The sun over Seoul (37.57 N, 126.98 E; clocks keep 135 E, so the sun is highest at 12:32) in late April
-// (declination 12.9 degrees): it rises at 5:52 east-north-east and sets at 19:12. Returns the direction towards it.
-const LAT = 37.57 * Math.PI / 180, DECL = 12.9 * Math.PI / 180;
+// The sun over Seoul (37.57 N, 126.98 E) on an autumn day, about 20 October (declination -11.4 degrees; clocks keep
+// 135 E and the equation of time is +15 minutes, so the sun is highest at 12:16, 41 degrees up). It rises at 6:52 in
+// the east-south-east and sets at 17:41. At 8:08, as the city goes to work, it stands 14 degrees up at azimuth 117,
+// where the morning light was drawn: south faces take the low sun and the mist lies in the valleys.
+// Returns the direction towards it.
+const LAT = 37.57 * Math.PI / 180, DECL = -11.4 * Math.PI / 180;
+export const NOON = 12 + 16 / 60;
 export function sunAt(hour) {
-  const H = (hour - 12.53) * 15 * Math.PI / 180;
+  const H = (hour - NOON) * 15 * Math.PI / 180;
   const east = -Math.cos(DECL) * Math.sin(H);
   const north = Math.sin(DECL) * Math.cos(LAT) - Math.cos(DECL) * Math.cos(H) * Math.sin(LAT);
   const up = Math.sin(DECL) * Math.sin(LAT) + Math.cos(DECL) * Math.cos(H) * Math.cos(LAT);
   return [east, up, -north];
 }
 // The light at a clock time (hours, 0-24). By the sun's height e: the day above 30 degrees, the dawn or dusk light
-// from 10 down to -4 (civil twilight), night below -12, blended between. The sun's own light fades out as it sets
+// from 14 down to -4 (civil twilight), night below -12, blended between. Before sunrise the mist is thinner: it
+// thickens as the low sun starts to light it. The sun's own light fades out as it sets
 // (gone 1.5 degrees under the horizon); from 9 degrees under, the light comes from the moon instead. After dark the
 // windows light one by one, fewer after midnight and more again as the city wakes; shops shut at about 23, the
 // landmarks' floodlights at midnight, the street lamps burn from sunset to sunrise.
 export function lightAt(hour) {
   hour = ((hour % 24) + 24) % 24;
   const sd = sunAt(hour), e = Math.asin(sd[1]) * 180 / Math.PI;
-  const T = hour > 12.53 ? LIGHTS.dusk : LIGHTS.dawn;
-  let L = e >= 30 ? LIGHTS.day : e >= 10 ? mixLight(T, LIGHTS.day, (e - 10) / 20) : e >= -4 ? T
+  const T = hour > NOON ? LIGHTS.dusk : LIGHTS.dawn;
+  let L = e >= 30 ? LIGHTS.day : e >= 14 ? mixLight(T, LIGHTS.day, (e - 14) / 16) : e >= -4 ? T
     : e >= -12 ? mixLight(LIGHTS.night, T, (e + 12) / 8) : LIGHTS.night;
   L = { ...L };
+  if (hour < NOON) L.mist *= 0.45 + 0.55 * smooth(-4, 8, e);
   let k, halo;
   if (e > -9) { L.sunDir = sd; k = smooth(-1.5, 3, e); halo = smooth(-10, -2, e); }
   else { L.sunDir = LIGHTS.night.sunDir; k = halo = 1 - smooth(-13, -9, e); }
@@ -125,7 +131,7 @@ export function lightAt(hour) {
   return L;
 }
 // the clock time a ?time= name stood for, so old links open as they looked
-export const START = { dawn: 7.0, day: 13.0, dusk: 19.25, night: 22.5 };
+export const START = { dawn: 8.1, day: 13.0, dusk: 17.6, night: 22.5 };
 
 // Light as the shaders read it: 20 vec4 (see LIGHT_SLOTS), uploaded every frame.
 export const LIGHT_SLOTS = [
