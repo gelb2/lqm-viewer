@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-export const MAP_BASE = 'https://pub-1741ff347bb14909ae64d6bc052829f3.r2.dev';
+export const MAP_BASE = 'https://lqm-maps.magpielabs.co.kr';
 const files = { pack: 'seoul.lqm', landmarks: 'landmarks.lqb', basemap: 'basemap.bin.gz', treeAtlas: 'tree_atlas.lqa', leafAtlas: 'leaf_atlas.lqa' };
 const urls = {};
 for (const [key, name] of Object.entries(files)) {
