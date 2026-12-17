@@ -111,7 +111,8 @@ fn lum(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); 
     }
     vis = vis / 8.0;
     let r = length((uv - U.sun.xy) * vec2<f32>(U.px.z / U.px.w, 1.0));
-    let g = vis * (exp(-r * 9.0) * 0.30 + exp(-r * 60.0) * 0.55 + exp(-r * 400.0) * 0.6);
+    // after dark the light is the moon's: its wide veil a quarter as large
+    let g = vis * (exp(-r * 9.0) * 0.30 * (1.0 - 0.75 * U.sun.w) + exp(-r * 60.0) * 0.55 + exp(-r * 400.0) * 0.6);
     c = c + U.glare.rgb * g * (1.0 - c * 0.6);
   }
   // grade: a touch more colour in the mid-tones, slightly deeper darks, warm highlights and cool shadows
@@ -140,7 +141,7 @@ function uniforms(st, w, h, out) {
   const cx = vp[0] * S[0] + vp[4] * S[1] + vp[8] * S[2] + vp[12], cy = vp[1] * S[0] + vp[5] * S[1] + vp[9] * S[2] + vp[13], cw = vp[3] * S[0] + vp[7] * S[1] + vp[11] * S[2] + vp[15];
   const sx = cx / cw * 0.5 + 0.5, sy = 0.5 - cy / cw * 0.5;
   const on = L.glare > 0.001 && cw > 0 && sx > -0.3 && sx < 1.3 && sy > -0.3 && sy < 1.3 ? 1 : 0;
-  out.set([sx, sy, on, 0], 32);
+  out.set([sx, sy, on, (L.elevation ?? 90) <= -9 ? 1 : 0], 32);   // w: the light is the moon's (shading.js lightAt)
   out.set([1 / w, 1 / h, w, h], 36);
   out.set([...haloOf(L), L.street], 40);
   return out;
@@ -260,7 +261,8 @@ void main() {
     for (int k = 0; k < 8; k++) { float a = float(k) * 0.785398; vis += step(${(SKY_DIST * 0.5).toFixed(1)}, dist(sun + vec2(cos(a), sin(a)) * px * 14.0)); }
     vis /= 8.0;
     float r = length((uv - sun) * vec2(uPx.z / uPx.w, 1.0));
-    float g = vis * (exp(-r * 9.0) * 0.30 + exp(-r * 60.0) * 0.55 + exp(-r * 400.0) * 0.6);
+    // after dark the light is the moon's: its wide veil a quarter as large
+    float g = vis * (exp(-r * 9.0) * 0.30 * (1.0 - 0.75 * uSunP.w) + exp(-r * 60.0) * 0.55 + exp(-r * 400.0) * 0.6);
     c += uGlare.rgb * g * (1.0 - c * 0.6);
   }
   float l = lum(c);
