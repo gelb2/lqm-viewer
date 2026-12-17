@@ -2,7 +2,7 @@
   "name": "lqm-viewer",
   "private": true,
   "type": "module",
-  "description": "LQM v1 — baked 3D mesh tile pack + scale-index partial-loading Three.js viewer",
+  "description": "LQM v1 — baked 3D mesh tile pack + scale-index partial-loading WebGPU/WGSL viewer",
   "scripts": {
     "pack": "python make_lqm.py",
     "start": "node server.mjs",
@@ -10,7 +10,6 @@
     "test:ui": "node verify-ui.mjs"
   },
   "dependencies": {
-    "playwright-core": "^1.66.0",
-    "three": "^0.187.0"
+    "playwright-core": "^1.66.0"
   }
 }

@@ -68,7 +68,9 @@ class MeshBuilder:
     def flush(self):
         if not self.x: self._new(); return
         x = np.concatenate(self.x); y = np.concatenate(self.y); z = np.concatenate(self.z); idx = np.concatenate(self.idx)
-        data = quant(x, self.half).tobytes() + qy(y).tobytes() + quant(z, self.half).tobytes() + idx.tobytes()
+        n = len(x)
+        pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
+        data = pos.tobytes() + idx.astype("<u2").tobytes()
         self.chunks.append((1, self.pal, len(x), len(idx), data, self.scale))
         self._new()
     def finish(self):
@@ -337,10 +339,11 @@ def pack_colored(m, kind, pal=0):
     n = m.n; idx = np.asarray(m.idx, dtype=np.uint16)
     if n > 65535: raise ValueError('colored verts > 65535')
     xs = quant(np.asarray(m.x), 480.0); ys = qy(np.asarray(m.y)); zs = quant(np.asarray(m.z), 480.0)
+    pos = np.stack([xs, ys, zs, np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
     colarr = np.asarray(m.c, dtype=np.uint8).reshape(-1, 3)
     mats = np.asarray(m.m, dtype=np.uint8).reshape(-1, 1)
     rgba = np.concatenate([colarr, mats], axis=1).tobytes()
-    data = xs.tobytes() + ys.tobytes() + zs.tobytes() + rgba + idx.tobytes()
+    data = pos.tobytes() + rgba + idx.astype("<u2").tobytes()
     return (kind, pal, n, len(idx), data)
 
 

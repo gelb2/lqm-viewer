@@ -1,15 +1,42 @@
-﻿import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-
+﻿// LQM viewer — raw WebGPU + WGSL (no Three.js)
 const $ = id => document.getElementById(id);
 const PACK = '/seoul.lqm';
 const BLK = 65536, YMAX = 1024, TILE = 960, MARGIN = 160;
-const YS = YMAX / 65535;
-// projected tile pixel size -> detail scale (mip index); B[k] = boundary between scale k and k+1
 const B = [720, 330, 160];
 const INIT = { x: -11279.2, y: 255, z: 839.3 };   // 남산서울타워
+const FOV = 50 * Math.PI / 180;
 
-// ---------- fetch instrumentation ----------
+// ---------------- math ----------------
+const v3 = {
+  add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+  sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+  scale: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  len: a => Math.hypot(a[0], a[1], a[2]),
+  norm: a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; },
+  lerp: (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t],
+};
+function perspective(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2);
+  return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, far / (near - far), -1, 0, 0, (far * near) / (near - far), 0]);
+}
+function lookAt(eye, target, up) {
+  const z = v3.norm(v3.sub(eye, target)), x = v3.norm(v3.cross(up, z)), y = v3.cross(z, x);
+  return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -v3.dot(x, eye), -v3.dot(y, eye), -v3.dot(z, eye), 1]);
+}
+function matMul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+    o[c * 4 + r] = s;
+  }
+  return o;
+}
+function offsetToSpherical(o) { const r = v3.len(o); return { r, theta: Math.atan2(o[0], o[2]), phi: Math.acos(Math.max(-1, Math.min(1, o[1] / r))) }; }
+function sphericalToOffset(r, theta, phi) { return [r * Math.sin(phi) * Math.sin(theta), r * Math.cos(phi), r * Math.sin(phi) * Math.cos(theta)]; }
+
+// ---------------- fetch instrumentation ----------------
 const stats = { bytes: 0, requests: 0 };
 const origFetch = globalThis.fetch.bind(globalThis);
 globalThis.fetch = async (url, init) => {
@@ -21,7 +48,7 @@ globalThis.fetch = async (url, init) => {
   return res;
 };
 
-// ---------- pack ----------
+// ---------------- pack reader ----------------
 let header, dir = new Map(), leaves = [], table = [], blockCache = new Map();
 async function bootPack() {
   const hb = new Uint8Array(await (await fetch(PACK, { headers: { Range: 'bytes=0-4095' } })).arrayBuffer());
@@ -42,7 +69,7 @@ async function bootPack() {
     const e = {
       key: `${level}_${tx}_${tz}`, level, tx, tz, tileMeters,
       originX: tx * tileMeters, originZ: tz * tileMeters, centerX: tx * tileMeters + tileMeters / 2, centerZ: tz * tileMeters + tileMeters / 2,
-      qScale: (tileMeters + 2 * MARGIN) / 65535,
+      qRange: tileMeters + 2 * MARGIN,
       partCount: mdv.getUint16(p + 6, true), flags: mdv.getUint16(p + 8, true),
       firstBlock: mdv.getUint32(p + 10, true), blockCount: mdv.getUint32(p + 14, true), payloadBytes: mdv.getUint32(p + 18, true),
     };
@@ -62,7 +89,7 @@ async function getBlock(i) {
   let out = buf;
   if (m.codec === 1) { const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip')); out = new Uint8Array(await new Response(stream).arrayBuffer()); }
   blockCache.set(i, out);
-  if (blockCache.size > 4000) { const first = blockCache.keys().next().value; blockCache.delete(first); }
+  if (blockCache.size > 4000) blockCache.delete(blockCache.keys().next().value);
   return out;
 }
 async function getBytes(absOff, len) {
@@ -92,224 +119,306 @@ function parseParts(block) {
   return parts;
 }
 
-// ---------- scene ----------
-const stage = $('stage');
-const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-stage.appendChild(renderer.domElement);
-const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x0b0e13);
-scene.fog = new THREE.Fog(0x0b0e13, 4800, 14000);
-const camera = new THREE.PerspectiveCamera(50, 1, 10, 40000);
-const controls = new OrbitControls(camera, renderer.domElement);
-controls.minPolarAngle = 0.02; controls.maxPolarAngle = 1.5; controls.minDistance = 25; controls.maxDistance = 11000;
-controls.enableDamping = true; controls.dampingFactor = 0.12;
-// map-viewer style: left-drag pan, right-drag orbit/tilt, wheel zoom toward cursor, two-finger touch
-controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
-controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
-controls.zoomToCursor = true;
-controls.screenSpacePanning = false;
-renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
-scene.add(new THREE.HemisphereLight(0xcfe0f2, 0x36332c, 1.25));
-const sun = new THREE.DirectionalLight(0xfff0da, 2.1); sun.position.set(-300, 600, 380); scene.add(sun);
-{
-  const g = new THREE.Mesh(new THREE.PlaneGeometry(60000, 60000), new THREE.MeshBasicMaterial({ color: 0x0a0d12 }));
-  g.rotation.x = -Math.PI / 2; g.position.y = -4; scene.add(g);
+// ---------------- WGSL ----------------
+const WGSL_GLOBAL = `
+struct Global {
+  viewProj: mat4x4<f32>,
+  camPos: vec4<f32>,
+  sun: vec4<f32>,     // xyz = direction to sun, w = time
+  fog: vec4<f32>,     // rgb = fog colour, w = near
+  fog2: vec4<f32>,    // x = far
+};
+@group(0) @binding(0) var<uniform> G: Global;
+struct Tile {
+  origin: vec4<f32>,  // x = originX-160, y = originZ-160, z = qRange(m), w = alpha
+  misc: vec4<f32>,    // x = tile originX, y = tile originZ
+};
+@group(1) @binding(0) var<uniform> T: Tile;
+fn lit(n: vec3<f32>) -> f32 {
+  return 0.58 + 0.24 * max(n.y, 0.0) + 0.52 * max(dot(n, normalize(G.sun.xyz)), 0.0);
 }
-const outlineMat = new THREE.LineBasicMaterial({ color: 0x182231, transparent: true, opacity: 0.85 });
-const hoverMat = new THREE.LineBasicMaterial({ color: 0x4ea1ff });
-let hoverLine = null;
-
-const DITHER = `
-  float dth = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453);
-  if (dth > uAlpha) discard;`;
-const uTime = { value: 0 };
-const COMMON = `
-float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float vnoise(vec2 p) {
-  vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
+fn hash21(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453); }
+fn vnoise(p: vec2<f32>) -> f32 {
+  let i = floor(p); let f = fract(p); let u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2<f32>(1.0, 0.0)), u.x), mix(hash21(i + vec2<f32>(0.0, 1.0)), hash21(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
 }
-float lit(vec3 n) { return 0.58 + 0.24 * max(n.y, 0.0) + 0.52 * max(dot(n, normalize(uSun)), 0.0); }
+fn applyFog(c: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
+  let d = length(w - G.camPos.xyz);
+  let f = clamp((d - G.fog.w) / max(G.fog2.x - G.fog.w, 1.0), 0.0, 1.0);
+  return mix(c, G.fog.rgb, f);
+}
+fn ditherDiscard(fc: vec2<f32>, alpha: f32) {
+  let dth = fract(sin(dot(floor(fc), vec2<f32>(12.9898, 78.233))) * 43758.5453);
+  if (dth > alpha) { discard; }
+}
 `;
-const VS = `
-attribute float qx; attribute float qy; attribute float qz;
-uniform vec3 uOrigin; uniform vec3 uScale;
-varying vec3 vWorld; varying float vH;
-void main() {
-  vec3 p = uOrigin + vec3(qx, qy, qz) * uScale;
-  vWorld = p; vH = qy * uScale.y;
-  gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+
+const WGSL_BUILDING = WGSL_GLOBAL + `
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) h: f32 };
+@vertex fn vs(@location(0) q: vec4<f32>) -> VSOut {
+  var o: VSOut;
+  let p = vec3<f32>(T.origin.x + q.x * T.origin.z, q.y * 1024.0, T.origin.y + q.z * T.origin.z);
+  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.h = p.y;
+  return o;
+}
+@fragment fn fs(i: VSOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  var n = normalize(cross(dpdx(i.wpos), dpdy(i.wpos)));
+  if (!ff) { n = -n; }
+  ditherDiscard(i.pos.xy, T.origin.w);
+  let t = clamp(i.h / 70.0, 0.0, 1.0);
+  var base = mix(vec3<f32>(0.36, 0.41, 0.48), vec3<f32>(0.80, 0.86, 0.94), t);
+  if (n.y > 0.7) { base = base * 0.85; }
+  return vec4<f32>(applyFog(base * lit(n), i.wpos), 1.0);
 }`;
-const FS = `
-precision highp float;
-varying vec3 vWorld; varying float vH;
-uniform vec3 uSun; uniform float uAlpha;
-${COMMON}
-void main() {
-${DITHER}
-  vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
-  if (!gl_FrontFacing) n = -n;
-  float t = clamp(vH / 70.0, 0.0, 1.0);
-  vec3 base = mix(vec3(0.36, 0.41, 0.48), vec3(0.80, 0.86, 0.94), t);
-  if (n.y > 0.7) base *= 0.85;
-  gl_FragColor = vec4(base * lit(n), 1.0);
-}`;
-const VS2 = `
-attribute float qx; attribute float qy; attribute float qz; attribute vec4 acolor;
-uniform vec3 uOrigin; uniform vec3 uScale;
-varying vec3 vWorld; varying vec4 vColor;
-void main() {
-  vec3 p = uOrigin + vec3(qx, qy, qz) * uScale;
-  vWorld = p; vColor = acolor;
-  gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
-}`;
-const FS2 = `
-precision highp float;
-varying vec3 vWorld; varying vec4 vColor;
-uniform vec3 uSun; uniform float uAlpha; uniform float uTime;
-${COMMON}
-void main() {
-${DITHER}
-  vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
-  if (!gl_FrontFacing) n = -n;
-  vec3 base = vColor.rgb;
-  float mat = floor(vColor.a * 255.0 + 0.5);
+
+const WGSL_COLORED = WGSL_GLOBAL + `
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec4<f32> };
+@vertex fn vs(@location(0) q: vec4<f32>, @location(1) col: vec4<f32>) -> VSOut {
+  var o: VSOut;
+  let p = vec3<f32>(T.origin.x + q.x * T.origin.z, q.y * 1024.0, T.origin.y + q.z * T.origin.z);
+  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.col = col;
+  return o;
+}
+@fragment fn fs(i: VSOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  var n = normalize(cross(dpdx(i.wpos), dpdy(i.wpos)));
+  if (!ff) { n = -n; }
+  ditherDiscard(i.pos.xy, T.origin.w);
+  var base = i.col.rgb;
+  let mat = floor(i.col.a * 255.0 + 0.5);
   if (mat > 0.5 && mat < 1.5) {
-    float g = vnoise(vWorld.xz * 0.35) * 0.6 + vnoise(vWorld.xz * 1.3) * 0.4;
-    base *= 0.72 + 0.56 * g;
+    let g = vnoise(i.wpos.xz * 0.35) * 0.6 + vnoise(i.wpos.xz * 1.3) * 0.4;
+    base = base * (0.72 + 0.56 * g);
   } else if (mat > 1.5 && mat < 2.5) {
-    float w = sin(vWorld.x * 0.055 + uTime * 1.25) * sin(vWorld.z * 0.048 - uTime * 0.95);
-    float w2 = vnoise(vWorld.xz * 0.12 + vec2(uTime * 0.35, -uTime * 0.22));
-    base = mix(base, vec3(0.30, 0.55, 0.80), 0.22 + 0.16 * w);
-    base += vec3(0.35, 0.42, 0.50) * pow(max(0.0, w2 * 0.55 + w * 0.45), 5.0) * 0.55;
-    gl_FragColor = vec4(base * (0.86 + 0.38 * max(n.y, 0.0)), 1.0);
-    return;
+    let tm = G.sun.w;
+    let w = sin(i.wpos.x * 0.055 + tm * 1.25) * sin(i.wpos.z * 0.048 - tm * 0.95);
+    let w2 = vnoise(i.wpos.xz * 0.12 + vec2<f32>(tm * 0.35, -tm * 0.22));
+    base = mix(base, vec3<f32>(0.30, 0.55, 0.80), 0.22 + 16.0 * 0.01 * w);
+    let gl = pow(max(0.0, w2 * 0.55 + w * 0.45), 5.0) * 0.55;
+    base = base + vec3<f32>(0.35, 0.42, 0.50) * gl;
+    let c = base * (0.86 + 0.38 * max(n.y, 0.0));
+    return vec4<f32>(applyFog(c, i.wpos), 1.0);
   } else if (mat > 2.5 && mat < 4.5) {
-    base *= 0.86 + 0.28 * vnoise(vWorld.xz * 1.8);
+    base = base * (0.86 + 0.28 * vnoise(i.wpos.xz * 1.8));
   }
-  gl_FragColor = vec4(base * lit(n), 1.0);
+  return vec4<f32>(applyFog(base * lit(n), i.wpos), 1.0);
 }`;
-const VS3 = `
-varying vec3 vWorld; varying vec3 vN; varying float vH;
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorld = wp.xyz; vN = normalize(mat3(modelMatrix) * normal); vH = position.y;
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}`;
-const FS3 = `
-precision highp float;
-varying vec3 vWorld; varying vec3 vN; varying float vH;
-uniform vec3 uSun;
-${COMMON}
-void main() {
-  vec3 n = normalize(vN);
-  float t = clamp((vH - 5.0) / 90.0, 0.0, 1.0);
-  vec3 base = mix(vec3(0.11, 0.13, 0.115), vec3(0.17, 0.20, 0.15), t);
-  base *= 0.82 + 0.36 * (vnoise(vWorld.xz * 0.06) * 0.6 + vnoise(vWorld.xz * 0.25) * 0.4);
-  gl_FragColor = vec4(base * lit(n), 1.0);
-}`;
-const SUN = new THREE.Vector3(-0.52, 0.78, 0.34);
 
-// ---------- builders ----------
-function sel() { return { terrain: $('l-terrain').checked, ground: $('l-ground').checked, trees: $('l-trees').checked, points: $('l-points').checked, near: $('l-near').checked, far: $('l-far').checked }; }
+const WGSL_TERRAIN = WGSL_GLOBAL + `
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) h: f32 };
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>) -> VSOut {
+  var o: VSOut;
+  let wp = vec3<f32>(p.x + T.misc.x, p.y, p.z + T.misc.y);
+  o.pos = G.viewProj * vec4<f32>(wp, 1.0); o.wpos = wp; o.nrm = nrm; o.h = p.y;
+  return o;
+}
+@fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
+  let n = normalize(i.nrm);
+  let t = clamp((i.h - 5.0) / 90.0, 0.0, 1.0);
+  var base = mix(vec3<f32>(0.11, 0.13, 0.115), vec3<f32>(0.17, 0.20, 0.15), t);
+  base = base * (0.82 + 0.36 * (vnoise(i.wpos.xz * 0.06) * 0.6 + vnoise(i.wpos.xz * 0.25) * 0.4));
+  return vec4<f32>(applyFog(base * lit(n), i.wpos), 1.0);
+}`;
 
-function buildTerrain(e, bytes) {
+const WGSL_TREE = WGSL_GLOBAL + `
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32> };
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) inst: vec4<f32>) -> VSOut {
+  var o: VSOut;
+  let sp = floor(inst.w / 100.0 + 0.5);
+  let sc = inst.w - sp * 100.0;
+  let s = 0.55 + sc * 0.17;
+  let wp = inst.xyz + p * s;
+  o.pos = G.viewProj * vec4<f32>(wp, 1.0); o.wpos = wp; o.nrm = nrm;
+  let k = u32(sp) % 6u;
+  var greens = array<vec3<f32>, 6>(vec3<f32>(0.23, 0.54, 0.32), vec3<f32>(0.28, 0.60, 0.37), vec3<f32>(0.20, 0.48, 0.29), vec3<f32>(0.32, 0.62, 0.39), vec3<f32>(0.25, 0.57, 0.35), vec3<f32>(0.29, 0.59, 0.38));
+  o.col = greens[k];
+  return o;
+}
+@fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(applyFog(i.col * (0.78 + 0.38 * lit(normalize(i.nrm))), i.wpos), 1.0);
+}`;
+
+const WGSL_POINT = WGSL_GLOBAL + `
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec3<f32> };
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) inst: vec4<f32>) -> VSOut {
+  var o: VSOut;
+  let wp = inst.xyz + p * 1.25;
+  o.pos = G.viewProj * vec4<f32>(wp, 1.0); o.wpos = wp;
+  let k = u32(inst.w + 0.5);
+  var cols = array<vec3<f32>, 3>(vec3<f32>(1.0, 0.82, 0.40), vec3<f32>(0.31, 0.63, 1.0), vec3<f32>(1.0, 0.35, 0.35));
+  o.col = cols[min(k, 2u)];
+  return o;
+}
+@fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(applyFog(i.col, i.wpos), 1.0);
+}`;
+
+// ---------------- WebGPU setup ----------------
+let adapter, device, context, canvas, canvasFormat, globalBG, globalUBO, globalBGL, tileBGL, pipelineLayout;
+let pBuilding, pColored, pTerrain, pTree, pPoint;
+let msaaView, depthView, msaaTex, depthTex;
+let coneVB, coneIB, coneIndexCount, octaVB, octaIB, octaIndexCount;
+const globalData = new Float32Array(32); // 128 bytes
+
+function writeBuf(data, usage) {
+  const len = data.byteLength, size = Math.max(4, (len + 3) & ~3);
+  const buf = device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
+  if (len === size) device.queue.writeBuffer(buf, 0, data);
+  else { const pad = new Uint8Array(size); pad.set(new Uint8Array(data.buffer, data.byteOffset, len)); device.queue.writeBuffer(buf, 0, pad); }
+  return buf;
+}
+function makeTileUbo(td, alpha) {
+  const e = td.entry;
+  const buf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const data = new Float32Array([e.originX - MARGIN, e.originZ - MARGIN, e.qRange, alpha, e.originX, e.originZ, 0, 0]);
+  device.queue.writeBuffer(buf, 0, data);
+  const bg = device.createBindGroup({ layout: tileBGL, entries: [{ binding: 0, resource: { buffer: buf } }] });
+  return { buf, bg, data };
+}
+function setTileAlpha(rec, a) { rec.data[3] = a; device.queue.writeBuffer(rec.buf, 0, rec.data); }
+
+function buildStaticGeometry() {
+  // cone (5 sides, apex up) local y in [0, 5.6]
+  const sides = 5, rad = 1.8, hgt = 5.6;
+  const vp = [], vn = [];
+  for (let i = 0; i < sides; i++) {
+    const a0 = 2 * Math.PI * i / sides, a1 = 2 * Math.PI * (i + 1) / sides;
+    const p0 = [rad * Math.sin(a0), 0, rad * Math.cos(a0)], p1 = [rad * Math.sin(a1), 0, rad * Math.cos(a1)], apex = [0, hgt, 0];
+    const n = v3.norm([Math.sin((a0 + a1) / 2), 0.45, Math.cos((a0 + a1) / 2)]);
+    for (const p of [apex, p1, p0]) { vp.push(...p); vn.push(...n); }
+  }
+  const tv = new Float32Array(vp.length / 3 * 6);
+  for (let i = 0; i < vp.length / 3; i++) { tv[i * 6] = vp[i * 3]; tv[i * 6 + 1] = vp[i * 3 + 1]; tv[i * 6 + 2] = vp[i * 3 + 2]; tv[i * 6 + 3] = vn[i * 3]; tv[i * 6 + 4] = vn[i * 3 + 1]; tv[i * 6 + 5] = vn[i * 3 + 2]; }
+  coneVB = writeBuf(tv, GPUBufferUsage.VERTEX); coneIndexCount = tv.length / 6;
+  // octahedron (point marker)
+  const a = 1, op = [[a, 0, 0], [-a, 0, 0], [0, a, 0], [0, -a, 0], [0, 0, a], [0, 0, -a]];
+  const of = [[0, 2, 4], [4, 2, 1], [1, 2, 5], [5, 2, 0], [0, 4, 3], [4, 1, 3], [1, 5, 3], [5, 0, 3]];
+  const ov = []; for (const f of of) for (const i of f) { const p = op[i]; ov.push(p[0], p[1] + 2.0, p[2], 0, 1, 0); }
+  octaVB = writeBuf(new Float32Array(ov), GPUBufferUsage.VERTEX); octaIndexCount = ov.length / 6;
+}
+
+async function initGpu() {
+  if (!navigator.gpu) throw new Error('이 브라우저는 WebGPU를 지원하지 않습니다 (Chrome/Edge 최신 또는 Safari 26+ 필요)');
+  adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) throw new Error('WebGPU 어댑터를 얻을 수 없습니다');
+  device = await adapter.requestDevice();
+  canvas = document.createElement('canvas');
+  $('stage').appendChild(canvas);
+  canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+  context = canvas.getContext('webgpu');
+  context.configure({ device, format: canvasFormat, alphaMode: 'opaque' });
+
+  globalBGL = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
+  tileBGL = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
+  pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [globalBGL, tileBGL] });
+  globalUBO = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  globalBG = device.createBindGroup({ layout: globalBGL, entries: [{ binding: 0, resource: { buffer: globalUBO } }] });
+
+  const mod = code => device.createShaderModule({ code });
+  const mk = (code, vbl, topology = 'triangle-list') => device.createRenderPipeline({
+    layout: pipelineLayout,
+    vertex: { module: mod(code), entryPoint: 'vs', buffers: vbl },
+    fragment: { module: mod(code), entryPoint: 'fs', targets: [{ format: canvasFormat }] },
+    primitive: { topology, cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+    multisample: { count: 4 },
+  });
+  const vblBuilding = [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }] }];
+  const vblColored = [
+    { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }] },
+    { arrayStride: 4, attributes: [{ shaderLocation: 1, offset: 0, format: 'unorm8x4' }] },
+  ];
+  const vblTerrain = [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }];
+  const vblInst = [
+    { arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] },
+    { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] },
+  ];
+  pBuilding = mk(WGSL_BUILDING, vblBuilding);
+  pColored = mk(WGSL_COLORED, vblColored);
+  pTerrain = mk(WGSL_TERRAIN, vblTerrain);
+  pTree = mk(WGSL_TREE, vblInst);
+  pPoint = mk(WGSL_POINT, vblInst);
+  buildStaticGeometry();
+  resize();
+}
+function resize() {
+  if (!device) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h || !msaaTex) {
+    canvas.width = w; canvas.height = h;
+    if (msaaTex) msaaTex.destroy(); if (depthTex) depthTex.destroy();
+    msaaTex = device.createTexture({ size: [w, h], sampleCount: 4, format: canvasFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    depthTex = device.createTexture({ size: [w, h], sampleCount: 4, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    msaaView = msaaTex.createView(); depthView = depthTex.createView();
+  }
+}
+window.addEventListener('resize', resize);
+
+// ---------------- GPU geometry builders ----------------
+function buildTerrainGpu(e, bytes) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset);
   const cols = dv.getUint32(0, true), rows = dv.getUint32(4, true);
   const hs = new Uint16Array(bytes.buffer, bytes.byteOffset + 8, cols * rows);
   const tileM = e.tileMeters, spacing = tileM / (cols - 1);
-  const pos = new Float32Array(cols * rows * 3), col = new Float32Array(cols * rows * 3);
+  const vdata = new Float32Array(cols * rows * 6);
   for (let iz = 0; iz < rows; iz++) for (let ix = 0; ix < cols; ix++) {
     const k = iz * cols + ix, h = hs[k] / 10;
-    pos[k * 3] = ix * spacing; pos[k * 3 + 1] = h; pos[k * 3 + 2] = iz * spacing;
-    col[k * 3] = 1; col[k * 3 + 1] = 1; col[k * 3 + 2] = 1;
+    const hx0 = hs[iz * cols + Math.max(0, ix - 1)] / 10, hx1 = hs[iz * cols + Math.min(cols - 1, ix + 1)] / 10;
+    const hz0 = hs[Math.max(0, iz - 1) * cols + ix] / 10, hz1 = hs[Math.min(rows - 1, iz + 1) * cols + ix] / 10;
+    const n = v3.norm([(hx0 - hx1) / (2 * spacing), 1, (hz0 - hz1) / (2 * spacing)]);
+    const o = k * 6;
+    vdata[o] = ix * spacing; vdata[o + 1] = h; vdata[o + 2] = iz * spacing;
+    vdata[o + 3] = n[0]; vdata[o + 4] = n[1]; vdata[o + 5] = n[2];
   }
   const idx = new Uint16Array((cols - 1) * (rows - 1) * 6); let o = 0;
   for (let iz = 0; iz < rows - 1; iz++) for (let ix = 0; ix < cols - 1; ix++) {
     const a = iz * cols + ix, b = a + 1, c = a + cols, d = c + 1;
     idx[o++] = a; idx[o++] = c; idx[o++] = b; idx[o++] = b; idx[o++] = c; idx[o++] = d;
   }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  geo.setIndex(new THREE.BufferAttribute(idx, 1));
-  geo.computeVertexNormals();
-  const mesh = new THREE.Mesh(geo, new THREE.ShaderMaterial({ uniforms: { uSun: { value: SUN } }, vertexShader: VS3, fragmentShader: FS3 }));
-  mesh.frustumCulled = false;
-  return mesh;
+  return { vb: writeBuf(vdata, GPUBufferUsage.VERTEX), ib: writeBuf(idx, GPUBufferUsage.INDEX), indexCount: idx.length };
 }
-
-function buildColoredMesh(e, part, bytes) {
-  const n = part.count, m = part.indexCount, base = bytes.byteOffset;
-  const x = new Uint16Array(bytes.buffer, base, n), y = new Uint16Array(bytes.buffer, base + n * 2, n), z = new Uint16Array(bytes.buffer, base + n * 4, n);
-  const col = new Uint8Array(bytes.buffer, base + n * 6, n * 4);
-  const idx = new Uint16Array(bytes.buffer, base + n * 10, m);
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('qx', new THREE.BufferAttribute(x, 1, false));
-  geo.setAttribute('qy', new THREE.BufferAttribute(y, 1, false));
-  geo.setAttribute('qz', new THREE.BufferAttribute(z, 1, false));
-  geo.setAttribute('acolor', new THREE.BufferAttribute(col, 4, true));
-  geo.setIndex(new THREE.BufferAttribute(idx, 1));
-  geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(480, 250, 480), 1800);
-  const mat = new THREE.ShaderMaterial({
-    uniforms: { uOrigin: { value: new THREE.Vector3(e.originX - MARGIN, 0, e.originZ - MARGIN) }, uScale: { value: new THREE.Vector3(e.qScale, YS, e.qScale) }, uSun: { value: SUN }, uAlpha: { value: 1 }, uTime },
-    vertexShader: VS2, fragmentShader: FS2, side: THREE.DoubleSide,
-  });
-  const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false;
-  return mesh;
+function buildColoredGpu(bytes, part) {
+  const n = part.count, m = part.indexCount;
+  const pos = bytes.subarray(0, n * 8);
+  const col = bytes.subarray(n * 8, n * 12);
+  const idx = bytes.subarray(n * 12, n * 12 + m * 2);
+  return { posVB: writeBuf(pos, GPUBufferUsage.VERTEX), colVB: writeBuf(col, GPUBufferUsage.VERTEX), ib: writeBuf(idx, GPUBufferUsage.INDEX), indexCount: m };
 }
-
-function buildBuildingMesh(e, part, bytes) {
-  const n = part.count, m = part.indexCount, base = bytes.byteOffset;
-  const x = new Uint16Array(bytes.buffer, base, n), y = new Uint16Array(bytes.buffer, base + n * 2, n), z = new Uint16Array(bytes.buffer, base + n * 4, n);
-  const idx = new Uint16Array(bytes.buffer, base + n * 6, m);
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('qx', new THREE.BufferAttribute(x, 1, false));
-  geo.setAttribute('qy', new THREE.BufferAttribute(y, 1, false));
-  geo.setAttribute('qz', new THREE.BufferAttribute(z, 1, false));
-  geo.setIndex(new THREE.BufferAttribute(idx, 1));
-  geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(480, 40, 480), 1600);
-  const mat = new THREE.ShaderMaterial({
-    uniforms: { uOrigin: { value: new THREE.Vector3(e.originX - MARGIN, 0, e.originZ - MARGIN) }, uScale: { value: new THREE.Vector3(e.qScale, YS, e.qScale) }, uColor: { value: new THREE.Color(1, 1, 1) }, uMode: { value: 1 }, uSun: { value: SUN }, uAlpha: { value: 1 } },
-    vertexShader: VS, fragmentShader: FS, side: THREE.DoubleSide,
-  });
-  const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false;
-  return mesh;
+function buildBuildingGpu(bytes, part) {
+  const n = part.count, m = part.indexCount;
+  const pos = bytes.subarray(0, n * 8);
+  const idx = bytes.subarray(n * 8, n * 8 + m * 2);
+  return { vb: writeBuf(pos, GPUBufferUsage.VERTEX), ib: writeBuf(idx, GPUBufferUsage.INDEX), indexCount: m };
 }
-
-function buildTrees(td, bytes) {
+function buildTreesGpu(td, bytes) {
   const n = Math.floor(bytes.byteLength / 8), base = bytes.byteOffset;
   const x = new Uint16Array(bytes.buffer, base, n), z = new Uint16Array(bytes.buffer, base + n * 2, n), y = new Uint16Array(bytes.buffer, base + n * 4, n);
   const sp = bytes.subarray(n * 6, n * 7), sc = bytes.subarray(n * 7, n * 8);
-  const geo = new THREE.ConeGeometry(1.8, 5.6, 5, 1, true); geo.translate(0, 2.8, 0);
-  const im = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial({ color: 0xffffff }), n); im.frustumCulled = false;
-  const mtx = new THREE.Matrix4(), col = new THREE.Color(), Q = td.entry.qScale;
-  const greens = [0x3b8a52, 0x479a5e, 0x337a49, 0x529f63, 0x3f9159, 0x4a9660];
+  const e = td.entry, R = e.qRange, out = new Float32Array(n * 4);
   for (let i = 0; i < n; i++) {
-    const s = 0.55 + sc[i] * 0.17;
-    mtx.makeScale(s, s, s); mtx.setPosition(x[i] * Q - MARGIN, y[i] * YS, z[i] * Q - MARGIN);
-    im.setMatrixAt(i, mtx); col.setHex(greens[sp[i] % 6]); im.setColorAt(i, col);
+    out[i * 4] = e.originX - MARGIN + (x[i] / 65535) * R;
+    out[i * 4 + 1] = (y[i] / 65535) * YMAX;
+    out[i * 4 + 2] = e.originZ - MARGIN + (z[i] / 65535) * R;
+    out[i * 4 + 3] = sp[i] * 100 + sc[i];
   }
-  im.instanceMatrix.needsUpdate = true; if (im.instanceColor) im.instanceColor.needsUpdate = true;
-  return im;
+  return { vb: writeBuf(out, GPUBufferUsage.VERTEX), count: n };
 }
-function buildPoints(td, bytes) {
+function buildPointsGpu(td, bytes) {
   const n = Math.floor(bytes.byteLength / 8), base = bytes.byteOffset;
   const x = new Uint16Array(bytes.buffer, base, n), z = new Uint16Array(bytes.buffer, base + n * 2, n), y = new Uint16Array(bytes.buffer, base + n * 4, n);
   const kind = bytes.subarray(n * 6, n * 7);
-  const geo = new THREE.SphereGeometry(1.3, 4, 2); geo.translate(0, 2.0, 0);
-  const im = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial({ color: 0xffffff }), n); im.frustumCulled = false;
-  const mtx = new THREE.Matrix4(), col = new THREE.Color(), Q = td.entry.qScale, colors = [0xffd166, 0x4ea1ff, 0xff5a5a];
+  const e = td.entry, R = e.qRange, out = new Float32Array(n * 4);
   for (let i = 0; i < n; i++) {
-    mtx.identity(); mtx.setPosition(x[i] * Q - MARGIN, y[i] * YS, z[i] * Q - MARGIN);
-    im.setMatrixAt(i, mtx); col.setHex(colors[kind[i]] || 0xffffff); im.setColorAt(i, col);
+    out[i * 4] = e.originX - MARGIN + (x[i] / 65535) * R;
+    out[i * 4 + 1] = (y[i] / 65535) * YMAX + 0.6;
+    out[i * 4 + 2] = e.originZ - MARGIN + (z[i] / 65535) * R;
+    out[i * 4 + 3] = kind[i];
   }
-  im.instanceMatrix.needsUpdate = true; if (im.instanceColor) im.instanceColor.needsUpdate = true;
-  return im;
+  return { vb: writeBuf(out, GPUBufferUsage.VERTEX), count: n };
 }
+function destroyList(list) { for (const b of list) if (b && b.destroy) b.destroy(); }
 
-// ---------- persistent landmarks ----------
+// ---------------- landmarks (persistent) ----------------
 const landmarks = [];
 async function loadLandmarks() {
   for (const e of dir.values()) {
@@ -318,36 +427,42 @@ async function loadLandmarks() {
     const parts = parseParts(first).filter(p => p.kind === 4);
     for (const p of parts) {
       const bytes = await fetchPartBytes(e, p);
-      const mesh = buildColoredMesh(e, p, bytes);
-      scene.add(mesh); landmarks.push(mesh);
+      const geo = buildColoredGpu(bytes, p);
+      const ubo = makeTileUbo({ entry: e }, 1);
+      landmarks.push({ ...geo, ...ubo, buffers: [geo.posVB, geo.colVB, geo.ib, ubo.buf] });
     }
   }
 }
 
-// ---------- tile store ----------
+// ---------------- tile store ----------------
 const tileData = new Map();
 const loading = new Set(), queued = new Set(), queue = [];
-const scaleJobs = new Map(); // key -> Set(scale)
 let running = 0;
 const fades = [];
 
+function sel() { return { terrain: $('l-terrain').checked, ground: $('l-ground').checked, trees: $('l-trees').checked, points: $('l-points').checked, near: $('l-near').checked, far: $('l-far').checked }; }
+
 function unloadTile(key) {
   const td = tileData.get(key); if (!td) return;
-  scene.remove(td.group);
-  td.group.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); });
+  destroyList(td.buffers);
+  for (const list of td.visuals.values()) for (const rec of list) { destroyList(rec.buffers); rec.alpha = 0; }
   tileData.delete(key);
+}
+function gpuRecordForBuilding(td, bytes, part) {
+  const geo = buildBuildingGpu(bytes, part);
+  const ubo = makeTileUbo(td, 0);
+  return { ...geo, ...ubo, alpha: 0, buffers: [geo.vb, geo.ib, ubo.buf], scale: part.scale };
 }
 
 async function loadTileBase(e) {
   if (tileData.has(e.key)) return;
   const first = await getBlock(e.firstBlock);
   const parts = parseParts(first);
-  const group = new THREE.Group(); group.position.set(e.originX, 0, e.originZ); scene.add(group);
-  const td = { key: e.key, entry: e, group, parts, visuals: new Map(), scaleJobs: new Set(), activeScale: null, baseLoaded: false };
+  const td = { key: e.key, entry: e, parts, visuals: new Map(), scaleJobs: new Set(), activeScale: null, baseLoaded: false, buffers: [] };
+  const baseUbo = makeTileUbo(td, 1); td.baseBG = baseUbo.bg; td.buffers.push(baseUbo.buf);
   tileData.set(e.key, td);
   const s0 = sel();
-  const base = parts.filter(p => p.kind === 0 || p.kind === 2 || p.kind === 3 || p.kind === 5);
-  for (const part of base) {
+  for (const part of parts.filter(p => p.kind === 0 || p.kind === 2 || p.kind === 3 || p.kind === 5)) {
     if (tileData.get(e.key) !== td) return;
     if (part.kind === 0 && !s0.terrain) continue;
     if (part.kind === 5 && !s0.ground) continue;
@@ -355,10 +470,14 @@ async function loadTileBase(e) {
     if (part.kind === 3 && !s0.points) continue;
     const bytes = await fetchPartBytes(e, part);
     if (tileData.get(e.key) !== td) return;
-    if (part.kind === 0) td.group.add(buildTerrain(e, bytes));
-    else if (part.kind === 5) td.group.add(buildColoredMesh(e, part, bytes));
-    else if (part.kind === 2) td.group.add(buildTrees(td, bytes));
-    else if (part.kind === 3) td.group.add(buildPoints(td, bytes));
+    if (part.kind === 0) td.terrain = buildTerrainGpu(e, bytes);
+    else if (part.kind === 5) td.ground = buildColoredGpu(bytes, part);
+    else if (part.kind === 2) td.trees = buildTreesGpu(td, bytes);
+    else if (part.kind === 3) td.points = buildPointsGpu(td, bytes);
+    if (td.terrain) td.buffers.push(td.terrain.vb, td.terrain.ib);
+    if (td.ground) td.buffers.push(td.ground.posVB, td.ground.colVB, td.ground.ib);
+    if (td.trees) td.buffers.push(td.trees.vb);
+    if (td.points) td.buffers.push(td.points.vb);
   }
   td.baseLoaded = true;
   schedule();
@@ -366,88 +485,279 @@ async function loadTileBase(e) {
 
 function enqueueScale(td, s, prio) {
   if (td.visuals.has(s) || td.scaleJobs.has(s)) return;
-  const jk = `${td.key}:${s}`;
+  const jk = `s:${td.key}:${s}`;
   if (queued.has(jk)) return;
   queued.add(jk); queue.push({ type: 'scale', td, s, prio, jk });
 }
-
 async function runScaleJob(td, s) {
   if (tileData.get(td.key) !== td || td.visuals.has(s)) return;
   td.scaleJobs.add(s);
   try {
     const parts = td.parts.filter(p => p.kind === 1 && ((s === 0 && p.pal === 0) || (s > 0 && p.pal === 1 && p.scale === s)));
-    const meshes = [];
+    const recs = [];
     for (const p of parts) {
       if (tileData.get(td.key) !== td) return;
       const bytes = await fetchPartBytes(td.entry, p);
       if (tileData.get(td.key) !== td) return;
-      const mesh = buildBuildingMesh(td.entry, p, bytes);
-      mesh.visible = false; td.group.add(mesh); meshes.push(mesh);
+      recs.push(gpuRecordForBuilding(td, bytes, p));
     }
-    td.visuals.set(s, meshes);
     if (tileData.get(td.key) !== td) return;
+    td.visuals.set(s, recs);
     updateHud();
-    const want = desiredScaleFor(td);
-    if (want === s) activateScale(td, s, true);
+    if (desiredScaleFor(td) === s) activateScale(td, s, true);
   } finally { td.scaleJobs.delete(s); }
 }
-
 function activateScale(td, s, animate) {
   if (td.activeScale === s) return;
-  const now = performance.now();
-  const old = td.activeScale;
+  const now = performance.now(), prev = td.activeScale;
   const next = td.visuals.get(s) || [];
-  for (const m of next) {
-    m.visible = true;
-    m.material.uniforms.uAlpha.value = animate ? 0 : 1;
-    if (animate) fades.push({ mesh: m, from: 0, to: 1, start: now, dur: 230, remove: false });
+  for (const rec of next) {
+    rec.alpha = animate ? 0 : 1; setTileAlpha(rec, rec.alpha);
+    if (animate) fades.push({ rec, from: 0, to: 1, start: now, dur: 230, remove: false });
   }
-  if (old !== null && td.visuals.has(old)) {
-    const olds = td.visuals.get(old);
-    for (const m of olds) {
-      if (animate) fades.push({ mesh: m, from: 1, to: 0, start: now, dur: 230, remove: true, td, scale: old });
-      else m.visible = false;
+  if (prev !== null && td.visuals.has(prev) && prev !== s) {
+    const olds = td.visuals.get(prev);
+    for (const rec of olds) {
+      if (animate) fades.push({ rec, from: 1, to: 0, start: now, dur: 230, remove: true, td, scale: prev });
+      else { rec.alpha = 0; setTileAlpha(rec, 0); }
     }
-    if (!animate) { for (const m of olds) td.group.remove(m); td.visuals.delete(old); }
-    else {
-      // after fade completes, dispose old scale (see render loop); delete from visuals lazily after 260ms
-      setTimeout(() => {
-        if (tileData.get(td.key) !== td) return;
-        const list = td.visuals.get(old);
-        if (list && td.activeScale !== old) {
-          for (const m of list) { td.group.remove(m); m.geometry.dispose(); m.material.dispose(); }
-          td.visuals.delete(old);
-        }
-      }, 280);
-    }
+    if (animate) setTimeout(() => {
+      if (tileData.get(td.key) !== td || td.activeScale === prev) return;
+      const list = td.visuals.get(prev);
+      if (list) { for (const rec of list) destroyList(rec.buffers); td.visuals.delete(prev); }
+    }, 290);
   }
   td.activeScale = s;
   updateHud();
 }
 
-// ---------- scale index + streaming scheduler ----------
-const _proj = new THREE.Matrix4(), frustum = new THREE.Frustum(), _box = new THREE.Box3(), _c = new THREE.Vector3();
-function pow2(n) { return Math.pow(2, n); }
+// ---------------- camera + map controls (no Three.js) ----------------
+const cam = { target: [INIT.x, INIT.y + 5, INIT.z], offset: [200, 235, 400], near: 10, far: 40000 };
+const ORB_UP = [0, 1, 0];
+function camPos() { return v3.add(cam.target, cam.offset); }
+function camDist() { return v3.len(cam.offset); }
+function setOffsetFromSpherical(r, theta, phi) { cam.offset = sphericalToOffset(r, theta, phi); }
+function updateClip() {
+  const d = camDist();
+  const nearT = Math.max(2, Math.min(120, d * 0.015));
+  if (Math.abs(cam.near - nearT) > cam.near * 0.05) { cam.near = nearT; cam.far = Math.max(8000, d * 7); }
+}
+function cameraRay(px, py) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const eye = camPos(), fwd = v3.norm(v3.sub(cam.target, eye));
+  const right = v3.norm(v3.cross(fwd, ORB_UP));
+  const upv = v3.cross(right, fwd);
+  const nx = (px / w) * 2 - 1, ny = 1 - (py / h) * 2;
+  const th = Math.tan(FOV / 2), asp = w / h;
+  return { eye, dir: v3.norm(v3.add(fwd, v3.add(v3.scale(right, nx * th * asp), v3.scale(upv, ny * th)))) };
+}
+function groundAt(clientX, clientY) {
+  if (!canvas) return null;
+  const r = canvas.getBoundingClientRect();
+  const { eye, dir } = cameraRay(clientX - r.left, clientY - r.top);
+  if (Math.abs(dir[1]) < 1e-6) return null;
+  const t = (cam.target[1] - eye[1]) / dir[1];
+  if (t <= 0) return null;
+  return v3.add(eye, v3.scale(dir, t));
+}
+
+// fly-to + buttons
+let fly = null, mode2D = false;
+const saved3D = { theta: -0.43, phi: 1.06 };
+const HOME_T = [INIT.x, INIT.y + 5, INIT.z], HOME_O = [200, 235, 400];
+function flyTo(tT, tO, dur = 520) { fly = { sT: [...cam.target], sO: [...cam.offset], tT: [...tT], tO: [...tO], t0: performance.now(), dur }; }
+function homeView() { mode2D = false; flyTo(HOME_T, HOME_O); }
+function zoomBy(f) {
+  const r = Math.max(25, Math.min(11000, camDist() * f));
+  flyTo(cam.target, v3.scale(v3.norm(cam.offset), r), 220);
+}
+function northUp() {
+  const r = camDist(), o = cam.offset;
+  const rxz = Math.hypot(o[0], o[2]);
+  flyTo(cam.target, rxz < 1e-3 ? [0, o[1], 0.001] : [0, o[1], rxz], 420);
+}
+function toggle2D() {
+  const r = camDist(), sph = offsetToSpherical(cam.offset);
+  if (!mode2D) {
+    saved3D.theta = sph.theta; saved3D.phi = sph.phi; mode2D = true;
+    const rr = Math.min(r, 6500);
+    flyTo(cam.target, [0, rr, rr * 0.0008], 520);
+  } else {
+    mode2D = false;
+    flyTo(cam.target, sphericalToOffset(r, saved3D.theta, saved3D.phi), 520);
+  }
+}
+function applyClickInputs() {
+  $('c-in').onclick = () => zoomBy(0.7);
+  $('c-out').onclick = () => zoomBy(1.4);
+  $('c-home').onclick = homeView;
+  $('c-tilt').onclick = toggle2D;
+  $('c-full').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else $('stage').requestFullscreen?.(); };
+  $('compass').onclick = northUp;
+  $('b-center').onclick = homeView;
+  $('b-reset').onclick = async () => {
+    for (const key of [...tileData.keys()]) unloadTile(key);
+    stats.bytes = 0; stats.requests = 0; blockCache.clear(); queue.length = 0; queued.clear();
+    await origFetch('/log/reset'); updateHud(); schedule();
+  };
+  for (const id of ['l-terrain', 'l-near', 'l-far', 'l-ground', 'l-trees', 'l-points']) $(id).addEventListener('change', () => {
+    for (const key of [...tileData.keys()]) unloadTile(key);
+    schedule();
+  });
+}
+
+// pointer controls
+let drag = null;
+function bindPointer() {
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('pointerdown', e => {
+    fly = null;
+    drag = { x: e.clientX, y: e.clientY, button: e.button, moved: false };
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', e => {
+    const r = canvas.getBoundingClientRect();
+    const px = e.clientX - r.left, py = e.clientY - r.top;
+    if (drag) {
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (Math.hypot(dx, dy) > 3) drag.moved = true;
+      if (drag.moved) {
+        if (drag.button === 0) { // pan (grab the ground)
+          const wpp = 2 * camDist() * Math.tan(FOV / 2) / canvas.clientHeight;
+          const eye = camPos(), fwd = v3.norm(v3.sub(cam.target, eye));
+          const flat = v3.norm([fwd[0], 0, fwd[2]]);
+          const right = v3.norm(v3.cross(flat, ORB_UP));
+          const d = v3.add(v3.scale(right, -dx * wpp), v3.scale(flat, dy * wpp * Math.max(0.35, Math.abs(crossFactor(flat)))));
+          cam.target = v3.add(cam.target, d);
+          drag.x = e.clientX; drag.y = e.clientY;
+        } else { // orbit / tilt
+          const sph = offsetToSpherical(cam.offset);
+          sph.theta -= dx * 0.005;
+          sph.phi = Math.max(0.02, Math.min(1.5, sph.phi - dy * 0.005));
+          cam.offset = sphericalToOffset(sph.r, sph.theta, sph.phi);
+          drag.x = e.clientX; drag.y = e.clientY;
+        }
+      }
+    }
+    const pt = groundAt(e.clientX, e.clientY);
+    if (pt) {
+      const tx = Math.floor(pt[0] / TILE), tz = Math.floor(pt[2] / TILE);
+      hoverId = dir.has(`0_${tx}_${tz}`) ? `${tx}_${tz}` : null;
+      const lon = 127.115856032 + pt[0] * 1.131498262144e-05, lat = 37.558879749 - pt[2] * 9.010523463290e-06;
+      $('coord').textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}  |  tile ${hoverId ?? '–'}`;
+    }
+  });
+  canvas.addEventListener('pointerup', () => { drag = null; });
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault(); fly = null;
+    const r = canvas.getBoundingClientRect();
+    const P = groundAt(e.clientX, e.clientY);
+    const f = Math.exp(e.deltaY * 0.0012);
+    let nr = camDist() * f; nr = Math.max(25, Math.min(11000, nr)); const realF = nr / camDist();
+    if (P && realF !== 1) {
+      cam.target = v3.add(P, v3.scale(v3.sub(cam.target, P), realF));
+      cam.offset = v3.scale(cam.offset, realF);
+    } else cam.offset = v3.scale(cam.offset, realF);
+  }, { passive: false });
+  canvas.addEventListener('dblclick', e => {
+    const P = groundAt(e.clientX, e.clientY); if (!P) return;
+    const t = [P[0], cam.target[1], P[2]];
+    const r = Math.max(25, camDist() * 0.55);
+    flyTo(t, v3.scale(v3.norm(cam.offset), r), 480);
+  });
+}
+function crossFactor(flat) { return Math.abs(v3.dot(flat, ORB_UP)); }
+let hoverId = null;
+
+// keyboard
+const keys = new Set();
+function bindKeys() {
+  window.addEventListener('keydown', e => {
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+    keys.add(e.code);
+    if (e.code === 'Home') { homeView(); e.preventDefault(); }
+    if (e.code === 'Equal' || e.code === 'NumpadAdd') zoomBy(0.7);
+    if (e.code === 'Minus' || e.code === 'NumpadSubtract') zoomBy(1.4);
+    if (e.code === 'KeyC') northUp();
+  });
+  window.addEventListener('keyup', e => keys.delete(e.code));
+  window.addEventListener('blur', () => keys.clear());
+}
+function applyKeys(dt) {
+  if (!keys.size) return;
+  const eye = camPos(), fwd = v3.norm(v3.sub(cam.target, eye));
+  const flat = v3.norm([fwd[0], 0, fwd[2]]);
+  const right = v3.norm(v3.cross(flat, ORB_UP));
+  const sp = camDist() * 0.85 * dt, d = [0, 0, 0];
+  const add = (v, s) => { d[0] += v[0] * s; d[1] += v[1] * s; d[2] += v[2] * s; };
+  if (keys.has('KeyW') || keys.has('ArrowUp')) add(flat, sp);
+  if (keys.has('KeyS') || keys.has('ArrowDown')) add(flat, -sp);
+  if (keys.has('KeyD') || keys.has('ArrowRight')) add(right, sp);
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) add(right, -sp);
+  if (d[0] || d[1] || d[2]) cam.target = v3.add(cam.target, d);
+  let rot = 0, tilt = 0;
+  if (keys.has('KeyQ')) rot += 1.4 * dt;
+  if (keys.has('KeyE')) rot -= 1.4 * dt;
+  if (keys.has('KeyR')) tilt -= 0.9 * dt;
+  if (keys.has('KeyF')) tilt += 0.9 * dt;
+  if (rot || tilt) {
+    const sph = offsetToSpherical(cam.offset);
+    setOffsetFromSpherical(sph.r, sph.theta + rot, Math.max(0.02, Math.min(1.5, sph.phi + tilt)));
+  }
+}
+function updateFly(now) {
+  if (!fly) return;
+  const t = Math.min(1, (now - fly.t0) / fly.dur), e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+  cam.target = v3.lerp(fly.sT, fly.tT, e);
+  cam.offset = v3.lerp(fly.sO, fly.tO, e);
+  if (t >= 1) fly = null;
+}
+function updateMapUi() {
+  if (!canvas) return;
+  const o = cam.offset, r = camDist(); if (!(r > 0)) return;
+  const yaw = Math.atan2(-o[0], o[2]);
+  $('compassRot').style.transform = `rotate(${-yaw}rad)`;
+  const deg = ((yaw * 180 / Math.PI) % 360 + 360) % 360;
+  $('compassTxt').textContent = `${Math.round(deg)}°`;
+  if (mode2D && Math.acos(Math.max(-1, Math.min(1, o[1] / r))) > 0.18) mode2D = false;
+  $('c-tilt').textContent = mode2D ? '3D' : '2D';
+  const H = canvas.clientHeight || 900;
+  const mpp = 2 * r * Math.tan(FOV / 2) / H;
+  const raw = mpp * 90, pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const nice = [1, 2, 5, 10].map(k => k * pow).find(v => v >= raw) || 10 * pow;
+  $('sb-label').textContent = nice >= 1000 ? (nice / 1000) + ' km' : nice + ' m';
+  $('sb-line').style.width = Math.round(nice / mpp) + 'px';
+}
+
+// ---------------- scale index + streaming scheduler ----------------
 function tilePx(e) {
-  const H = renderer.domElement.clientHeight || 900;
-  const f = H / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
-  _c.set(e.centerX, 25, e.centerZ);
-  const d = Math.max(camera.position.distanceTo(_c), 1);
+  const H = canvas?.clientHeight || 900;
+  const f = H / (2 * Math.tan(FOV / 2));
+  const d = Math.max(v3.len(v3.sub(camPos(), [e.centerX, 25, e.centerZ])), 1);
   return e.tileMeters * f / d;
 }
-function distTo(e) { _c.set(e.centerX, 25, e.centerZ); return camera.position.distanceTo(_c); }
-function tileVisible(e) {
-  _box.min.set(e.originX, -150, e.originZ); _box.max.set(e.originX + e.tileMeters, 450, e.originZ + e.tileMeters);
-  return frustum.intersectsBox(_box);
+function distTo(e) { return v3.len(v3.sub(camPos(), [e.centerX, 25, e.centerZ])); }
+function inFrustum(e, vp, eye) {
+  // camera above/near the tile: never cull (large bbox can straddle the near plane)
+  if (!eye) eye = camPos();
+  if (eye[0] > e.originX - 120 && eye[0] < e.originX + e.tileMeters + 120 && eye[2] > e.originZ - 120 && eye[2] < e.originZ + e.tileMeters + 120) return true;
+  const y0 = -150, y1 = 450;
+  for (let i = 0; i < 8; i++) {
+    const x = e.originX + ((i & 1) ? e.tileMeters : 0), z = e.originZ + ((i & 2) ? e.tileMeters : 0), y = (i & 4) ? y1 : y0;
+    const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+    const cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+    const cz = vp[2] * x + vp[6] * y + vp[10] * z + vp[14];
+    const cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+    if (cw > 0 && cx >= -cw && cx <= cw && cy >= -cw && cy <= cw && cz >= 0 && cz <= cw) return true;
+  }
+  return false;
 }
 function desiredScaleFor(td) {
-  const s = sel();
-  const px = tilePx(td.entry);
-  let cur = td.activeScale;
+  const s = sel(), px = tilePx(td.entry);
   let sc;
-  if (cur === null) sc = px >= B[0] ? 0 : px >= B[1] ? 1 : px >= B[2] ? 2 : 3;
+  if (td.activeScale === null) sc = px >= B[0] ? 0 : px >= B[1] ? 1 : px >= B[2] ? 2 : 3;
   else {
-    sc = cur;
+    sc = td.activeScale;
     while (sc > 0 && px >= B[sc - 1] * 1.15) sc--;
     while (sc < 3 && px < B[sc] * 0.85) sc++;
   }
@@ -455,64 +765,42 @@ function desiredScaleFor(td) {
   if (!s.far) sc = Math.min(sc, 0);
   return sc;
 }
-let lastHud = '';
-function updateHud() {
-  if (!header) return;
-  const byScale = [0, 0, 0, 0];
-  for (const td of tileData.values()) if (td.activeScale !== null) byScale[td.activeScale]++;
-  $('s-total').textContent = (header.fileBytes / 1e6).toFixed(2) + ' MB (저장 블록 ' + (table.reduce((a, m) => a + m.storedLen, 0) / 1e6).toFixed(2) + ' MB)';
-  $('s-fetched').textContent = (stats.bytes >= 1e6 ? (stats.bytes / 1e6).toFixed(2) + ' MB' : (stats.bytes / 1e3).toFixed(1) + ' KB');
-  const r = stats.bytes / header.fileBytes;
-  $('s-ratio').textContent = (r * 100).toFixed(2) + '%';
-  $('s-bar').style.width = Math.min(100, r * 100) + '%';
-  $('s-req').textContent = stats.requests + '회';
-  $('s-tiles').textContent = `${tileData.size} / ${dir.size}`;
-  $('s-lod').textContent = `S0 ${byScale[0]} · S1 ${byScale[1]} · S2 ${byScale[2]} · S3 ${byScale[3]} | 큐 ${queue.length + running}`;
-}
+let currentVP = null;
 function schedule() {
-  if (!header) return;
-  camera.updateMatrixWorld();
-  _proj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-  frustum.setFromProjectionMatrix(_proj);
+  if (!header || !device) return;
+  const eye = camPos(), view = lookAt(eye, cam.target, ORB_UP), proj = perspective(FOV, (canvas.clientWidth || 16) / (canvas.clientHeight || 9), cam.near, cam.far);
+  currentVP = matMul(proj, view);
   const vis = [];
   for (const e of leaves) {
-    const d = distTo(e);
-    if (d > 9000) continue;
-    if (!tileVisible(e)) continue;
+    const d = distTo(e); if (d > 9000) continue;
+    if (!inFrustum(e, currentVP, eye)) continue;
     vis.push({ e, d });
   }
   vis.sort((a, b) => a.d - b.d);
-  const capped = vis.slice(0, 90);
-  const visSet = new Set(capped.map(v => v.e.key));
+  const capped = vis.slice(0, 90), visSet = new Set(capped.map(v => v.e.key));
   for (const key of [...tileData.keys()]) if (!visSet.has(key)) unloadTile(key);
   for (const { e, d } of capped) {
-    const td = tileData.get(e.key);
-    if (!td) {
-      if (!loading.has(e.key) && !queued.has('tile:' + e.key)) { queued.add('tile:' + e.key); queue.push({ type: 'tile', e, prio: d, jk: 'tile:' + e.key }); }
+    if (!tileData.has(e.key)) {
+      const jk = 'tile:' + e.key;
+      if (!loading.has(e.key) && !queued.has(jk)) { queued.add(jk); queue.push({ type: 'tile', e, prio: d, jk }); }
     }
   }
   const s = sel();
   for (const { e, d } of capped) {
-    const td = tileData.get(e.key);
-    if (!td || !td.baseLoaded) continue;
+    const td = tileData.get(e.key); if (!td || !td.baseLoaded) continue;
     const want = desiredScaleFor(td);
-    td.targetScale = want;
     if (td.activeScale !== want) enqueueScale(td, want, (td.activeScale === null || Math.abs(want - td.activeScale) >= 2 ? 0 : 1e6) + d);
-    // prefetch the neighbouring scale when close to its threshold
     const px = tilePx(e);
     if (want < 3 && px < B[want] * 1.35) enqueueScale(td, want + 1, 3e6 + d);
     if (want > 0 && px > B[want - 1] * 0.88) enqueueScale(td, want - 1, 3.5e6 + d);
     if (s.far && want !== 3 && !td.visuals.has(3) && td.activeScale !== 3) enqueueScale(td, 3, 4e6 + d);
   }
   queue.sort((a, b) => a.prio - b.prio);
-  pumpQueue();
-  const hud = [...tileData.values()].map(t => t.key + ':' + t.activeScale).join(',') + '|' + stats.requests + '|' + queue.length;
-  if (hud !== lastHud) { lastHud = hud; updateHud(); }
+  pumpQueue(); updateHud();
 }
 async function pumpQueue() {
   while (running < 3 && queue.length) {
-    const job = queue.shift();
-    queued.delete(job.jk || `${job.td.key}:${job.s}`);
+    const job = queue.shift(); queued.delete(job.jk);
     if (job.type === 'tile') {
       if (tileData.has(job.e.key) || loading.has(job.e.key)) continue;
       loading.add(job.e.key); running++;
@@ -526,140 +814,20 @@ async function pumpQueue() {
   }
 }
 
-// ---------- interaction ----------
-const raycaster = new THREE.Raycaster(), ndc = new THREE.Vector2(), plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hitPt = new THREE.Vector3();
-function groundAt(clientX, clientY) {
-  const r = renderer.domElement.getBoundingClientRect();
-  ndc.x = ((clientX - r.left) / r.width) * 2 - 1; ndc.y = -((clientY - r.top) / r.height) * 2 + 1;
-  raycaster.setFromCamera(ndc, camera);
-  return raycaster.ray.intersectPlane(plane, hitPt) ? hitPt.clone() : null;
+// ---------------- HUD / log ----------------
+function updateHud() {
+  if (!header) return;
+  const byScale = [0, 0, 0, 0];
+  for (const td of tileData.values()) if (td.activeScale !== null) byScale[td.activeScale]++;
+  $('s-total').textContent = (header.fileBytes / 1e6).toFixed(2) + ' MB (저장 블록 ' + (table.reduce((a, m) => a + m.storedLen, 0) / 1e6).toFixed(2) + ' MB)';
+  $('s-fetched').textContent = stats.bytes >= 1e6 ? (stats.bytes / 1e6).toFixed(2) + ' MB' : (stats.bytes / 1e3).toFixed(1) + ' KB';
+  const r = stats.bytes / header.fileBytes;
+  $('s-ratio').textContent = (r * 100).toFixed(2) + '%';
+  $('s-bar').style.width = Math.min(100, r * 100) + '%';
+  $('s-req').textContent = stats.requests + '회';
+  $('s-tiles').textContent = `${tileData.size} / ${dir.size}`;
+  $('s-lod').textContent = `S0 ${byScale[0]} · S1 ${byScale[1]} · S2 ${byScale[2]} · S3 ${byScale[3]} | 큐 ${queue.length + running}`;
 }
-function ensureHover() {
-  if (hoverLine) return hoverLine;
-  const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(TILE, 0, 0), new THREE.Vector3(TILE, 0, TILE), new THREE.Vector3(0, 0, TILE)]);
-  hoverLine = new THREE.LineLoop(geo, hoverMat); hoverLine.visible = false; scene.add(hoverLine); return hoverLine;
-}
-let drag = null;
-renderer.domElement.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY, moved: false, button: e.button }; });
-renderer.domElement.addEventListener('pointermove', e => {
-  if (drag && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 4) drag.moved = true;
-  const pt = groundAt(e.clientX, e.clientY);
-  if (pt) {
-    const tx = Math.floor(pt.x / TILE), tz = Math.floor(pt.z / TILE), hl = ensureHover();
-    if (dir.has(`0_${tx}_${tz}`)) { hl.position.set(tx * TILE, 1.2, tz * TILE); hl.visible = true; } else hl.visible = false;
-    const lon = 127.115856032 + pt.x * 1.131498262144e-05, lat = 37.558879749 - pt.z * 9.010523463290e-06;
-    $('coord').textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}  ?  tile ${tx}_${tz}`;
-  }
-});
-renderer.domElement.addEventListener('pointerup', e => { drag = null; });
-renderer.domElement.addEventListener('pointerdown', () => { fly = null; }, true);
-renderer.domElement.addEventListener('wheel', () => { fly = null; }, { capture: true, passive: true });
-renderer.domElement.addEventListener('dblclick', e => {
-  const pt = groundAt(e.clientX, e.clientY); if (!pt) return;
-  const t = new THREE.Vector3(pt.x, 15, pt.z), o = camera.position.clone().sub(controls.target);
-  const r = Math.max(controls.minDistance, o.length() * 0.55);
-  flyTo(t, o.clone().setLength(r), 480);
-});
-
-// ---------- map controls: fly-to, buttons, compass, keys, scale ----------
-let fly = null, mode2D = false;
-const saved3D = { theta: -0.43, phi: 1.06 };
-const HOME_T = new THREE.Vector3(INIT.x, INIT.y + 5, INIT.z), HOME_O = new THREE.Vector3(200, 235, 400);
-function flyTo(tT, tO, dur = 520) {
-  fly = { sT: controls.target.clone(), sO: camera.position.clone().sub(controls.target), tT: tT.clone(), tO: tO.clone(), t0: performance.now(), dur };
-}
-function homeView() { mode2D = false; flyTo(HOME_T, HOME_O); }
-function zoomBy(f) {
-  const o = camera.position.clone().sub(controls.target);
-  const r = Math.max(controls.minDistance, Math.min(controls.maxDistance, o.length() * f));
-  flyTo(controls.target.clone(), o.setLength(r), 220);
-}
-function northUp() {
-  const o = camera.position.clone().sub(controls.target);
-  flyTo(controls.target.clone(), new THREE.Vector3(0, o.y, Math.hypot(o.x, o.z)), 420);
-}
-function toggle2D() {
-  const o = camera.position.clone().sub(controls.target);
-  const sph = new THREE.Spherical().setFromVector3(o);
-  if (!mode2D) {
-    saved3D.theta = sph.theta; saved3D.phi = sph.phi; mode2D = true;
-    const r = Math.min(sph.radius, 6500);
-    flyTo(controls.target.clone(), new THREE.Vector3(0, r, r * 0.0008), 520);
-  } else {
-    mode2D = false;
-    const no = new THREE.Vector3().setFromSpherical(new THREE.Spherical(sph.radius, saved3D.phi, saved3D.theta));
-    flyTo(controls.target.clone(), no, 520);
-  }
-}
-$('c-in').onclick = () => zoomBy(0.7);
-$('c-out').onclick = () => zoomBy(1.4);
-$('c-home').onclick = homeView;
-$('c-tilt').onclick = toggle2D;
-$('c-full').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else stage.requestFullscreen?.(); };
-$('compass').onclick = northUp;
-$('b-center').onclick = homeView;
-
-const keys = new Set();
-window.addEventListener('keydown', e => {
-  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
-  keys.add(e.code);
-  if (e.code === 'Home') { homeView(); e.preventDefault(); }
-  if (e.code === 'Equal' || e.code === 'NumpadAdd') zoomBy(0.7);
-  if (e.code === 'Minus' || e.code === 'NumpadSubtract') zoomBy(1.4);
-  if (e.code === 'KeyC') northUp();
-});
-window.addEventListener('keyup', e => keys.delete(e.code));
-window.addEventListener('blur', () => keys.clear());
-
-function applyKeys(dt) {
-  if (!keys.size) return;
-  const fwd = new THREE.Vector3(); camera.getWorldDirection(fwd); fwd.y = 0;
-  if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1); fwd.normalize();
-  const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
-  const dist = camera.position.distanceTo(controls.target);
-  const sp = dist * 0.85 * dt, delta = new THREE.Vector3();
-  if (keys.has('KeyW') || keys.has('ArrowUp')) delta.addScaledVector(fwd, sp);
-  if (keys.has('KeyS') || keys.has('ArrowDown')) delta.addScaledVector(fwd, -sp);
-  if (keys.has('KeyD') || keys.has('ArrowRight')) delta.addScaledVector(right, sp);
-  if (keys.has('KeyA') || keys.has('ArrowLeft')) delta.addScaledVector(right, -sp);
-  if (delta.lengthSq() > 0) { controls.target.add(delta); camera.position.add(delta); }
-  let rot = 0, tilt = 0;
-  if (keys.has('KeyQ')) rot += 1.4 * dt;
-  if (keys.has('KeyE')) rot -= 1.4 * dt;
-  if (keys.has('KeyR')) tilt -= 0.9 * dt;
-  if (keys.has('KeyF')) tilt += 0.9 * dt;
-  if (rot || tilt) {
-    const sph = new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
-    sph.theta += rot; sph.phi = Math.max(controls.minPolarAngle, Math.min(controls.maxPolarAngle, sph.phi + tilt));
-    camera.position.copy(controls.target).add(new THREE.Vector3().setFromSpherical(sph));
-  }
-}
-function updateMapUi() {
-  const o = camera.position.clone().sub(controls.target);
-  const r = o.length(); if (!(r > 0)) return;
-  const yaw = Math.atan2(-o.x, o.z);
-  $('compassRot').style.transform = `rotate(${-yaw}rad)`;
-  const deg = ((THREE.MathUtils.radToDeg(yaw) % 360) + 360) % 360;
-  $('compassTxt').textContent = `${Math.round(deg)}?`;
-  if (mode2D && Math.acos(Math.min(1, Math.max(-1, o.y / r))) > 0.18) mode2D = false;
-  $('c-tilt').textContent = mode2D ? '3D' : '2D';
-  const H = renderer.domElement.clientHeight || 900;
-  const mpp = 2 * r * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) / H;
-  const raw = mpp * 90, pow = Math.pow(10, Math.floor(Math.log10(raw)));
-  const nice = [1, 2, 5, 10].map(k => k * pow).find(v => v >= raw) || 10 * pow;
-  $('sb-label').textContent = nice >= 1000 ? (nice / 1000) + ' km' : nice + ' m';
-  $('sb-line').style.width = Math.round(nice / mpp) + 'px';
-}
-$('b-reset').onclick = async () => {
-  for (const key of [...tileData.keys()]) unloadTile(key);
-  stats.bytes = 0; stats.requests = 0; blockCache.clear(); queue.length = 0; queued.clear();
-  await origFetch('/log/reset'); updateHud(); schedule();
-};
-for (const id of ['l-terrain', 'l-near', 'l-far', 'l-ground', 'l-trees', 'l-points']) $(id).addEventListener('change', () => {
-  for (const key of [...tileData.keys()]) unloadTile(key);
-  schedule();
-});
-let lastLogPoll = 0;
 async function pollLog() {
   try {
     const res = await origFetch('/log'); const { requests } = await res.json();
@@ -668,58 +836,100 @@ async function pollLog() {
   } catch {}
 }
 
-// ---------- boot ----------
-function resize() { const w = stage.clientWidth, h = stage.clientHeight; renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix(); }
-window.addEventListener('resize', resize);
+// ---------------- render ----------------
+function renderFrame(now) {
+  updateFly(now);
+  if (!fly) applyKeys(1 / 60);
+  updateClip();
+  const w = canvas.clientWidth, h = canvas.clientHeight, eye = camPos();
+  const view = lookAt(eye, cam.target, ORB_UP);
+  const proj = perspective(FOV, w / h, cam.near, cam.far);
+  const vp = matMul(proj, view);
+  currentVP = vp;
+  globalData.set(vp, 0);
+  globalData.set([eye[0], eye[1], eye[2], 1], 16);
+  globalData.set([-0.52, 0.78, 0.34, now * 0.001], 20);
+  globalData.set([0.043, 0.055, 0.075, 4800], 24);
+  globalData.set([14000, 0, 0, 0], 28);
+  device.queue.writeBuffer(globalUBO, 0, globalData);
 
-(async function boot() {
-  resize();
-  await bootPack();
-  // tile grid outline
-  const pts = [];
-  for (const e of leaves) {
-    const x = e.originX, z = e.originZ;
-    pts.push(new THREE.Vector3(x, 0, z), new THREE.Vector3(x + TILE, 0, z), new THREE.Vector3(x + TILE, 0, z), new THREE.Vector3(x + TILE, 0, z + TILE), new THREE.Vector3(x + TILE, 0, z + TILE), new THREE.Vector3(x, 0, z + TILE), new THREE.Vector3(x, 0, z + TILE), new THREE.Vector3(x, 0, z));
+  // fades
+  for (let i = fades.length - 1; i >= 0; i--) {
+    const f = fades[i], t = Math.min(1, (now - f.start) / f.dur);
+    f.rec.alpha = f.from + (f.to - f.from) * t; setTileAlpha(f.rec, f.rec.alpha);
+    if (t >= 1) { f.rec.alpha = f.to; setTileAlpha(f.rec, f.rec.alpha); fades.splice(i, 1); }
   }
-  scene.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), outlineMat));
-  await loadLandmarks();
-  controls.target.copy(HOME_T);
-  camera.position.copy(HOME_T).add(HOME_O);
-  controls.update();
-  updateHud(); schedule();
 
-  let lastSched = 0, lastLog = 0, lastFrame = performance.now();
-  renderer.setAnimationLoop(() => {
-    const nowF = performance.now();
-    const dt = Math.min(0.05, (nowF - lastFrame) / 1000); lastFrame = nowF;
-    if (fly) {
-      const t = Math.min(1, (nowF - fly.t0) / fly.dur), e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
-      controls.target.copy(fly.sT.clone().lerp(fly.tT, e));
-      camera.position.copy(controls.target).add(fly.sO.clone().lerp(fly.tO, e));
-      if (t >= 1) fly = null;
-    } else applyKeys(dt);
-    controls.update();
-    updateMapUi();
-    const camDist = camera.position.distanceTo(controls.target);
-    const nearT = Math.max(2, Math.min(120, camDist * 0.015));
-    if (Math.abs(camera.near - nearT) > camera.near * 0.05) { camera.near = nearT; camera.far = Math.max(8000, camDist * 7); camera.updateProjectionMatrix(); }
-    // dithered crossfade updates
-    const now = performance.now();
-    for (let i = fades.length - 1; i >= 0; i--) {
-      const f = fades[i];
-      const t = Math.min(1, (now - f.start) / f.dur);
-      f.mesh.material.uniforms.uAlpha.value = f.from + (f.to - f.from) * t;
-      if (t >= 1) { f.mesh.material.uniforms.uAlpha.value = f.to; if (f.remove) { f.mesh.visible = false; } fades.splice(i, 1); }
+  const swapView = context.getCurrentTexture().createView();
+  const enc = device.createCommandEncoder();
+  const pass = enc.beginRenderPass({
+    colorAttachments: [{ view: msaaView, resolveTarget: swapView, clearValue: { r: 0.043, g: 0.055, b: 0.075, a: 1 }, loadOp: 'clear', storeOp: 'discard' }],
+    depthStencilAttachment: { view: depthView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+  });
+  pass.setBindGroup(0, globalBG);
+  let tris = 0;
+  for (const td of tileData.values()) {
+    const bg = td.baseBG;
+    if (td.terrain) {
+      pass.setPipeline(pTerrain); pass.setBindGroup(1, bg);
+      pass.setVertexBuffer(0, td.terrain.vb); pass.setIndexBuffer(td.terrain.ib, 'uint16');
+      pass.drawIndexed(td.terrain.indexCount); tris += td.terrain.indexCount / 3;
     }
-    uTime.value = now * 0.001;
-    renderer.render(scene, camera);
+    if (td.ground) {
+      pass.setPipeline(pColored); pass.setBindGroup(1, bg);
+      pass.setVertexBuffer(0, td.ground.posVB); pass.setVertexBuffer(1, td.ground.colVB); pass.setIndexBuffer(td.ground.ib, 'uint16');
+      pass.drawIndexed(td.ground.indexCount); tris += td.ground.indexCount / 3;
+    }
+    for (const list of td.visuals.values()) for (const rec of list) {
+      if (rec.alpha <= 0.004) continue;
+      pass.setPipeline(pBuilding); pass.setBindGroup(1, rec.bg);
+      pass.setVertexBuffer(0, rec.vb); pass.setIndexBuffer(rec.ib, 'uint16');
+      pass.drawIndexed(rec.indexCount); tris += rec.indexCount / 3;
+    }
+    if (td.trees && td.trees.count) {
+      pass.setPipeline(pTree); pass.setBindGroup(1, bg);
+      pass.setVertexBuffer(0, coneVB); pass.setVertexBuffer(1, td.trees.vb);
+      pass.draw(coneIndexCount, td.trees.count); tris += (coneIndexCount / 3) * td.trees.count;
+    }
+    if (td.points && td.points.count) {
+      pass.setPipeline(pPoint); pass.setBindGroup(1, bg);
+      pass.setVertexBuffer(0, octaVB); pass.setVertexBuffer(1, td.points.vb);
+      pass.draw(octaIndexCount, td.points.count); tris += (octaIndexCount / 3) * td.points.count;
+    }
+  }
+  for (const lm of landmarks) {
+    pass.setPipeline(pColored); pass.setBindGroup(1, lm.bg);
+    pass.setVertexBuffer(0, lm.posVB); pass.setVertexBuffer(1, lm.colVB); pass.setIndexBuffer(lm.ib, 'uint16');
+    pass.drawIndexed(lm.indexCount); tris += lm.indexCount / 3;
+  }
+  pass.end();
+  device.queue.submit([enc.finish()]);
+  return tris;
+}
+
+// ---------------- boot ----------------
+(async function boot() {
+  await bootPack();
+  await initGpu();
+  bindPointer(); bindKeys(); applyClickInputs();
+  resize();
+  await loadLandmarks();
+  cam.target = [...HOME_T]; cam.offset = [...HOME_O];
+  updateHud(); schedule();
+  let lastSched = 0, lastLog = 0, lastHudT = 0;
+  function frame(now) {
+    if (!device) return;
+    const tris = renderFrame(now);
+    updateMapUi();
     if (now - lastSched > 140) {
       lastSched = now; schedule();
-      $('s-draw').textContent = `${renderer.info.render.triangles.toLocaleString()} tris · ${renderer.info.render.calls} calls`;
+      $('s-draw').textContent = `${Math.round(tris).toLocaleString()} tris · ${tileData.size} tiles`;
       let s0 = 0, s1 = 0, s2 = 0, s3 = 0; for (const td of tileData.values()) { if (td.activeScale === 0) s0++; else if (td.activeScale === 1) s1++; else if (td.activeScale === 2) s2++; else if (td.activeScale === 3) s3++; }
-      $('msg').textContent = `스케일 밉체인: 타일 ${tileData.size} (S0 ${s0} · S1 ${s1} · S2 ${s2} · S3 ${s3}) · 로딩 ${running} · 랜드마크 ${landmarks.length} · 거리 ${(camDist | 0).toLocaleString()}m`;
+      $('msg').textContent = `WebGPU/WGSL · 스케일 밉체인: 타일 ${tileData.size} (S0 ${s0} · S1 ${s1} · S2 ${s2} · S3 ${s3}) · 로딩 ${running} · 랜드마크 ${landmarks.length} · 거리 ${camDist() | 0}m`;
     }
     if (now - lastLog > 700) { lastLog = now; pollLog(); }
-  });
-  window.__v = { tileData, dir, leaves, header, stats, camera, controls, blockCache, table, landmarks, schedule, tilePx, desiredScaleFor, INIT };
-})().catch(err => { console.error(err); $('msg').textContent = '오류: ' + err.message; });
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  window.__v = { tileData, dir, leaves, header, stats, cam, blockCache, table, landmarks, schedule, tilePx, desiredScaleFor, INIT, camPos, camDist };
+})().catch(err => { console.error(err); $('msg').textContent = '오류: ' + (err?.message || err); });
