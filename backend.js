@@ -9,6 +9,55 @@ const f3 = (v, t) => `vec3${t}(${v.map(x => x.toFixed(4)).join(', ')})`;
 const arrW = (name, rows) => `var ${name} = array<vec3<f32>, ${rows.length}>(${rows.map(r => f3(r, '<f32>')).join(', ')});`;
 const arrG = (name, rows) => `vec3 ${name}[${rows.length}] = vec3[${rows.length}](${rows.map(r => f3(r, '')).join(', ')});`;
 const fl = v => v.toFixed(1);
+/** Grey leaf-spray card texture (RGBA, 256 px): leaf shapes with alpha cutout and vein shading. Tinted per tree kind. */
+export function makeLeafPixels() {
+  const S = 256, cv = document.createElement('canvas'); cv.width = cv.height = S;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  ctx.clearRect(0, 0, S, S);
+  let seed = 12345;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const leaf = (x, y, angle, len, tone) => {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(angle);
+    const g = Math.round(155 + tone * 85);
+    ctx.fillStyle = `rgb(${g},${g},${g})`;
+    ctx.beginPath(); ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(len * 0.22, -len * 0.42, len * 0.70, -len * 0.34, len, 0);
+    ctx.bezierCurveTo(len * 0.70, len * 0.34, len * 0.22, len * 0.42, 0, 0);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(80,80,80,0.5)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(len * 0.88, 0); ctx.stroke();
+    ctx.restore();
+  };
+  for (let twig = 0; twig < 9; twig++) {
+    const a = twig / 9 * Math.PI * 2 + 0.25 + (rnd() - 0.5) * 0.5, reach = 62 + rnd() * 24;
+    for (let step = 5; step >= 0; step--) {
+      const along = 8 + step / 5 * reach, x = 128 + Math.cos(a) * along, y = 128 + Math.sin(a) * along;
+      for (const side of [-1, 1]) leaf(x, y, a + side * (0.60 + rnd() * 0.55), 19 + rnd() * 10, rnd());
+      if (step === 0) leaf(x, y, a, 23 + rnd() * 8, rnd());
+    }
+  }
+  for (let k = 0; k < 22; k++) leaf(128 + (rnd() - 0.5) * 52, 128 + (rnd() - 0.5) * 52, rnd() * 6.2832, 17 + rnd() * 10, rnd());
+  return ctx.getImageData(0, 0, S, S).data;
+}
+/** Box-filtered mip chain for an RGBA8 texture of any size (alpha-weighted colour so edges do not darken). */
+function mipChainRGBA(data, w0, h0 = w0) {
+  const levels = [{ w: w0, h: h0, data: new Uint8Array(data) }];
+  let w = w0, h = h0;
+  while (w > 1 || h > 1) {
+    const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1), prev = levels[levels.length - 1], src = prev.data, out = new Uint8Array(nw * nh * 4);
+    for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) {
+      let r = 0, g = 0, b = 0, a = 0;
+      for (const [dx, dy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+        const sx = Math.min(w - 1, x * 2 + dx), sy = Math.min(h - 1, y * 2 + dy), i = (sy * w + sx) * 4, al = src[i + 3] / 255;
+        r += src[i] * al; g += src[i + 1] * al; b += src[i + 2] * al; a += al;
+      }
+      const o = (y * nw + x) * 4;
+      out[o] = a > 0 ? r / a : 0; out[o + 1] = a > 0 ? g / a : 0; out[o + 2] = a > 0 ? b / a : 0; out[o + 3] = a * 63.75;
+    }
+    levels.push({ w: nw, h: nh, data: out }); w = nw; h = nh;
+  }
+  return levels;
+}
 // signal lamps when lit (radiance before tone mapping) and the share of signals showing red / amber / green
 const LAMPS = [[4.5, 0.35, 0.15], [4.2, 2.3, 0.25], [0.25, 3.6, 2.0]];
 /** Issues the prop draws of one tile through `draw`, one per kind and 240 m cell, skipping cells that lie behind
@@ -24,14 +73,15 @@ function visibleCell(g, vp) {
   }
   return true;
 }
-function propDraws(td, eye, draw, vp) {
+function propDraws(td, eye, draw, vp, impostor = false) {
   let tris = 0;
   const dist = g => Math.max(0, Math.hypot(eye[0] - g.x, eye[2] - g.z) - g.r);
   if (td.trees && td.trees.count) for (const g of td.trees.groups) {
     const d = dist(g);
     if (d >= TREE_FAR || !visibleCell(g, vp)) continue;
     if (d < TREE_NEAR) { const r = PROPS.ranges.treeNear[g.kind]; draw('tree', true, r, g, td.trees); tris += r[1] / 3 * g.count; }
-    const r = PROPS.ranges.treeFar[g.kind]; draw('tree', false, r, g, td.trees); tris += r[1] / 3 * g.count;
+    if (impostor) { draw('tree', false, null, g, td.trees); tris += 2 * g.count; }
+    else { const r = PROPS.ranges.treeFar[g.kind]; draw('tree', false, r, g, td.trees); tris += r[1] / 3 * g.count; }
   }
   if (td.points && td.points.count) for (const g of td.points.groups) {
     if (dist(g) >= (POINT_FAR[g.kind] ?? 0) || !visibleCell(g, vp)) continue;
@@ -118,20 +168,32 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   return finish(rad, i.wpos, i.pos.xy);
 }`;
 const WGSL_COLORED = WGSL_GLOBAL + WGSL_WATER + `
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec4<f32>, @location(2) rel: vec3<f32> };
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec4<f32>, @location(2) rel: vec3<f32>, @location(3) nrm: vec3<f32> };
 @vertex fn vs(@location(0) q: vec4<f32>, @location(1) col: vec4<f32>) -> VSOut {
   var o: VSOut;
   let p = vec3<f32>(T.origin.x + q.x * T.origin.z, q.y * 1024.0, T.origin.y + q.z * T.origin.z);
-  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.col = col; o.rel = p - G.camPos.xyz;
+  let nw = u32(q.w * 65535.0 + 0.5);
+  var nrm = vec3<f32>(0.0);
+  if (nw != 0u) {
+    let nx = f32(nw & 255u) / 127.5 - 1.0;
+    let nz = f32((nw >> 8u) & 255u) / 127.5 - 1.0;
+    nrm = vec3<f32>(nx, sqrt(max(0.0001, 1.0 - nx * nx - nz * nz)), nz);
+  }
+  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.col = col; o.rel = p - G.camPos.xyz; o.nrm = nrm;
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
-  let n = faceCamRel(normalize(cross(dpdx(i.rel), dpdy(i.rel))), i.rel);
+  var n = faceCamRel(normalize(cross(dpdx(i.rel), dpdy(i.rel))), i.rel);
+  if (dot(i.nrm, i.nrm) > 0.25) { n = faceCamRel(normalize(i.nrm), i.rel); }
   let fw2 = fwidth(i.wpos.xz);
   ditherDiscard(i.pos.xy, T.origin.w);
   var alb = srgb2lin(i.col.rgb);
   let mat = floor(i.col.a * 255.0 + 0.5);
-  if (mat > 0.5 && mat < 1.5) {
+  let floorWidth = fwidth(i.wpos.y);
+  if (mat == 8.0) {
+    let glass = smoothstep(0.1, 0.24, fract(i.wpos.y / 3.1)) * (1.0 - smoothstep(0.65, 0.83, fract(i.wpos.y / 3.1)));
+    alb = alb * mix(vec3<f32>(1.0), vec3<f32>(0.51, 0.62, 0.72), mix(glass, 0.55, smoothstep(0.5, 2.8, floorWidth)));
+  } else if (mat > 0.5 && mat < 1.5) {
     let g = vnoise(i.wpos.xz * 0.35) * 0.6 + vnoise(i.wpos.xz * 1.3) * 0.4;
     alb = mix(vec3<f32>(dot(alb, vec3<f32>(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g);
   } else if (mat > 1.5 && mat < 2.5) {
@@ -231,6 +293,8 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @lo
 // side of TREE_NEAR. w = (shape * 16 + tint) * 256 + height in decimetres. Crowns use wrap lighting and darken
 // towards their underside, with leaf clumps from noise.
 const WGSL_TREE = near => WGSL_GLOBAL + `
+@group(0) @binding(9) var tLeaf: texture_2d<f32>;
+@group(0) @binding(10) var leafSamp: sampler;
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32>, @location(3) ly: f32, @location(4) @interpolate(flat) info: vec2<f32> };
 @vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(3) vc: vec3<f32>, @location(2) inst: vec4<f32>) -> VSOut {
   var o: VSOut;
@@ -247,19 +311,73 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
+  let leafTex = textureSample(tLeaf, leafSamp, i.col.yz);
   ditherDiscard(i.pos.xy, i.info.y);
   let n = faceCamRel(normalize(i.nrm), i.wpos - G.camPos.xyz);
   if (i.col.x < 0.0) {
+    if (leafTex.a < 0.34) { discard; }
     ${arrW('TINT', TREE_TINTS)}
     let leaf = 0.7 + 0.6 * vnoise(i.wpos.xz * 1.3 + vec2<f32>(i.wpos.y * 0.9, 0.0));
     let ao = mix(0.5, 1.0, clamp((i.ly - 2.5) / 6.5, 0.0, 1.0));
-    let alb = TINT[min(u32(i.info.x), ${TREE_TINTS.length - 1}u)] * (-i.col.x) * leaf * ao * (0.66 + 0.3 * fract(i.info.x));
+    let alb = TINT[min(u32(i.info.x), ${TREE_TINTS.length - 1}u)] * (-i.col.x) * leafTex.rgb * 1.75 * leaf * ao * (0.66 + 0.3 * fract(i.info.x));
     let wrap = max((dot(n, SUN_DIR) + 0.4) / 1.4, 0.0);
     return finish(alb * (SUN_COL * wrap * 0.9 + ambient(n)), i.wpos, i.pos.xy);
   }
   return finish(shade(i.col, n), i.wpos, i.pos.xy);
 }`;
-// Street furniture: one mesh per kind; w = kind * 256 + yaw. Each kind fades out at its own distance.
+// 2D impostors for far trees: one camera-facing quad per instance, texture picked from the pre-baked amplitude-angle
+// atlas (azimuth x elevation), baked with the fixed day light. The luminance is multiplied by the instance species tint.
+const wgslTreeImpostor = c => WGSL_GLOBAL + `
+@group(0) @binding(11) var tTreeAtlas: texture_2d<f32>;
+@group(0) @binding(12) var treeSamp: sampler;
+struct VSOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) wpos: vec3<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) @interpolate(flat) tile: vec2<f32>,
+  @location(3) @interpolate(flat) info: vec3<f32>,
+};
+@vertex fn vs(@builtin(vertex_index) vi: u32, @location(2) inst: vec4<f32>) -> VSOut {
+  var o: VSOut;
+  let code = u32(inst.w + 0.5);
+  let shape = (code >> 12u) & 15u;
+  let tint = (code >> 8u) & 15u;
+  let s = f32(code & 255u) * 0.01;
+  let center = inst.xyz + vec3<f32>(0.0, ${c.centerY.toFixed(4)} * s, 0.0);
+  let d = normalize(G.camPos.xyz - center);
+  let az = atan2(d.x, d.z);
+  let el = asin(clamp(d.y, -1.0, 1.0));
+  let col = min(u32(fract(az / 6.28318530718 + 0.5) * ${c.az.toFixed(1)}), ${c.az - 1}u);
+  let row = min(u32(clamp((el - (${c.elMin.toFixed(6)})) / ${(c.elMax - c.elMin).toFixed(6)}, 0.0, 0.9999) * ${c.el.toFixed(1)}), ${c.el - 1}u);
+  var right = cross(vec3<f32>(0.0, 1.0, 0.0), d);
+  let rl = length(right);
+  if (rl < 0.0001) { right = vec3<f32>(1.0, 0.0, 0.0); } else { right = right / rl; }
+  let up = cross(d, right);
+  var corners = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+  let q = corners[vi];
+  let half = ${c.half.toFixed(4)} * s;
+  let wp = center + right * (q.x * half) + up * (q.y * half);
+  let dist = distance(inst.xz, G.camPos.xz);
+  let fade = 1.0 - smoothstep(${fl(TREE_FAR * 0.85)}, ${fl(TREE_FAR)}, dist);
+  let keep = dist > ${fl(TREE_NEAR)} && shape < ${c.shapes}u;
+  o.pos = select(vec4<f32>(2.0, 2.0, 2.0, 1.0), G.viewProj * vec4<f32>(wp, 1.0), keep);
+  o.wpos = wp;
+  o.uv = vec2<f32>((q.x + 1.0) * 0.5, (1.0 - q.y) * 0.5);
+  o.tile = vec2<f32>(f32(shape) * ${c.az.toFixed(1)} + f32(col), f32(row));
+  o.info = vec3<f32>(f32(tint), 0.66 + 0.3 * fract(f32(tint) + hash21(inst.xz * 1.7) * 0.9), fade);
+  return o;
+}
+@fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
+  let u = clamp(i.uv.x, 0.03, 0.97);
+  let v = clamp(i.uv.y, 0.03, 0.97);
+  let auv = vec2<f32>((i.tile.x + u) / ${(c.shapes * c.az).toFixed(1)}, (i.tile.y + v) / ${c.el.toFixed(1)});
+  let tex = textureSample(tTreeAtlas, treeSamp, auv);
+  if (tex.a < 0.34) { discard; }
+  ditherDiscard(i.pos.xy, i.info.z);
+  ${arrW('TINT', TREE_TINTS)}
+  let alb = tex.rgb * 5.0 * TINT[min(u32(i.info.x), ${TREE_TINTS.length - 1}u)] * i.info.y;
+  return finish(alb, i.wpos, i.pos.xy);
+}`;
 const WGSL_POINT = WGSL_GLOBAL + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32>, @location(3) @interpolate(flat) info: vec2<f32> };
 @vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(3) vc: vec3<f32>, @location(2) inst: vec4<f32>) -> VSOut {
@@ -336,7 +454,7 @@ struct VW { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @lo
   return finish(waterRad(alb, i.wpos.xz, i.rel, fw, G.sun.w), i.wpos, i.pos.xy);
 }`;
 
-async function makeWGPU(device, stage, atlas) {
+async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const canvas = document.createElement('canvas');
   stage.appendChild(canvas);
   const fmt = navigator.gpu.getPreferredCanvasFormat();
@@ -371,6 +489,33 @@ async function makeWGPU(device, stage, atlas) {
     horizonView = dummy.createView();
     horizonSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
   }
+  const boundary = device.createTexture({ size: [area.size, area.size], format: 'r8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  device.queue.writeTexture({ texture: boundary }, area.field, { bytesPerRow: area.size }, [area.size, area.size]);
+  const leafLevels = mipChainRGBA(leafPixels ?? makeLeafPixels(), 256, 256);
+  const leafTexture = device.createTexture({ size: [256, 256], format: 'rgba8unorm', mipLevelCount: leafLevels.length, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  for (let i = 0; i < leafLevels.length; i++) {
+    const lv = leafLevels[i];
+    device.queue.writeTexture({ texture: leafTexture, mipLevel: i }, lv.data, { bytesPerRow: lv.w * 4 }, { width: lv.w, height: lv.h });
+  }
+  const leafView = leafTexture.createView();
+  const leafSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+  let treeView, treeSamp, hasImpostors = !!treeAtlas;
+  if (treeAtlas) {
+    const levels = mipChainRGBA(treeAtlas.data, treeAtlas.width, treeAtlas.height);
+    const tex = device.createTexture({ size: [treeAtlas.width, treeAtlas.height], format: 'rgba8unorm-srgb', mipLevelCount: levels.length, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    for (let i = 0; i < levels.length; i++) {
+      const lv = levels[i];
+      device.queue.writeTexture({ texture: tex, mipLevel: i }, lv.data, { bytesPerRow: lv.w * 4 }, { width: lv.w, height: lv.h });
+    }
+    treeView = tex.createView();
+    treeSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+  } else {
+    const dummy = device.createTexture({ size: [1, 1], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    device.queue.writeTexture({ texture: dummy }, new Uint8Array(4), { bytesPerRow: 4 }, [1, 1]);
+    treeView = dummy.createView();
+    treeSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  }
   const globalBGL = device.createBindGroupLayout({ entries: [
     { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
     { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
@@ -378,7 +523,13 @@ async function makeWGPU(device, stage, atlas) {
     { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
     { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+    { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+    { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+    { binding: 10, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+    { binding: 12, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
   ] });
   const tileBGL = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [globalBGL, tileBGL] });
@@ -389,7 +540,11 @@ async function makeWGPU(device, stage, atlas) {
   const bgdata = new Float32Array(16);
   const gbg = device.createBindGroup({ layout: globalBGL, entries: [
     { binding: 0, resource: { buffer: gubo } }, { binding: 1, resource: wallsView }, { binding: 2, resource: roofsView }, { binding: 3, resource: atlasSamp },
+    { binding: 7, resource: boundary.createView() },
+    { binding: 8, resource: device.createSampler({ minFilter: 'linear', magFilter: 'linear' }) },
     { binding: 4, resource: { buffer: bgbuf } }, { binding: 5, resource: horizonView }, { binding: 6, resource: horizonSampler },
+    { binding: 9, resource: leafView }, { binding: 10, resource: leafSamp },
+    { binding: 11, resource: treeView }, { binding: 12, resource: treeSamp },
   ] });
   const mk = (code, vbl) => device.createRenderPipeline({
     layout, vertex: { module: device.createShaderModule({ code }), entryPoint: 'vs', buffers: vbl },
@@ -403,6 +558,7 @@ async function makeWGPU(device, stage, atlas) {
   const vblInst = [{ arrayStride: PROPS.stride, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 3, offset: 24, format: 'float32x3' }] }, { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }];
   const pLandmark = mk(WGSL_LANDMARK, [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'snorm16x4' }, { shaderLocation: 1, offset: 8, format: 'snorm8x4' }, { shaderLocation: 2, offset: 12, format: 'unorm8x4' }] }]);
   const pTreeNear = mk(WGSL_TREE(true), vblInst), pTreeFar = mk(WGSL_TREE(false), vblInst), pPoint = mk(WGSL_POINT, vblInst);
+  const pTreeImpostor = hasImpostors ? mk(wgslTreeImpostor(treeAtlas), [{ arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }]) : null;
   const pBg = device.createRenderPipeline({
     layout,
     vertex: { module: device.createShaderModule({ code: WGSL_BG }), entryPoint: 'vs' },
@@ -413,14 +569,16 @@ async function makeWGPU(device, stage, atlas) {
   });
   // basemap is a colour-only underlay: no depth write/test, so detail tiles always paint over it regardless
   // of small height differences between the coarse mesh and the fine tile terrain
-  const pBasemap = device.createRenderPipeline({
+  const terrainPipeline = writeDepth => device.createRenderPipeline({
     layout,
     vertex: { module: device.createShaderModule({ code: WGSL_BASEMAP }), entryPoint: 'vs', buffers: [{ arrayStride: 28, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'unorm8x4' }] }] },
     fragment: { module: device.createShaderModule({ code: WGSL_BASEMAP }), entryPoint: 'fs', targets: [{ format: fmt }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: writeDepth, depthCompare: writeDepth ? 'less' : 'always' },
     multisample: { count: 4 },
   });
+  const pBasemap = terrainPipeline(false);
+  const pOuterTerrain = terrainPipeline(true);
   const pBasemapWater = device.createRenderPipeline({
     layout,
     vertex: { module: device.createShaderModule({ code: WGSL_BASEWATER }), entryPoint: 'vs', buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }] },
@@ -440,7 +598,7 @@ async function makeWGPU(device, stage, atlas) {
   const gdata = new Float32Array(32);
   let msaaTex, depthTex, msaaView, depthView;
   function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(1600000 / Math.max(1, canvas.clientWidth * canvas.clientHeight)));
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (canvas.width !== w || canvas.height !== h || !msaaTex) {
       canvas.width = w; canvas.height = h;
@@ -513,7 +671,7 @@ async function makeWGPU(device, stage, atlas) {
     render(st) {
       const { eye, target, vp, now, tiles, landmarks, basemap, basemapUbo } = st;
       gdata.set(vp, 0); gdata.set([eye[0], eye[1], eye[2], 1], 16); gdata.set([-0.52, 0.78, 0.34, now * 0.001], 20);
-      gdata.set([0.043, 0.055, 0.075, 4800], 24); gdata.set([14000, 0, 0, 0], 28);
+      gdata.set([0.043, 0.055, 0.075, 4800], 24); gdata.set(area.transform, 28);
       device.queue.writeBuffer(gubo, 0, gdata);
       {
         const fwd = v3.norm(v3.sub(target, eye));
@@ -536,7 +694,13 @@ async function makeWGPU(device, stage, atlas) {
       if (basemap && basemapUbo) {
         pass.setPipeline(pBasemap); pass.setBindGroup(1, basemapUbo.bg);
         pass.setVertexBuffer(0, basemap.vb); pass.setIndexBuffer(basemap.ib, 'uint32');
-        pass.drawIndexed(basemap.indexCount); tris += basemap.indexCount / 3;
+        const underlay = basemap.underlayCount ?? basemap.indexCount;
+        pass.drawIndexed(underlay);
+        if (underlay < basemap.indexCount) {
+          pass.setPipeline(pOuterTerrain);
+          pass.drawIndexed(basemap.indexCount - underlay, 1, underlay);
+        }
+        tris += basemap.indexCount / 3;
         if (basemap.waterIndexCount) {
           pass.setPipeline(pBasemapWater); pass.setVertexBuffer(0, basemap.waterVB); pass.setIndexBuffer(basemap.waterIB, 'uint32');
           pass.drawIndexed(basemap.waterIndexCount); tris += basemap.waterIndexCount / 3;
@@ -547,9 +711,14 @@ async function makeWGPU(device, stage, atlas) {
         if (td.terrain) { pass.setPipeline(pTerrain); pass.setBindGroup(1, bg); pass.setVertexBuffer(0, td.terrain.vb); pass.setIndexBuffer(td.terrain.ib, 'uint16'); pass.drawIndexed(td.terrain.indexCount); tris += td.terrain.indexCount / 3; }
         if (td.ground) { pass.setPipeline(pColored); pass.setBindGroup(1, bg); pass.setVertexBuffer(0, td.ground.posVB); pass.setVertexBuffer(1, td.ground.colVB); pass.setIndexBuffer(td.ground.ib, 'uint16'); pass.drawIndexed(td.ground.indexCount); tris += td.ground.indexCount / 3; }
         tris += propDraws(td, eye, (kind, near, range, g, buf) => {
+          if (kind === 'tree' && !near && hasImpostors) {
+            pass.setPipeline(pTreeImpostor); pass.setBindGroup(1, bg);
+            pass.setVertexBuffer(0, buf.vb); pass.draw(6, g.count, 0, g.first);
+            return;
+          }
           pass.setPipeline(kind === 'point' ? pPoint : near ? pTreeNear : pTreeFar); pass.setBindGroup(1, bg);
           pass.setVertexBuffer(0, propVB); pass.setVertexBuffer(1, buf.vb); pass.draw(range[1], g.count, range[0], g.first);
-        }, vp);
+        }, vp, hasImpostors);
         for (const recs of td.visuals.values()) for (const rec of recs) {
           if (rec.alpha <= 0.004) continue;
           pass.setPipeline(pBuilding); pass.setBindGroup(1, rec.ubo.bg); pass.setVertexBuffer(0, rec.res.vb); pass.setIndexBuffer(rec.res.ib, 'uint16');
@@ -621,15 +790,29 @@ const GL_C_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec4 aPos; layout(location=1) in vec4 aCol;
 uniform mat4 uVP; uniform vec4 uOrigin; uniform vec4 uCam;
-out vec3 vW; out vec4 vCol; out vec3 vRel;
-void main() { vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z); vW = p; vCol = aCol; vRel = p - uCam.xyz; gl_Position = uVP * vec4(p, 1.0); }`;
+out vec3 vW; out vec4 vCol; out vec3 vRel; out vec3 vNrm;
+void main() {
+  vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z);
+  uint nw = uint(aPos.w * 65535.0 + 0.5);
+  vec3 nrm = vec3(0.0);
+  if (nw != 0u) {
+    float nx = float(nw & 255u) / 127.5 - 1.0, nz = float((nw >> 8u) & 255u) / 127.5 - 1.0;
+    nrm = vec3(nx, sqrt(max(0.0001, 1.0 - nx * nx - nz * nz)), nz);
+  }
+  vW = p; vCol = aCol; vRel = p - uCam.xyz; vNrm = nrm; gl_Position = uVP * vec4(p, 1.0);
+}`;
 const GL_C_FS = GLS_PRE + GLSL_WATER + `
-in vec3 vW; in vec4 vCol; in vec3 vRel; out vec4 oC;
+in vec3 vW; in vec4 vCol; in vec3 vRel; in vec3 vNrm; out vec4 oC;
 void main() {
   vec3 n = faceCamRel(normalize(cross(dFdx(vRel), dFdy(vRel))), vRel);
+  if (dot(vNrm, vNrm) > 0.25) n = faceCamRel(normalize(vNrm), vRel);
   vec2 fw2 = fwidth(vW.xz);
   vec3 alb = srgb2lin(vCol.rgb); float mat = floor(vCol.a * 255.0 + 0.5);
-  if (mat > 0.5 && mat < 1.5) { float g = vnoise(vW.xz * 0.35) * 0.6 + vnoise(vW.xz * 1.3) * 0.4; alb = mix(vec3(dot(alb, vec3(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g); }
+  float floorWidth = fwidth(vW.y);
+  if (mat == 8.0) {
+    float glass = smoothstep(0.1, 0.24, fract(vW.y / 3.1)) * (1.0 - smoothstep(0.65, 0.83, fract(vW.y / 3.1)));
+    alb *= mix(vec3(1.0), vec3(0.51, 0.62, 0.72), mix(glass, 0.55, smoothstep(0.5, 2.8, floorWidth)));
+  } else if (mat > 0.5 && mat < 1.5) { float g = vnoise(vW.xz * 0.35) * 0.6 + vnoise(vW.xz * 1.3) * 0.4; alb = mix(vec3(dot(alb, vec3(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g); }
   else if (mat > 1.5 && mat < 2.5) {
     oC = finish(waterRad(alb, vW.xz, vRel, max(fw2.x, fw2.y), uSun.w), vW, gl_FragCoord.xy); return;
   } else if (mat > 2.5 && mat < 4.5) { alb *= (0.86 + 0.24 * vnoise(vW.xz * 1.8)) * (0.94 + 0.12 * vnoise(vW.xz * 0.07)); }
@@ -686,15 +869,18 @@ void main() {
   gl_Position = keep ? uVP * vec4(wp, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
 }`;
 const GL_PROP_FS = tree => GLS_PRE + `
+uniform highp sampler2D uLeafTexture;
 in vec3 vW; in vec3 vN; in vec3 vCol; in float vLy; flat in vec2 vInfo; out vec4 oC;
 void main() {
+  vec4 leafTex = texture(uLeafTexture, vCol.yz);
   if (fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) > vInfo.y) discard;
   vec3 n = faceCamRel(normalize(vN), vW - uCam.xyz);
   ${tree ? `if (vCol.x < 0.0) {
+    if (leafTex.a < 0.34) discard;
     ${arrG('TINT', TREE_TINTS)}
     float leaf = 0.7 + 0.6 * vnoise(vW.xz * 1.3 + vec2(vW.y * 0.9, 0.0));
     float ao = mix(0.5, 1.0, clamp((vLy - 2.5) / 6.5, 0.0, 1.0));
-    vec3 alb = TINT[min(uint(vInfo.x), ${TREE_TINTS.length - 1}u)] * (-vCol.x) * leaf * ao * (0.66 + 0.3 * fract(vInfo.x));
+    vec3 alb = TINT[min(uint(vInfo.x), ${TREE_TINTS.length - 1}u)] * (-vCol.x) * leafTex.rgb * 1.75 * leaf * ao * (0.66 + 0.3 * fract(vInfo.x));
     float wrap = max((dot(n, SUN_DIR) + 0.4) / 1.4, 0.0);
     oC = finish(alb * (SUN_COL * wrap * 0.9 + ambient(n)), vW, gl_FragCoord.xy); return;
   }
@@ -802,7 +988,52 @@ void main() {
   oC = finish(shade(mix(built, forest, wood), n), vW, gl_FragCoord.xy);
 }`;
 
-function makeWGL(stage, atlas) {
+const glTreeImpostorVS = c => `#version 300 es
+precision highp float;
+layout(location=2) in vec4 aInst;
+uniform mat4 uVP; uniform vec4 uCam;
+out vec3 vW; out vec2 vUv; flat out vec2 vTile; flat out vec3 vInfo;
+float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+void main() {
+  uint code = uint(aInst.w + 0.5);
+  uint shape = (code >> 12u) & 15u;
+  uint tint = (code >> 8u) & 15u;
+  float s = float(code & 255u) * 0.01;
+  vec3 center = aInst.xyz + vec3(0.0, ${c.centerY.toFixed(4)} * s, 0.0);
+  vec3 d = normalize(uCam.xyz - center);
+  float az = atan(d.x, d.z);
+  float el = asin(clamp(d.y, -1.0, 1.0));
+  uint col = min(uint(fract(az / 6.28318530718 + 0.5) * ${c.az.toFixed(1)}), ${c.az - 1}u);
+  uint row = min(uint(clamp((el - (${c.elMin.toFixed(6)})) / ${(c.elMax - c.elMin).toFixed(6)}, 0.0, 0.9999) * ${c.el.toFixed(1)}), ${c.el - 1}u);
+  vec3 right = cross(vec3(0.0, 1.0, 0.0), d);
+  if (dot(right, right) < 1e-8) right = vec3(1.0, 0.0, 0.0); else right = normalize(right);
+  vec3 up = cross(d, right);
+  vec2 corners[6] = vec2[6](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));
+  vec2 q = corners[gl_VertexID];
+  float hh = ${c.half.toFixed(4)} * s;
+  vec3 wp = center + right * (q.x * hh) + up * (q.y * hh);
+  float dist = distance(aInst.xz, uCam.xz);
+  float fade = 1.0 - smoothstep(${fl(TREE_FAR * 0.85)}, ${fl(TREE_FAR)}, dist);
+  bool keep = dist > ${fl(TREE_NEAR)} && shape < ${c.shapes}u;
+  gl_Position = keep ? uVP * vec4(wp, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+  vW = wp; vUv = vec2((q.x + 1.0) * 0.5, (1.0 - q.y) * 0.5);
+  vTile = vec2(float(shape) * ${c.az.toFixed(1)} + float(col), float(row));
+  vInfo = vec3(float(tint), 0.66 + 0.3 * fract(float(tint) + hash21(aInst.xz * 1.7) * 0.9), fade);
+}`;
+const glTreeImpostorFS = c => GLS_PRE + `
+uniform highp sampler2D uTreeAtlas;
+in vec3 vW; in vec2 vUv; flat in vec2 vTile; flat in vec3 vInfo; out vec4 oC;
+void main() {
+  vec2 uv = clamp(vUv, 0.03, 0.97);
+  vec4 tex = texture(uTreeAtlas, vec2((vTile.x + uv.x) / ${(c.shapes * c.az).toFixed(1)}, (vTile.y + uv.y) / ${c.el.toFixed(1)}));
+  if (tex.a < 0.34) discard;
+  if (fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) > vInfo.z) discard;
+  ${arrG('TINT', TREE_TINTS)}
+  vec3 alb = tex.rgb * 5.0 * TINT[min(uint(vInfo.x), ${TREE_TINTS.length - 1}u)] * vInfo.y;
+  oC = finish(alb, vW, gl_FragCoord.xy);
+}`;
+
+function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
   const canvas = document.createElement('canvas');
   stage.appendChild(canvas);
   const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
@@ -816,6 +1047,7 @@ function makeWGL(stage, atlas) {
     return { p, u };
   }
   const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTRN = prog(GL_PROP_VS(true, true), GL_PROP_FS(true)), PTRF = prog(GL_PROP_VS(true, false), GL_PROP_FS(true)), PP = prog(GL_PROP_VS(false), GL_PROP_FS(false)), PBG = prog(GL_BG_VS, GL_BG_FS), PBW = prog(GL_BW_VS, GL_BW_FS), PBT = prog(GL_BT_VS, GL_BT_FS), PLM = prog(GL_LM_VS, GL_LM_FS);
+  const PTI = treeAtlas ? prog(glTreeImpostorVS(treeAtlas), glTreeImpostorFS(treeAtlas)) : null;
   function texArray(arr, size, layers, levels) {
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
@@ -832,6 +1064,30 @@ function makeWGL(stage, atlas) {
   }
   const wallsTex = texArray(atlas.walls, atlas.wallSize, atlas.wallLayers, atlas.wallLevels);
   const roofsTex = texArray(atlas.roofs, atlas.roofSize, atlas.roofLayers, atlas.roofLevels);
+  const leafLevels = mipChainRGBA(leafPixels ?? makeLeafPixels(), 256, 256);
+  const leafTexture = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, leafTexture);
+  gl.texStorage2D(gl.TEXTURE_2D, leafLevels.length, gl.RGBA8, 256, 256);
+  for (let i = 0; i < leafLevels.length; i++) { const lv = leafLevels[i]; gl.texSubImage2D(gl.TEXTURE_2D, i, 0, 0, lv.w, lv.h, gl.RGBA, gl.UNSIGNED_BYTE, lv.data); }
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  for (const P of [PTRN, PTRF]) { gl.useProgram(P.p); gl.uniform1i(P.u.uLeafTexture, 4); }
+  const treeTexture = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, treeTexture);
+  if (treeAtlas) {
+    const tl = mipChainRGBA(treeAtlas.data, treeAtlas.width, treeAtlas.height);
+    gl.texStorage2D(gl.TEXTURE_2D, tl.length, gl.SRGB8_ALPHA8, treeAtlas.width, treeAtlas.height);
+    for (let i = 0; i < tl.length; i++) { const lv = tl[i]; gl.texSubImage2D(gl.TEXTURE_2D, i, 0, 0, lv.w, lv.h, gl.RGBA, gl.UNSIGNED_BYTE, lv.data); }
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.useProgram(PTI.p); gl.uniform1i(PTI.u.uTreeAtlas, 5);
+  } else {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+  }
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D_ARRAY, wallsTex);
   gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D_ARRAY, roofsTex);
   gl.useProgram(PB.p); gl.uniform1i(PB.u.uWalls, 1); gl.uniform1i(PB.u.uRoofs, 2);
@@ -852,11 +1108,22 @@ function makeWGL(stage, atlas) {
     gl.useProgram(PBG.p); gl.uniform1i(PBG.u.uHorizon, 0);
     horizonCfg = { elMin: hz.elMin, elMax: hz.elMax, k: 1 / (hz.elMax - hz.elMin) };
   }
+  gl.activeTexture(gl.TEXTURE3);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, area.size, area.size, 0, gl.RED, gl.UNSIGNED_BYTE, area.field);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  for (const program of [PB, PC, PT, PTRN, PTRF, PP, PBW, PBT, PLM, ...(PTI ? [PTI] : [])]) {
+    gl.useProgram(program.p);
+    gl.uniform1i(program.u.uBoundary, 3);
+    gl.uniform4fv(program.u.uFog2, area.transform);
+  }
   const bgVao = gl.createVertexArray();
   const propBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, propBuf); gl.bufferData(gl.ARRAY_BUFFER, PROPS.data, gl.STATIC_DRAW);
   const buf = (target, data) => { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; };
   function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(1600000 / Math.max(1, canvas.clientWidth * canvas.clientHeight)));
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
   }
@@ -878,7 +1145,7 @@ function makeWGL(stage, atlas) {
     if (P.u.uCam) gl.uniform4f(P.u.uCam, eye[0], eye[1], eye[2], 1);
     if (P.u.uSun) gl.uniform4f(P.u.uSun, -0.52, 0.78, 0.34, now * 0.001);
     if (P.u.uFog) gl.uniform4f(P.u.uFog, 0.043, 0.055, 0.075, 4800);
-    if (P.u.uFog2) gl.uniform4f(P.u.uFog2, 14000, 0, 0, 0);
+
   }
   return {
     kind: 'webgl2', canvas, resize,
@@ -985,7 +1252,14 @@ function makeWGL(stage, atlas) {
       if (st.basemap) {
         gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
         setGlobals(PBT, vp, eye, now);
-        gl.bindVertexArray(st.basemap.vao); gl.drawElements(gl.TRIANGLES, st.basemap.indexCount, gl.UNSIGNED_INT, 0);
+        const underlay = st.basemap.underlayCount ?? st.basemap.indexCount;
+        gl.bindVertexArray(st.basemap.vao);
+        gl.drawElements(gl.TRIANGLES, underlay, gl.UNSIGNED_INT, 0);
+        if (underlay < st.basemap.indexCount) {
+          gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+          gl.drawElements(gl.TRIANGLES, st.basemap.indexCount - underlay, gl.UNSIGNED_INT, underlay * 4);
+          gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
+        }
         tris += st.basemap.indexCount / 3;
         if (st.basemap.waterIndexCount) {
           setGlobals(PBW, vp, eye, now);
@@ -998,7 +1272,7 @@ function makeWGL(stage, atlas) {
       for (const td of tiles) {
         const e = td.entry, ox = e.originX - MARGIN, oz = e.originZ - MARGIN, qr = e.qRange;
         if (td.terrain) {
-          setGlobals(PT, vp, eye, now); gl.uniform4f(PT.u.uMisc, e.originX, e.originZ, 0, 0);
+          setGlobals(PT, vp, eye, now); gl.uniform4f(PT.u.uMisc, e.originX, e.originZ, td.coarse ? 1 : 0, 0);
           gl.bindVertexArray(td.terrain.vao); gl.drawElements(gl.TRIANGLES, td.terrain.indexCount, gl.UNSIGNED_SHORT, 0); tris += td.terrain.indexCount / 3;
         }
         if (td.ground) {
@@ -1006,11 +1280,19 @@ function makeWGL(stage, atlas) {
           gl.bindVertexArray(td.ground.vao); gl.drawElements(gl.TRIANGLES, td.ground.indexCount, gl.UNSIGNED_SHORT, 0); tris += td.ground.indexCount / 3;
         }
         tris += propDraws(td, eye, (kind, near, range, g, buf) => {
-          setGlobals(kind === 'point' ? PP : near ? PTRN : PTRF, vp, eye, now); gl.bindVertexArray(buf.vao);
+          gl.bindVertexArray(buf.vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf.ib);
+          if (kind === 'tree' && !near && PTI) {
+            setGlobals(PTI, vp, eye, now);
+            gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 16, g.first * 16);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, g.count);
+            return;
+          }
+          setGlobals(kind === 'point' ? PP : near ? PTRN : PTRF, vp, eye, now);
           // no base instance in WebGL2: point the instance attribute at this kind's run instead
-          gl.bindBuffer(gl.ARRAY_BUFFER, buf.ib); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 16, g.first * 16);
+          gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 16, g.first * 16);
           gl.drawArraysInstanced(gl.TRIANGLES, range[0], range[1], g.count);
-        }, vp);
+        }, vp, !!PTI);
         for (const recs of td.visuals.values()) for (const rec of recs) {
           if (rec.alpha <= 0.004) continue;
           setGlobals(PB, vp, eye, now); gl.uniform4f(PB.u.uOrigin, ox, oz, qr, rec.alpha);
@@ -1037,14 +1319,14 @@ function makeWGL(stage, atlas) {
 }
 
 let R = null; // active backend
-export async function pickBackend(stage, atlas) {
+export async function pickBackend(stage, atlas, area, treeAtlas = null, leafPixels = null) {
   if (navigator.gpu) {
     try {
       const ad = (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) || (await navigator.gpu.requestAdapter());
-      if (ad) { const dev = await ad.requestDevice(); return await makeWGPU(dev, stage, atlas); }
+      if (ad) { const dev = await ad.requestDevice(); return await makeWGPU(dev, stage, atlas, area, treeAtlas, leafPixels); }
     } catch (e) { console.warn('WebGPU 초기화 실패, WebGL2로 전환:', e); }
   }
-  return makeWGL(stage, atlas);
+  return makeWGL(stage, atlas, area, treeAtlas, leafPixels);
 }
 
 

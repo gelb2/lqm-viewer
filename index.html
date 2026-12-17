@@ -2,6 +2,7 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LQM 3D 뷰어 — 스케일 인덱스 부분 로딩</title>
 <style>
   html, body { margin: 0; height: 100%; background: #0b0e13; color: #d7dde5; font: 13px/1.45 "Segoe UI", system-ui, sans-serif; overflow: hidden; }
@@ -40,11 +41,26 @@
   #scalebar i { display: block; height: 2px; background: #dbe6f3; margin-top: 2px; box-shadow: 0 0 2px #000; }
   #coord { position: absolute; left: 16px; bottom: 50px; z-index: 5; color: #8ea3bb; font: 11px Consolas, monospace; text-shadow: 0 1px 2px #000; }
   #hintbar { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 5; color: #8ea3bb; font-size: 11px; background: rgba(14,18,25,.72); padding: 4px 10px; border-radius: 6px; border: 1px solid #1e2836; white-space: nowrap; }
+  #stage canvas { touch-action:none; }
+  #panel { overflow-y:auto; }
+  #panel-toggle, #credit { display:none; }
+  @media (max-width: 900px), (max-height: 540px) {
+    #hintbar, #coord { display:none; }
+    #panel { display:none; position:absolute; inset:0 0 0 auto; width:min(84vw,360px); z-index:8; box-sizing:border-box; padding-top:52px; }
+    #panel.open { display:flex; }
+    #panel-toggle { display:block; position:absolute; top:12px; right:12px; z-index:9; min-height:44px; }
+    .mapctl { top:66px; right:12px; }
+    .mapctl button { width:44px; height:44px; }
+    #credit { display:block; position:absolute; right:8px; bottom:8px; color:white; font-size:10px; background:#101621ac; padding:2px 5px; }
+    #panel label { min-height:34px; }
+    #log { flex:none; }
+  }
 </style>
 </head>
 <body>
 <div id="app">
   <div id="stage">
+    <a id="credit" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">&copy; OpenStreetMap</a>
     <div class="mapctl">
       <button id="c-in" title="확대 (+)">+</button>
       <button id="c-out" title="축소 (-)">−</button>
@@ -57,6 +73,7 @@
     <div id="coord">–</div>
     <div id="hintbar">좌드래그 이동 · 우드래그 회전 · 휠 확대(커서 기준) · 더블클릭 확대 · WASD 이동 · Q/E 회전 · R/F 기울기</div>
   </div>
+  <button id="panel-toggle" aria-controls="panel" aria-expanded="false">설정</button>
   <aside id="panel">
     <h1>LQM 3D 뷰어 <span class="tag">스케일 인덱스 부분 로딩</span></h1>
     <div class="sec">
@@ -90,6 +107,7 @@
       <div class="hint" style="margin-top:6px">타일은 960m 고정, 디테일은 <b>스케일 인덱스(밉체인)</b>: 타일의 화면 픽셀 크기로 scale 0~3을 정해 그 스케일 블록만 Range 요청. 전환 시 이전 메시 유지 → 크로스페이드. 랜드마크는 항상 유지.<br><br>
         좌드래그 <b>이동</b> · 우드래그 <b>회전/기울기</b> · 휠 <b>커서 기준 확대</b> · 더블클릭 확대 · WASD/화살표 이동 · Q/E 회전 · R/F 기울기 · +/- 확대 · C 북쪽 · Home 초기 시점</div>
     </div>
+    <div class="hint">외곽 건물은 토지 용도와 층수에 따른 추정 모델입니다. · <a style="color:inherit" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a></div>
     <div id="msg"></div>
     <div class="sec" style="padding-bottom:0"><h2>Range 요청 로그 (서버)</h2></div>
     <div id="log"></div>

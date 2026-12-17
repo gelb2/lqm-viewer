@@ -95,27 +95,164 @@ function lathe(out, prof, sides, col) {
 }
 const BARK = [0.10, 0.075, 0.055], PINE_BARK = [0.17, 0.075, 0.045];
 
-/** Tree meshes for a 10 m tree (the instance scales them to its height), near and far detail. */
-function treeMesh(shape, near) {
-  const o = [], sub = near ? 1 : 0, tr = near ? 6 : 3;
-  if (shape === 0) {
-    prism(o, 0, 0, 0.24, 0.17, -0.4, 4.6, tr, BARK, false);
-    blob(o, [0, 6.5, 0], [3.4, 3.0, 3.4], sub, 1.3);
-    if (near) { blob(o, [1.6, 5.4, 0.8], [1.9, 1.6, 1.9], 0, 4.1, 0.9); blob(o, [-1.3, 5.7, -1.2], [2.0, 1.7, 2.0], 0, 2.2, 0.95); }
-  } else if (shape === 1) {
-    prism(o, 0, 0, 0.22, 0.14, -0.4, 4.0, tr, BARK, false);
-    blob(o, [0, 6.3, 0], [2.1, 3.7, 2.1], sub, 2.7);
-    if (near) blob(o, [0.5, 8.4, 0.3], [1.3, 1.6, 1.3], 0, 5.3, 1.05);
-  } else if (shape === 2) {
-    // pine: a long bare stem with flat, layered crowns off to one side
-    prism(o, 0, 0, 0.22, 0.12, -0.4, 8.2, tr, PINE_BARK, false);
-    blob(o, [0.5, 8.0, 0.1], [2.8, 1.3, 2.6], sub, 3.1);
-    if (near) blob(o, [-0.9, 6.4, 0.5], [2.0, 1.0, 1.9], 0, 0.7, 0.85);
-  } else {
-    prism(o, 0, 0, 0.2, 0.15, -0.4, 1.6, tr, BARK, false);
-    lathe(o, [[0.3, 1.2], [2.3, 2.0], [2.0, 4.0], [1.4, 6.5], [0.7, 8.6], [0.05, 10.2]], near ? 8 : 5, [-0.9, 0, 0]);
+const TREE_BARK = [0.088, 0.067, 0.048], TREE_PINE_BARK = [0.125, 0.062, 0.040];
+
+/** Tapered limb between two points (radial normals, no caps). */
+function limb(out, a, b, r0, r1, sides, col) {
+  const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], L = Math.hypot(...u) || 1;
+  const ux = u[0] / L, uy = u[1] / L, uz = u[2] / L;
+  let ref = Math.abs(uy) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  let px = ref[1] * uz - ref[2] * uy, py = ref[2] * ux - ref[0] * uz, pz = ref[0] * uy - ref[1] * ux;
+  const pl = Math.hypot(px, py, pz) || 1; px /= pl; py /= pl; pz /= pl;
+  const qx = uy * pz - uz * py, qy = uz * px - ux * pz, qz = ux * py - uy * px;
+  for (let i = 0; i < sides; i++) {
+    const a0 = Math.PI * 2 * i / sides, a1 = Math.PI * 2 * (i + 1) / sides;
+    const c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1);
+    const n0 = [px * c0 + qx * s0, py * c0 + qy * s0, pz * c0 + qz * s0];
+    const n1 = [px * c1 + qx * s1, py * c1 + qy * s1, pz * c1 + qz * s1];
+    const nm = [n0[0] + n1[0], n0[1] + n1[1], n0[2] + n1[2]], nl = Math.hypot(...nm) || 1;
+    const N = nm.map(v => v / nl);
+    const P0 = [a[0] + n0[0] * r0, a[1] + n0[1] * r0, a[2] + n0[2] * r0];
+    const P1 = [a[0] + n1[0] * r0, a[1] + n1[1] * r0, a[2] + n1[2] * r0];
+    const P2 = [b[0] + n1[0] * r1, b[1] + n1[1] * r1, b[2] + n1[2] * r1];
+    const P3 = [b[0] + n0[0] * r1, b[1] + n0[1] * r1, b[2] + n0[2] * r1];
+    pushTri(out, P0, P1, P2, N, col); pushTri(out, P0, P2, P3, N, col);
   }
-  return o;
+}
+
+/** One leaf-spray card facing `dir`; vertex colour = [-shade, u, v] for the alpha-tested spray texture. */
+function leafCard(out, c, dir, size, phase, shade) {
+  const dl = Math.hypot(...dir) || 1, nx = dir[0] / dl, ny = dir[1] / dl, nz = dir[2] / dl;
+  const ref = Math.abs(ny) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  let tx = ref[1] * nz - ref[2] * ny, ty = ref[2] * nx - ref[0] * nz, tz = ref[0] * ny - ref[1] * nx;
+  const tl = Math.hypot(tx, ty, tz) || 1; tx /= tl; ty /= tl; tz /= tl;
+  const bx = ny * tz - nz * ty, by = nz * tx - nx * tz, bz = nx * ty - ny * tx;
+  const cs = Math.cos(phase), sn = Math.sin(phase);
+  const rx = tx * cs + bx * sn, ry = ty * cs + by * sn, rz = tz * cs + bz * sn;
+  const ux = -tx * sn + bx * cs, uy = -ty * sn + by * cs, uz = -tz * sn + bz * cs;
+  let N = [nx * 0.78, ny * 0.78 + 0.28, nz * 0.78]; const nl = Math.hypot(...N) || 1; N = N.map(v => v / nl);
+  const h = size * 0.5, corner = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+  const P = corner.map(([x, y]) => [c[0] + rx * x * h + ux * y * h, c[1] + ry * x * h + uy * y * h, c[2] + rz * x * h + uz * y * h]);
+  const col = corner.map(([x, y]) => [-shade, (x + 1) / 2, (y + 1) / 2]);
+  for (const tri of [[0, 1, 2], [0, 2, 3]]) for (const k of tri) {
+    const p = P[k], cc = col[k];
+    out.push(p[0], p[1], p[2], N[0], N[1], N[2], cc[0], cc[1], cc[2]);
+  }
+}
+
+/** Leaf-spray cards around a clump centre (R = clump radius). */
+function crownCards(out, cx, cy, cz, R, count, size, shadeBase, rnd, squash = 1, phaseJitter = 6.2832) {
+  for (let i = 0; i < count; i++) {
+    const t = (i + 0.5) / count, yy = 1 - 2 * t * 0.90;
+    const rr = Math.sqrt(Math.max(0.01, 1 - yy * yy));
+    const phi = i * 2.39996 + cx * 0.9 + cz * 1.1;
+    let d = [Math.cos(phi) * rr, yy * 0.85 + 0.28, Math.sin(phi) * rr];
+    const dl = Math.hypot(...d) || 1; d = d.map(v => v / dl);
+    const pos = [cx + d[0] * R * 0.42, cy + d[1] * R * 0.34 * squash, cz + d[2] * R * 0.42];
+    leafCard(out, pos, d, size * (0.82 + 0.34 * rnd()), rnd() * phaseJitter, shadeBase * (0.84 + 0.30 * rnd()));
+  }
+}
+
+/** Tree meshes for a ~10 m unit tree (instances scale them to their height), near and far detail. Trunks and limbs
+ * are tapered tubes; crowns are leaf-spray cards sampled from the generated leaf atlas. */
+export function treeMesh(shape, near) {
+  const out = [];
+  let seed = (shape + 1) * 7919 + (near ? 17 : 104729);
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const bark = TREE_BARK;
+  if (shape === 0) {
+    // round broadleaf: low fork, spreading limbs, rounded clumps at the tips and top
+    if (near) {
+      limb(out, [0, -0.4, 0], [0.08, 2.3, 0], 0.34, 0.22, 5, bark);
+      limb(out, [0.08, 2.3, 0], [0, 4.3, 0], 0.22, 0.15, 5, bark);
+    } else limb(out, [0, -0.4, 0], [0, 4.0, 0], 0.30, 0.14, 4, bark);
+    const tips = [];
+    const limbs = near ? 5 : 0;
+    for (let i = 0; i < limbs; i++) {
+      const a = i / limbs * Math.PI * 2 + rnd() * 0.5, rootY = 2.5 + rnd() * 1.6, reach = 1.9 + rnd() * 0.8;
+      const sx = Math.cos(a), sz = Math.sin(a);
+      const root = [0.07 * sx, rootY, 0.07 * sz];
+      const elbow = [sx * reach * 0.45, rootY + 1.25 + rnd() * 0.6, sz * reach * 0.45];
+      const tip = [sx * reach, 6.5 + rnd() * 1.6, sz * reach];
+      limb(out, root, elbow, 0.13, 0.065, 4, bark); limb(out, elbow, tip, 0.065, 0.022, 3, bark);
+      tips.push([tip[0], tip[1] + 0.15, tip[2], 1.30 + rnd() * 0.28]);
+    }
+    tips.push([0.05, 8.7, 0, 1.55]);
+    if (near) for (const [x, y, z, R] of tips) crownCards(out, x, y, z, R, 5, R * 1.95, 0.86, rnd);
+    else {
+      crownCards(out, 0.05, 8.4, 0, 1.8, 4, 3.3, 0.86, rnd);
+      crownCards(out, 1.5, 7.4, 0.7, 1.55, 3, 2.9, 0.84, rnd);
+      crownCards(out, -1.35, 7.3, -0.75, 1.55, 3, 2.9, 0.84, rnd);
+    }
+  } else if (shape === 1) {
+    // upright oval (ginkgo): narrow tall crown stacked along the axis
+    if (near) {
+      limb(out, [0, -0.4, 0], [0, 2.6, 0], 0.30, 0.20, 5, bark);
+      limb(out, [0, 2.6, 0], [0, 4.6, 0], 0.20, 0.14, 5, bark);
+    } else limb(out, [0, -0.4, 0], [0, 4.4, 0], 0.28, 0.13, 4, bark);
+    const clumps = near
+      ? [[0.03, 4.5, 0.02, 1.20], [0.0, 5.9, 0.0, 1.42], [-0.04, 7.3, 0.03, 1.40], [0.02, 8.6, -0.02, 1.18], [0.0, 9.5, 0, 0.78]]
+      : [[0.0, 5.2, 0.0, 1.65], [0.0, 7.2, 0.0, 1.60], [0.0, 8.8, 0.0, 1.15]];
+    if (near) {
+      for (let i = 0; i < 4; i++) {
+        const a = i / 4 * Math.PI * 2 + rnd() * 0.5, reach = 1.05 + rnd() * 0.4;
+        const sx = Math.cos(a), sz = Math.sin(a), rootY = 3.3 + rnd() * 1.1;
+        const root = [0, rootY, 0], elbow = [sx * reach * 0.45, rootY + 1.25, sz * reach * 0.45], tip = [sx * reach, 7.2 + rnd() * 1.2, sz * reach];
+        limb(out, root, elbow, 0.10, 0.055, 3, bark); limb(out, elbow, tip, 0.055, 0.02, 3, bark);
+      }
+      for (const [x, y, z, R] of clumps) crownCards(out, x, y, z, R, 5, R * 1.95, 0.86, rnd);
+    } else for (const [x, y, z, R] of clumps) crownCards(out, x, y, z, R, 3, R * 2.1, 0.86, rnd);
+  } else if (shape === 2) {
+    // pine: bare stem, a few high spreading branches, flattened tufted crown
+    if (near) {
+      limb(out, [0, -0.4, 0], [0.18, 4.0, 0.08], 0.27, 0.16, 5, TREE_PINE_BARK);
+      limb(out, [0.18, 4.0, 0.08], [0.08, 7.8, 0.0], 0.16, 0.085, 4, TREE_PINE_BARK);
+    } else limb(out, [0, -0.4, 0], [0.10, 7.6, 0.02], 0.24, 0.09, 4, TREE_PINE_BARK);
+    const clumps = [];
+    const limbs = near ? 4 : 0;
+    for (let i = 0; i < limbs; i++) {
+      const a = i / limbs * Math.PI * 2 + rnd() * 0.7, rootY = 5.2 + rnd() * 2.2, reach = 1.45 + rnd() * 0.65;
+      const sx = Math.cos(a), sz = Math.sin(a);
+      const root = [0.15 - rootY * 0.016, rootY, 0.06 - rootY * 0.01];
+      const elbow = [sx * reach * 0.55, rootY + 0.55 + rnd() * 0.35, sz * reach * 0.55];
+      const tip = [sx * reach, rootY + 0.85 + rnd() * 0.45, sz * reach];
+      limb(out, root, elbow, 0.085, 0.045, 3, TREE_PINE_BARK); limb(out, elbow, tip, 0.045, 0.018, 3, TREE_PINE_BARK);
+      clumps.push([tip[0], tip[1] + 0.15, tip[2], 1.05 + rnd() * 0.22]);
+    }
+    clumps.push([0.08, 9.0, 0.0, 1.25]);
+    if (near) for (const [x, y, z, R] of clumps) crownCards(out, x, y, z, R, 5, R * 1.95, 0.84, rnd, 0.58);
+    else {
+      crownCards(out, 0.08, 8.8, 0, 1.35, 3, 3.2, 0.84, rnd, 0.6);
+      crownCards(out, 1.35, 8.0, 0.6, 1.1, 2, 2.8, 0.82, rnd, 0.6);
+      crownCards(out, -1.3, 7.7, -0.6, 1.1, 2, 2.8, 0.82, rnd, 0.6);
+      crownCards(out, 0.2, 7.2, 1.3, 1.0, 2, 2.6, 0.82, rnd, 0.6);
+    }
+  } else {
+    // cone (conifer): short trunk and stacked whorls of drooping leaf cards
+    const tiers = [[2.05, 2.05], [3.55, 1.78], [5.0, 1.48], [6.4, 1.14], [7.7, 0.80], [8.9, 0.46]];
+    if (near) {
+      limb(out, [0, -0.4, 0], [0, 2.6, 0], 0.24, 0.13, 4, bark);
+      tiers.forEach(([y, R], ti) => {
+        for (let k = 0; k < 5; k++) {
+          const a = k / 5 * Math.PI * 2 + ti * 0.95 + rnd() * 0.35;
+          const sx = Math.cos(a), sz = Math.sin(a);
+          const pos = [sx * R * 0.42, y + (rnd() - 0.5) * 0.35, sz * R * 0.42];
+          const dir = [sx, 0.34 + ti * 0.04, sz];
+          leafCard(out, pos, dir, R * 1.45 * (0.86 + 0.28 * rnd()), (rnd() - 0.5) * 0.5, 0.86 * (0.84 + 0.3 * rnd()));
+        }
+      });
+    } else {
+      limb(out, [0, -0.4, 0], [0, 2.4, 0], 0.22, 0.12, 4, bark);
+      tiers.forEach(([y, R], ti) => {
+        for (let k = 0; k < 2; k++) {
+          const a = k / 2 * Math.PI + ti * 0.7;
+          const sx = Math.cos(a), sz = Math.sin(a);
+          leafCard(out, [sx * R * 0.35, y, sz * R * 0.35], [sx, 0.35, sz], R * 2.15, (rnd() - 0.5) * 0.4, 0.86 * (0.88 + 0.22 * rnd()));
+        }
+      });
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- street furniture
@@ -190,7 +327,7 @@ function powerBoxMesh() {
 
 // kind -> how far away it is still drawn (m). The shader fades the last 15 % with a dither.
 export const POINT_FAR = [600, 400, 500, 260, 150, 300, 150, 180];
-export const TREE_NEAR = 300, TREE_FAR = 1800;
+export const TREE_NEAR = 200, TREE_FAR = 1800;
 export const TREE_TINTS = [
   [0.050, 0.085, 0.030], [0.080, 0.108, 0.032], [0.060, 0.090, 0.034], [0.052, 0.082, 0.030], [0.048, 0.080, 0.034],
   [0.045, 0.072, 0.030], [0.028, 0.050, 0.026], [0.024, 0.046, 0.028], [0.066, 0.068, 0.030],

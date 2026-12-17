@@ -24,6 +24,7 @@ import numpy as np
 import mapbox_earcut as earcut
 from PIL import Image, ImageDraw
 import make_basemap_data as DATA
+from skyline import skyline
 
 SRC = os.environ.get("LQM_SRC") or r"C:/workspace\LocationQuest\game-map\public\cities\seoul\tiles"
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "basemap.bin.gz")
@@ -261,7 +262,7 @@ def main():
                     if (k, val) in keys: return c
         return 0
     def w_of(pts):
-        return [(DATA.LON0 + 0 + (p[1] - DATA.LON0) / DATA.KX, (DATA.LAT0 - p[0]) / DATA.KZ) for p in pts]  # pts = (lat, lon)
+        return [((p[1] - DATA.LON0) / DATA.KX, (DATA.LAT0 - p[0]) / DATA.KZ) for p in pts]  # pts = (lat, lon)
     def stitch(ways):
         segs = [list(w) for w in ways if len(w) >= 2]; rings = []
         def near(a, b): return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 <= 1e-10  # ~1 m in degrees
@@ -283,23 +284,29 @@ def main():
     W_px = int(math.ceil((EXT[1] - EXT[0]) / CELL)); H_px = int(math.ceil((EXT[3] - EXT[2]) / CELL))
     lc_img = Image.new("L", (W_px, H_px), 0); draw = ImageDraw.Draw(lc_img)
     lc_polys = []
+    parcels, exclusions = [], []
     lc_json = json.load(open(os.path.join(CACHE, "osm_landcover.json"), encoding="utf-8"))
     def to_px(ring):
         return [((wx - EXT[0]) / CELL, (wz - EXT[2]) / CELL) for wx, wz in ring]
-    def add_poly(outer_ll, holes_ll, cls):
+    def add_poly(outer_ll, holes_ll, cls, tags, osm_id):
         if cls == 0: return
         outer = w_of(outer_ll)
         xs = [p[0] for p in outer]; zs = [p[1] for p in outer]
         if max(xs) < EXT[0] or min(xs) > EXT[1] or max(zs) < EXT[2] or min(zs) > EXT[3]: return
         area = (max(xs) - min(xs)) * (max(zs) - min(zs))
+        holes = [w_of(h) for h in holes_ll]
+        if tags.get("landuse") in ("residential", "commercial", "retail", "industrial"):
+            parcels.append((area, outer, holes, tags, osm_id))
+        elif cls in (1,3) or tags.get("landuse") == "railway":
+            exclusions.append(outer)
         if area < 1600.0 and cls != 1: return
-        lc_polys.append((area, outer, [w_of(h) for h in holes_ll], cls))
+        lc_polys.append((area, outer, holes, cls))
     for e in lc_json["elements"]:
         tags = e.get("tags") or {}; cls = cov_class(tags)
         if cls == 0: continue
         if e["type"] == "way":
             g = e.get("geometry") or []
-            if len(g) >= 4: add_poly([(p["lat"], p["lon"]) for p in g], [], cls)
+            if len(g) >= 4: add_poly([(p["lat"], p["lon"]) for p in g], [], cls, tags, e["id"])
         elif e["type"] == "relation" and tags.get("type") == "multipolygon":
             outer_w = [[(p["lat"], p["lon"]) for p in m["geometry"]] for m in e.get("members") or [] if m.get("role") == "outer" and m.get("geometry")]
             inner_w = [[(p["lat"], p["lon"]) for p in m["geometry"]] for m in e.get("members") or [] if m.get("role") == "inner" and m.get("geometry")]
@@ -308,8 +315,8 @@ def main():
                 holes = []
                 for h in inners:
                     hw = w_of(h)
-                    if hw and pts_in_ring(o, np.array([hw[0][0]]), np.array([hw[0][1]]))[0]: holes.append(h)
-                add_poly(o, holes, cls)
+                    if hw and pts_in_ring(w_of(o), np.array([hw[0][0]]), np.array([hw[0][1]]))[0]: holes.append(h)
+                add_poly(o, holes, cls, tags, e["id"])
     lc_polys.sort(key=lambda p: -p[0])
     for area, outer, holes, cls in lc_polys:
         draw.polygon(to_px(outer), fill=cls)
@@ -438,9 +445,18 @@ def main():
             emit_poly(rings, water_level(rings))
 
     wv = np.asarray(wverts, dtype="<f4"); wi = np.asarray(widx, dtype="<u4")
+    # Keep the surveyed portion as a colour underlay. Outer hills occlude the skyline.
+    cells = itri.reshape(-1,6)
+    mid_x = (gx_[1:] + gx_[:-1]) / 2
+    mid_z = (gz_[1:] + gz_[:-1]) / 2
+    inside = covered(*np.meshgrid(mid_x, mid_z)).ravel()
+    itri = np.concatenate((cells[inside], cells[~inside])).ravel()
+    underlay_count = int(inside.sum()) * 6
     raw = (b"LQB3" + int(nv).to_bytes(4, "little") + int(len(itri)).to_bytes(4, "little")
            + int(len(wv) // 3).to_bytes(4, "little") + int(len(wi)).to_bytes(4, "little")
            + verts + itri.tobytes() + wv.tobytes() + wi.tobytes())
+    towers = skyline(parcels, exclusions, osm_polys, tile_set, EXT, GY_ext, STEP)
+    raw += b"SKY1" + underlay_count.to_bytes(4, "little") + towers
     stored = gzip.compress(raw, 9)
     with open(OUT, "wb") as f: f.write(stored)
     print("basemap %dx%d verts=%d tris=%d x %.0f..%.0f z %.0f..%.0f | water polys=%d (tris=%d) verts=%d | "

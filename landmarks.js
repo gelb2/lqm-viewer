@@ -11,12 +11,14 @@
 
 const gunzip = async bytes => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
 async function range(url, from, to, onBytes) {
-  const res = await fetch(url, { headers: { Range: `bytes=${from}-${to}` }, cache: 'no-store' });
-  if (!res.ok) return null;
+  const res = await fetch(url, { headers: { Range: `bytes=${from}-${to}` } });
+  if (res.status !== 206 || !res.headers.get('Content-Range')?.startsWith(`bytes ${from}-${to}/`)) {
+    await res.body?.cancel();
+    return null;
+  }
   const bytes = new Uint8Array(await res.arrayBuffer());
   onBytes?.(bytes.byteLength);
-  // a server without ranges sends the whole file
-  return res.status === 206 ? bytes : bytes.subarray(from, to + 1);
+  return bytes;
 }
 const indexView = (bytes, at, n, i32) => i32 ? new Uint32Array(bytes.buffer, bytes.byteOffset + at, n) : new Uint16Array(bytes.buffer, bytes.byteOffset + at, n);
 
@@ -47,10 +49,12 @@ export async function openLandmarks(url, onBytes) {
 
 /** Keeps the full and middle levels of the chunks near the eye on the GPU: fetches the nearest missing ones a few at a
  * time and lets go of those the eye has left well behind. `res` is the backend's landmark set. */
-export function landmarkStreamer(file, res, { concurrent = 3, onError } = {}) {
+export function landmarkStreamer(file, res, { concurrent = 3, onError, onChange } = {}) {
   let busy = 0;
   const state = file.chunks.map(() => 'none');   // none | loading | ready
+  let lastEye;
   return function update(eye) {
+    lastEye = eye;
     const want = [];
     file.chunks.forEach((ch, i) => {
       const d = Math.max(0, Math.hypot(eye[0] - ch.c[0], eye[1] - ch.c[1], eye[2] - ch.c[2]) - ch.r), reach = ch.near.lv[1].until;
@@ -61,7 +65,7 @@ export function landmarkStreamer(file, res, { concurrent = 3, onError } = {}) {
     for (const [, i] of want) {
       if (busy >= concurrent) break;
       busy++; state[i] = 'loading';
-      file.fetchNear(file.chunks[i]).then(data => { res.setNear(i, data); state[i] = 'ready'; }, err => { state[i] = 'none'; onError?.(err); }).finally(() => { busy--; });
+      file.fetchNear(file.chunks[i]).then(data => { res.setNear(i, data); state[i] = 'ready'; onChange?.(); }, err => { state[i] = 'failed'; onError?.(err); }).finally(() => { busy--; if (state[i] === 'ready') update(lastEye); });
     }
     return { loading: busy, ready: state.filter(s => s === 'ready').length };
   };

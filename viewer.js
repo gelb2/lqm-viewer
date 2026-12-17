@@ -1,10 +1,13 @@
-﻿// LQM viewer shell: Solid reactive state + pure immutable world reducer + command executor + GPU backends.
+// LQM viewer shell: Solid reactive state + pure immutable world reducer + command executor + GPU backends.
 import { createSignal, createMemo, createEffect, createRoot } from 'solid-js';
 import { v3, perspective, lookAt, matMul } from './math.js';
-import { loadPackInfo, loadAtlas, makeBlockReader, parseParts, setStatsListener, fetchRaw, PACK, TILE } from './pack.js';
-import { FOV, INIT, HOME_T, HOME_O, makeInitialState, reduce, advance, camPos, camDist, scaleCounts } from './state.js';
+import { loadOverview, loadPackInfo, loadAtlas, makeBlockReader, parseParts, setStatsListener, fetchRaw, PACK, TILE } from './pack.js';
+import { inFrustum, overviewOnly, FOV, INIT, HOME_T, HOME_O, makeInitialState, reduce, advance, camPos, camDist, scaleCounts } from './state.js';
+import { coverage } from './coverage.js';
+import { buildSkyline, skylineVisible } from './skyline.js';
 import { pickBackend } from './backend.js';
 import { openLandmarks, landmarkStreamer } from './landmarks.js';
+import { loadLeafAtlas, loadTreeAtlas } from './treeatlas.js';
 
 const $ = id => document.getElementById(id);
 const stage = $('stage');
@@ -37,17 +40,28 @@ function sweep(s) {
   // telemetry listener first so the atlas fetch is counted in the HUD byte total
   const [telemetry, setTelemetry] = createSignal({ bytes: 0, requests: 0 });
   setStatsListener(delta => setTelemetry(t => ({ bytes: t.bytes + delta, requests: t.requests + 1 })));
+  const basemapReady = fetchRaw('/basemap.bin.gz').catch(() => null);
   const packInfo = await loadPackInfo();
-  const atlas = await loadAtlas(packInfo.header);
+  const cityReady = loadOverview(packInfo).catch(error => {
+    console.warn('Overview unavailable, streaming detail tiles', error);
+    return null;
+  });
+  const [atlas, treeAtlas, leafAtlas] = await Promise.all([
+    loadAtlas(packInfo.header),
+    loadTreeAtlas(n => setTelemetry(t => ({ bytes: t.bytes + n, requests: t.requests + 1 }))).catch(err => { console.warn('tree_atlas', err); return null; }),
+    loadLeafAtlas(n => setTelemetry(t => ({ bytes: t.bytes + n, requests: t.requests + 1 }))).catch(err => { console.warn('leaf_atlas', err); return null; }),
+  ]);
   const reader = makeBlockReader(packInfo.header, packInfo.table);
-  const R = await pickBackend(stage, atlas);
+  const area = coverage(packInfo.leaves);
+  const R = await pickBackend(stage, atlas, area, treeAtlas, leafAtlas?.data);
   const canvas = R.canvas;
   // always-resident coarse basemap (make_basemap.py): real DEM terrain + far mountain ring in world space,
   // drawn under detail tiles so wide views never show sky through unloaded/out-of-range areas
   let basemap = null, basemapUbo = null;
+  let skyline = [];
   try {
-    const res = await fetchRaw('/basemap.bin.gz', { cache: 'no-store' });
-    if (res.ok) {
+    const res = await basemapReady;
+    if (res?.ok) {
       const gz = new Uint8Array(await res.arrayBuffer());
       setTelemetry(t => ({ bytes: t.bytes + gz.length, requests: t.requests + 1 }));
       const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
@@ -62,6 +76,9 @@ function sweep(s) {
         const waterVertices = raw.subarray(off, off + wvn * 12); off += wvn * 12;
         const waterIndices = raw.subarray(off, off + win * 4);
         basemap = R.buildBasemap({ vertexCount: nv, indexCount: ni, vertices, indices, waterVertexCount: wvn, waterIndexCount: win, waterVertices, waterIndices });
+        off += win * 4;
+        skyline = buildSkyline(raw.subarray(off), R, area);
+        basemap.underlayCount = skyline.length ? dv.getUint32(off + 4, true) : ni;
         basemapUbo = R.makeUbo({ originX: 0, originZ: 0 }, 1);
         if (basemapUbo.data) { basemapUbo.data[6] = 1; basemapUbo.setAlpha(1); }
       }
@@ -69,20 +86,48 @@ function sweep(s) {
   } catch (err) { console.warn('basemap', err); }
 
   // ---------------- Solid state ----------------
+  const overview = new Map();
+  for (const { entry, parts, meshes } of (await cityReady) ?? []) {
+    const baseUbo = R.makeUbo(entry, 1);
+    if (baseUbo.data) {
+      baseUbo.data[6] = 1;
+      baseUbo.setAlpha(1);
+    }
+    const tile = { entry, baseUbo, grounds: [], buildings: [] };
+    for (const part of meshes) {
+      if (part.kind === 0) tile.terrain = R.buildTerrain(entry, part.bytes);
+      if (part.kind === 5) tile.grounds.push(R.buildColored(entry, part.bytes, part));
+      if (part.kind === 1) tile.buildings.push({ res: R.buildBuilding(part.bytes, part), ubo: baseUbo, alpha: 1 });
+    }
+    entry.detailParts = parts;
+    overview.set(entry.key, tile);
+  }
+
+  const [visibleOverview, setVisibleOverview] = createSignal(0);
   const [state, setState] = createSignal(makeInitialState(packInfo));
   const [drawTris, setDrawTris] = createSignal(0);
   const [logText, setLogText] = createSignal('');
 
+  let queued = false;
+  function invalidate() {
+    if (queued || document.hidden) return;
+    queued = true;
+    requestAnimationFrame(frame);
+  }
+  document.addEventListener('visibilitychange', invalidate);
   let landmarkStream = null;   // keeps the near levels of the ported landmarks around the eye
   function runCommand(cmd) {
     if (cmd.type === 'loadLandmarks') {
+      lastCamera = null;
+      landmarkStream = null;
       (async () => {
         try {
           // the landmarks ported from LocationQuest replace the pack's own tower model when present
           const file = await openLandmarks('landmarks.lqb', n => setTelemetry(t => ({ bytes: t.bytes + n, requests: t.requests + 1 }))).catch(err => { console.warn('landmarks.lqb', err); return null; });
           if (file) {
             const res = R.buildLandmarkSet(file);
-            landmarkStream = landmarkStreamer(file, res, { onError: err => console.warn('landmarks', err) });
+            landmarkStream = landmarkStreamer(file, res, { onChange: invalidate, onError: err => console.warn('landmarks', err) });
+            landmarkStream(camPos(state().camera));
             dispatch({ type: 'landmarksReady', items: [{ key: 'ported', e: null, resId: register(res), uboId: null }] });
             return;
           }
@@ -108,13 +153,15 @@ function sweep(s) {
       try {
         const e = packInfo.dir.get(job.key);
         if (job.type === 'base') {
-          // base parts (terrain/ground/trees/points) occupy the first contiguous block run: one Range request
-          await reader.fetchBlocks(e, 0, Math.max(1, e.baseBlocks || 1));
-          const first = await reader.getBlock(e.firstBlock);
-          const parts = parseParts(first);
+          // Legacy packs only have a directory inside the tile.
+          let parts = e.detailParts;
+          if (!parts) {
+            await reader.fetchBlocks(e, 0, Math.max(1, e.baseBlocks || 1));
+            parts = parseParts(await reader.getBlock(e.firstBlock));
+          }
           const L = cmd.layers;
           const raw = { terrain: null, ground: null, trees: null, points: null };
-          const want = parts.filter(part =>
+          const want = cmd.parts ?? parts.filter(part =>
             (part.kind === 0 && L.terrain) || (part.kind === 5 && L.ground) ||
             (part.kind === 2 && L.trees) || (part.kind === 3 && L.points));
           const blobs = await reader.fetchParts(e, want);
@@ -125,11 +172,11 @@ function sweep(s) {
             else if (part.kind === 2) raw.trees = R.buildTrees({ entry: e }, bytes);
             else if (part.kind === 3) raw.points = R.buildPoints({ entry: e }, bytes);
           }
-          const baseUbo = R.makeUbo(e, 1);
+          const baseUbo = state().tiles[job.key]?.baseUboId ?? register(R.makeUbo(e, 1));
           const res = {
             terrainId: raw.terrain ? register(raw.terrain) : null, groundId: raw.ground ? register(raw.ground) : null,
             treesId: raw.trees ? register(raw.trees) : null, pointsId: raw.points ? register(raw.points) : null,
-            baseUboId: register(baseUbo),
+            baseUboId: baseUbo,
           };
           dispatch({ type: 'baseReady', jobId: job.id, key: job.key, parts, res });
         } else {
@@ -152,7 +199,8 @@ function sweep(s) {
     const s0 = state();
     const { state: s1, commands } = reduce(s0, ev);
     if (s1 !== s0) setState(s1);
-    sweep(s1);   // also reclaims resources registered for events the reducer rejected as stale
+    if (ev.type !== 'hover' && ev.type !== 'schedule') invalidate();
+    if (s0.tiles !== s1.tiles || s0.landmarks !== s1.landmarks || ev.type.endsWith('Ready')) sweep(s1);
     for (const c of commands) runCommand(c);
     // keep the job pipeline full immediately after a completion (independent of frame rate)
     if (autoSchedule && (ev.type === 'baseReady' || ev.type === 'scaleReady' || ev.type === 'jobFail')) {
@@ -176,16 +224,37 @@ function sweep(s) {
     syncAlphas(s);
     const eye = camPos(s.camera);
     const vp = matMul(perspective(FOV, s.viewport.w / Math.max(1, s.viewport.h), s.camera.near, s.camera.far), lookAt(eye, s.camera.target, [0, 1, 0]));
-    const tiles = [];
-    for (const k in s.tiles) {
-      const td = s.tiles[k]; if (!td.baseLoaded) continue;
-      const vmap = new Map();
-      for (const sc in td.visuals) {
-        const v = td.visuals[sc]; if (!v || v.alpha <= 0.004) continue;
-        vmap.set(+sc, v.recs.map(r => ({ res: resources.get(r.resId), ubo: resources.get(r.uboId), alpha: v.alpha })));
+    const tiles = s.layers.far ? skyline.filter(batch => skylineVisible(batch.entry, vp)) : [];
+    let coarseCount = 0;
+    for (const entry of packInfo.leaves) {
+      const city = overview.get(entry.key);
+      const td = s.tiles[entry.key];
+      if (!city && !td?.baseLoaded) continue;
+      if (city && !inFrustum(entry, vp, eye, 1.06)) continue;
+      const wide = overviewOnly(entry, eye, s.viewport, s.layers);
+      const visuals = new Map();
+      if (!wide && td) {
+        for (const [sc, v] of Object.entries(td.visuals)) {
+          if (v.alpha <= 0.004 || !(+sc === 0 ? s.layers.near : s.layers.far)) continue;
+          visuals.set(+sc, v.recs.map(r => ({ res: resources.get(r.resId), ubo: resources.get(r.uboId), alpha: v.alpha })));
+        }
       }
-      tiles.push({ entry: td.entry, terrain: resources.get(td.terrainId), ground: resources.get(td.groundId), trees: resources.get(td.treesId), points: resources.get(td.pointsId), baseUbo: resources.get(td.baseUboId), visuals: vmap });
+      if (city && s.layers.far && (!visuals.size || td?.activeScale == null || td.visuals[td.activeScale]?.alpha < 0.5)) {
+        visuals.set(3, city.buildings);
+        coarseCount++;
+      }
+      if (!wide && td?.baseLoaded) {
+        tiles.push({ entry, terrain: resources.get(td.terrainId), ground: resources.get(td.groundId),
+          trees: resources.get(td.treesId), points: resources.get(td.pointsId), baseUbo: resources.get(td.baseUboId), visuals });
+      } else if (city) {
+        tiles.push({ entry, coarse: true, baseUbo: city.baseUbo, terrain: s.layers.terrain ? city.terrain : null,
+          ground: s.layers.ground ? city.grounds[0] : null, visuals });
+        if (s.layers.ground && city.grounds[1]) {
+          tiles.push({ entry, baseUbo: city.baseUbo, ground: city.grounds[1], visuals: new Map() });
+        }
+      }
     }
+    setVisibleOverview(coarseCount);
     const landmarks = s.landmarks.map(l => ({ e: l.e, res: resources.get(l.resId), ubo: resources.get(l.uboId) }));
     return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo });
   }
@@ -193,7 +262,11 @@ function sweep(s) {
   // ---------------- input ----------------
   const keys = new Set();
   let pendingDrag = null;
-  let dragState = null;
+  const pointers = new Map();
+  const separation = () => {
+    const [a,b] = pointers.values();
+    return Math.max(1, Math.hypot(a.x-b.x, a.y-b.y));
+  };
   function groundAt(s, clientX, clientY) {
     const r = canvas.getBoundingClientRect(), w = canvas.clientWidth, h = canvas.clientHeight;
     const eye = camPos(s.camera), fwd = v3.norm(v3.sub(s.camera.target, eye));
@@ -207,17 +280,28 @@ function sweep(s) {
   canvas.addEventListener('contextmenu', e => e.preventDefault());
   canvas.addEventListener('pointerdown', e => {
     dispatch({ type: 'camera.stop' });
-    dragState = { x: e.clientX, y: e.clientY, button: e.button };
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
     canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener('pointermove', e => {
-    if (dragState) {
-      const dx = e.clientX - dragState.x, dy = e.clientY - dragState.y;
-      if (dx || dy) {
-        pendingDrag = { dx, dy, button: dragState.button };
-        dragState.x = e.clientX; dragState.y = e.clientY;
+    const prev = pointers.get(e.pointerId);
+    if (prev) {
+      const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+      const before = pointers.size === 2 ? separation() : null;
+      prev.x = e.clientX;
+      prev.y = e.clientY;
+      if (before) {
+        const [a,b] = pointers.values();
+        const P = groundAt(state(), (a.x+b.x)/2, (a.y+b.y)/2);
+        dispatch({ type: 'camera.zoomAt', P, f: before / separation() });
+      }
+      if (pointers.size <= 2) {
+        pendingDrag = { dx: (pendingDrag?.dx ?? 0) + dx/pointers.size,
+          dy: (pendingDrag?.dy ?? 0) + dy/pointers.size, button: prev.button };
+        invalidate();
       }
     }
+    if (e.pointerType === 'touch' || !$('panel').offsetWidth) return;
     const s = state(), pt = groundAt(s, e.clientX, e.clientY);
     if (pt) {
       const tx = Math.floor(pt[0] / TILE), tz = Math.floor(pt[2] / TILE);
@@ -226,7 +310,8 @@ function sweep(s) {
       dispatch({ type: 'hover', tile: id, coord: `${lat.toFixed(5)}, ${lon.toFixed(5)}  |  tile ${id ?? '–'}` });
     }
   });
-  const endDrag = () => { dragState = null; pendingDrag = null; };
+  const endDrag = e => pointers.delete(e.pointerId);
+  canvas.addEventListener('lostpointercapture', endDrag);
   canvas.addEventListener('pointerup', endDrag);
   canvas.addEventListener('pointercancel', endDrag);
   canvas.addEventListener('wheel', e => {
@@ -241,6 +326,7 @@ function sweep(s) {
   window.addEventListener('keydown', e => {
     if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
     keys.add(e.code);
+    invalidate();
     if (e.code === 'Home') { dispatch({ type: 'camera.home', now: performance.now() }); e.preventDefault(); }
     if (e.code === 'Equal' || e.code === 'NumpadAdd') dispatch({ type: 'camera.zoomBy', f: 0.7, now: performance.now() });
     if (e.code === 'Minus' || e.code === 'NumpadSubtract') dispatch({ type: 'camera.zoomBy', f: 1.4, now: performance.now() });
@@ -254,7 +340,12 @@ function sweep(s) {
     R.resize();
     dispatch({ type: 'viewport', w: canvas.clientWidth || 1280, h: canvas.clientHeight || 720 });
   }
-  window.addEventListener('resize', updateViewport);
+  new ResizeObserver(updateViewport).observe(stage);
+  $('panel-toggle').onclick = () => {
+    const open = $('panel').classList.toggle('open');
+    $('panel-toggle').setAttribute('aria-expanded', String(open));
+    $('panel-toggle').textContent = open ? '\uB2EB\uAE30' : '\uC124\uC815';
+  };
 
   $('c-in').onclick = () => dispatch({ type: 'camera.zoomBy', f: 0.7, now: performance.now() });
   $('c-out').onclick = () => dispatch({ type: 'camera.zoomBy', f: 1.4, now: performance.now() });
@@ -265,7 +356,8 @@ function sweep(s) {
   $('b-center').onclick = () => dispatch({ type: 'camera.home', now: performance.now() });
   $('b-reset').onclick = async () => {
     setTelemetry({ bytes: 0, requests: 0 });
-    await fetchRaw('/log/reset');
+    setLogText('');
+    performance.clearResourceTimings();
     dispatch({ type: 'reset' });
   };
   for (const id of ['l-terrain', 'l-near', 'l-far', 'l-ground', 'l-trees', 'l-points']) {
@@ -283,8 +375,8 @@ function sweep(s) {
     return {
       total: (packInfo.header.fileBytes / 1e6).toFixed(2) + ' MB (저장 블록 ' + (storedBlocks / 1e6).toFixed(2) + ' MB)',
       fetched: fmt(tel.bytes), ratio: (r * 100).toFixed(2) + '%', bar: Math.min(100, r * 100) + '%',
-      req: tel.requests + '회', tiles: `${loaded} / ${packInfo.dir.size}`,
-      lod: `S0 ${by[0]} · S1 ${by[1]} · S2 ${by[2]} · S3 ${by[3]} | 큐 ${Object.keys(s.jobs).length}`,
+      req: tel.requests + '회', tiles: overview.size ? `광역 ${overview.size} · 상세 ${loaded}` : `${loaded} / ${packInfo.dir.size}`,
+      lod: `S0 ${by[0]} · S1 ${by[1]} · S2 ${by[2]} · S3 ${by[3] + visibleOverview()} | 큐 ${Object.keys(s.jobs).length}`,
       draw: `${drawTris().toLocaleString()} tris · ${s.landmarks.length ? '랜드마크 ' + s.landmarks.length + ' · ' : ''}${s.epoch ? 'epoch ' + s.epoch : 'epoch 0'}`,
     };
   });
@@ -302,7 +394,7 @@ function sweep(s) {
   const status = createMemo(() => {
     const s = state(), h = hud(), c = camUi(), tel = telemetry();
     const by = scaleCounts(s), loaded = [...Object.values(s.tiles)].filter(t => t.baseLoaded).length;
-    return `${R.kind === 'webgpu' ? 'WebGPU/WGSL' : 'WebGL2 폴백/GLSL'} · 불변 상태 리듀서 · 타일 ${loaded} (S0 ${by[0]} · S1 ${by[1]} · S2 ${by[2]} · S3 ${by[3]}) · 작업 ${Object.keys(s.jobs).length} · 랜드마크 ${s.landmarks.length} · ${c.dist}m`;
+    return `${R.kind === 'webgpu' ? 'WebGPU/WGSL' : 'WebGL2 폴백/GLSL'} · 불변 상태 리듀서 · 광역 ${overview.size} · 상세 ${loaded} (S0 ${by[0]} · S1 ${by[1]} · S2 ${by[2]} · S3 ${by[3] + visibleOverview()}) · 작업 ${Object.keys(s.jobs).length} · 랜드마크 ${s.landmarks.length} · ${c.dist}m`;
   });
 
   createRoot(() => {
@@ -313,39 +405,52 @@ function sweep(s) {
     createEffect(() => { $('log').textContent = logText(); });
   });
 
-  async function pollLog() {
-    try {
-      const res = await fetchRaw('/log'); const { requests } = await res.json();
-      const last = requests.slice(-14).reverse();
-      setLogText(last.map(r => `#${String(r.n).padStart(3)} ${String(r.start).padStart(9)}-${String(r.end).padStart(9)}  ${(r.bytes >= 1024 ? (r.bytes / 1024).toFixed(1) + ' KB' : r.bytes + ' B').padStart(9)}`).join('\n'));
-    } catch {}
-  }
+  // Diagnostics use local timing entries; production never polls the server.
+  const observer = new PerformanceObserver(list => {
+    const rows = list.getEntries().filter(e => /[.](lqm|lqb)(\?|$)/.test(e.name))
+      .map(e => new URL(e.name).pathname + '  ' + fmt(e.encodedBodySize) + '  ' + Math.round(e.duration) + ' ms');
+    if (rows.length) setLogText(old => [...rows.reverse(), ...old.split('\n')].slice(0, 14).join('\n'));
+  });
+  observer.observe({ type: 'resource', buffered: true });
 
-  // ---------------- boot ----------------
+  let lastFrame = performance.now(), lastSched = -Infinity, settleTimer, evictionTimer;
+  let lastCamera = null, lastLayers = null, lastViewport = null;
+  function schedule() {
+    lastSched = performance.now();
+    landmarkStream?.(camPos(state().camera));
+    dispatch({ type: 'schedule', now: lastSched, force: true });
+  }
+  function frame(now) {
+    queued = false;
+    if (document.hidden) return;
+    const dt = Math.min(0.05, (now - lastFrame) / 1000);
+    lastFrame = now;
+    const s0 = state();
+    const s1 = advance(s0, now, dt, { keys, drag: pendingDrag });
+    pendingDrag = null;
+    if (s1 !== s0) {
+      setState(s1);
+      if (s0.tiles !== s1.tiles) sweep(s1);
+      invalidate();
+    }
+    if (s1.camera !== lastCamera || s1.layers !== lastLayers || s1.viewport !== lastViewport) {
+      lastCamera = s1.camera;
+      lastLayers = s1.layers;
+      lastViewport = s1.viewport;
+      clearTimeout(settleTimer);
+      clearTimeout(evictionTimer);
+      if (now - lastSched >= 140) schedule();
+      else settleTimer = setTimeout(() => { schedule(); invalidate(); }, 140);
+      evictionTimer = setTimeout(schedule, 2800);
+    }
+    setDrawTris(Math.round(renderState(state(), now)));
+  }
   updateViewport();
   runCommand({ type: 'loadLandmarks' });
-  dispatch({ type: 'schedule', now: performance.now() });
-
-  let lastFrame = performance.now(), lastSched = 0, lastLog = 0;
-  function frame(now) {
-    const dt = Math.min(0.05, (now - lastFrame) / 1000); lastFrame = now;
-    const input = { keys, drag: pendingDrag }; pendingDrag = null;
-    const s0 = state();
-    const s1 = advance(s0, now, dt, input);
-    if (s1 !== s0) { setState(s1); sweep(s1); }
-    const tris = renderState(state(), now);
-    if (now - lastSched > 140) {
-      lastSched = now; setDrawTris(Math.round(tris));
-      if (landmarkStream) landmarkStream(camPos(state().camera));
-      dispatch({ type: 'schedule', now });
-    }
-    if (now - lastLog > 700) { lastLog = now; pollLog(); }
-    requestAnimationFrame(frame);
-  }
-  requestAnimationFrame(frame);
+  invalidate();
 
   window.__v = {
-    get state() { return state(); }, get backend() { return R.kind; }, dispatch, advance, resources, packInfo, get telemetry() { return telemetry(); }, fileBytes: packInfo.header.fileBytes, dirSize: packInfo.dir.size,
+    overviewCount: overview.size, get state() { return state(); }, get backend() { return R.kind; }, dispatch, advance, resources, packInfo, get telemetry() { return telemetry(); }, fileBytes: packInfo.header.fileBytes, dirSize: packInfo.dir.size,
     get cam() { return state().camera; }, camDist: () => camDist(state().camera), INIT, HOME_T, HOME_O,
     get tileCount() { return Object.keys(state().tiles).length; }, get landmarks() { return state().landmarks; },
   };

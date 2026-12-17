@@ -5,16 +5,23 @@ LocationQuest(서울 156타일 레이어 JSON)에서 3D 지오메트리를 빌�
 
 ## 실행
 
+외곽 건물은 `python make_basemap.py`로 지형과 함께 생성합니다. `skyline.py`는 OSM 주거·상업·공업 구역과 아파트 단지에 건물군을 배치하고 구역의 높이·층수 태그가 없으면 용도별로 추정합니다. 개별 동 위치와 높이는 원경용 근사값입니다. `basemap.bin.gz`의 수면 인덱스 뒤에는 `SKY1`, 상세 영역 배경 인덱스 개수(u32), 건물당 16바이트의 위치·높이·크기·방향·색상 레코드가 들어갑니다. [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
+
 ```sh
 npm install                # solid-js(런타임, ~7KB) + playwright-core(검증용)
-python make_lqm.py         # 원본 타일 JSON → seoul.lqm (약 100초; LQM_OUT=경로, LQM_ONLY=타일,타일 로 일부만)
+python make_lqm.py         # 원본 타일 JSON → seoul.lqm (병렬 빌드 및 캐시 자동 사용)
 python make_basemap_data.py # 최초 1회(네트워크): terrarium DEM z11 + OSM 수계·토지피복 → .lqm-cache/basemap/
 python make_basemap.py     # 캐시로 basemap.bin.gz 생성 (광역 지형·강·피복, 약 1분)
 node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, 없으면 자동 WebGL2 폴백; PORT=, LQM_PACK=다른 팩)
 ```
 
 `make_lqm.py`의 `SRC`는 LocationQuest 저장소의 `game-map/public/cities/seoul/tiles`를 가리킵니다.
-필요 패키지: Python 3 + numpy + mapbox-earcut.
+필요 패키지: Python 3.11 이상 + numpy + mapbox-earcut + matplotlib.
+
+기본 작업 프로세스 수는 논리 코어 수와 12 중 작은 값입니다. `LQM_WORKERS=1`로 순차 실행할 수 있습니다.
+`LQM_ONLY`에 쉼표로 구분한 타일 이름을 지정할 때는 `LQM_OUT`에 별도 팩 경로를 지정하세요.
+압축된 타일과 텍스처, 교량 정보는 `.lqm-cache/`에 저장됩니다. 입력 파일명·크기·수정 시각과 빌드 코드가 같으면 재사용합니다.
+전체 재생성이 필요하면 빌드가 끝난 뒤 이 폴더를 삭제하고 다시 실행하세요.
 
 ## 아키텍처 (함수형 상태 기계)
 
@@ -30,7 +37,8 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
   - 타일 상태: `{ baseLoaded, parts, terrainId…, visuals: { [scale]: { recs, alpha, fade } }, activeScale, targetScale, scaleJobs, baseJob, failed }`.
   - `reduce(state, event) -> { state, commands }`:
     - `schedule` (페이지 관리식 상주 집합): **원하는 집합 = 실제 프러스텀 ∪ 바깥 마진 링(클립 공간 ×1.28)**, 최대 150타일, 시야 컬 거리 14km. 마진 타일은 우선순위를 낮춰(1.5e6+) 화면 안 타일 뒤에 로드해 화면에 들어오기 전에 준비됨.
-      화면 픽셀 크기 기반 스케일 결정(히스테리시스 ±15%), 스케일 전환 페이드, 최대 3개 동시 작업 큐잉(프리페치 포함).
+      화면 픽셀 크기 기반 스케일 결정(히스테리시스 ±15%), 스케일 전환 페이드, 최대 6개 동시 작업 큐잉(프리페치 포함).
+    - 광역 화면에서는 최대 22km까지 축소할 수 있습니다. 타일 중심이 카메라에서 5.4km 이상 떨어지면 상주 원경을 사용합니다. 2.65~5.4km에서는 화면에서 160px 이상인 타일의 건물만 추가로 읽습니다. 2.65km 이내에서 지형과 상세 도로를 읽고, 타일 경계까지의 거리에 따라 수목과 시설물을 따로 요청합니다.
     - **지연 언로드 + LRU 상한**: 원하는 집합에서 빠진 타일도 `lastUsed` 기준 2.5초(`GRACE_MS`) 동안 상주 유지(팬·회전 왕복 시 재로드 없음). 상주 타일이 190개(`MAX_RESIDENT`)를 넘을 때만 오래된 `lastUsed` 순으로 축출하고, 축출된 타일의 진행 중 작업도 함께 취소. 실제 GPU 자원 회수는 셸의 diff sweep.
     - `baseReady / scaleReady / jobFail`: **jobId가 현재 `state.jobs`에 있을 때만 반영** → 늦게 온 응답·언로드된 타일의 완료가 새 상태를 오염시키지 못함.
     - 카메라 액션(`camera.fly/home/zoomBy/north/toggle2d/zoomAt/dblzoom`), `layer.set`(타일·작업 초기화), `reset`(epoch 증가) 등.
@@ -82,7 +90,7 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
   겹치는 원천 외곽선 때문에 몇 mm 차이로 겹친 벽은 건물마다 `seed & 7` × 1.2cm만큼 카메라 쪽으로 당겨 한쪽이 항상 이기게 한다.
 - **`pack.js`**: LQM 팩 Range 로더, 파트 파서, CPU 디코더, 아틀라스 로더(팩 끝의 gzip 아틀라스 Range 요청·해제·밉체인 파싱).
   - 블록은 파일에 **빈틈없이 연속 저장**되고 블록 i 파일 오프셋은 블록 테이블 `storedLen`의 누적합(`dataStart + Σ_{j<i} storedLen_j`)입니다. 예전 64KB 고정 슬롯 패딩(파일 284MB 중 실제 101MB)이 사라졌습니다.
-  - **Range 요청 배치**: 미캐시 블록의 연속 구간을 하나의 Range 요청으로 묶고(`loadBlocks`), 한 파트의 모든 블록(`fetchPartBytes`)·한 타일의 여러 파트(`fetchParts`)를 연속 구간별 1요청으로 받습니다. 베이크는 타일 payload 앞머리에 base 파트(지형·지면·수목·시설점)를 연속 블록 런으로 배치하고 디렉터리에 `baseBlocks`를 기록하므로, base 작업은 **타일당 Range 요청 1회**로 파트 테이블+base 전체를 받고, 스케일 작업은 건물 파트당 1회로 끝납니다. 디코드한 블록 캐시는 1200블록 LRU(약 75MB 상한)로 제한합니다.
+  - 헤더 96·104바이트 위치의 uint64 두 값은 아틀라스 뒤에 붙는 광역 gzip 데이터의 시작 위치와 길이입니다. 한 번의 Range 요청으로 각 타일의 파트 목록, 48m 격자 지형, 녹지, 주요 도로, 수면, 교량 상판과 S3 건물을 읽습니다. 이전 팩은 기존 타일별 로딩 경로로 열립니다. 수목과 시설물은 각각 별도 블록에서 시작하며, 연속된 미캐시 블록은 요청 하나로 묶습니다.
 - **`math.js`**: 벡터·투영/뷰 행렬.
 
 ## 랜드마크 (`landmarks.lqb`, `tools/landmarks/`)
@@ -121,9 +129,23 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
 
 ## 알려진 한계
 
-- 원경 전체 도시(약 59타일, 약 1.8M tris)는 데스크톱 기준이며 모바일 60fps 예산에는 아직 무겁다(먼 거리 백드롭/병합 필요).
+- 광역 데이터는 시작할 때 한 번 내려받아 GPU에 유지합니다. 모바일 기기별 프레임 성능은 별도 측정이 필요합니다.
 - 그림자맵·환경맵·후처리 패스는 없다(성능 우선). 해·하늘·반사는 셰이더 안 상수로 근사하고, 시간대는 day 하나다.
 - 창 배치는 등록 용도와 해시로 정한 규칙이고 실제 건물의 창 위치는 아니다. 법선맵·실외기·방범창 같은 입체 부속과 야간 발광은 없다.
 - 원천 타일이 한강 남쪽 서부(여의도~노량진, x ≤ -12, z ≥ 4)를 포함하지 않아 그 구간은 강과 남안이 비어 보인다.
 - 다리는 서강대교 아치 외에는 일반형(거더교)이다. 성수대교 트러스, 동호대교, 반포대교 분수·잠수교 같은 개별 형태는 없다.
 - 원본은 `roof=hanok` 건물을 별도 한옥 전용 모델로 대체하지만, 여기서는 지붕만 기와 우진각으로 근사하고 벽은 한옥 텍스처를 사용.
+
+## Cloudflare Workers and R2
+
+Use worker.mjs as the entry point. Bind MAPS to an R2 bucket containing seoul.lqm,
+landmarks.lqb and basemap.bin.gz at its root. Bind ASSETS to a separate static
+directory containing index.html, the browser JS modules and
+node_modules/solid-js/dist/solid.js at the path used by the import map.
+Keep map binaries and build tools out of that directory.
+
+The viewer uses explicit, single, closed byte ranges. Preserve 206 and Content-Range.
+Serve gzip members as raw bytes without Content-Encoding. Map responses allow
+five minutes of browser caching. Publish each bake under a fresh release hostname
+or version all three URLs together to avoid mixing offsets across releases.
+No edge cache is assumed. Run node verify-worker.mjs for local mock tests.

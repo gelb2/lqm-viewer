@@ -104,10 +104,13 @@ fn toneMap(c0: vec3<f32>) -> vec3<f32> {
   s = s - max(vec3<f32>(0.0), s - vec3<f32>(0.85)) * 0.37;
   return s;   // display-encoded (gamma 2.2), as the original's curve ends
 }
+@group(0) @binding(7) var boundary: texture_2d<f32>;
+@group(0) @binding(8) var boundarySampler: sampler;
 fn finish(rad: vec3<f32>, w: vec3<f32>, pix: vec2<f32>) -> vec4<f32> {
   let d = length(w - G.camPos.xyz);
-  let f = 1.0 - exp(-d * HAZE_DENSITY);
-  let c = toneMap(mix(rad, HAZE, f));
+  let f = 1.0 - exp(-d * HAZE_DENSITY / (1.0 + max(0.0, G.camPos.y - 900.0) / 3400.0));
+  let edge = textureSampleLevel(boundary, boundarySampler, (w.xz - G.fog2.xy) * G.fog2.z, 0.0).r;
+  let c = toneMap(mix(rad, HAZE, mix(f, 1.0, smoothstep(0.0, 1.0, edge))));
   // a little ordered noise so 8-bit output does not band in the haze
   let n = fract(sin(dot(floor(pix), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
   return vec4<f32>(c + n / 255.0, 1.0);
@@ -303,10 +306,12 @@ vec3 toneMap(vec3 c0) {
   vec3 s = pow(max(t, vec3(1e-6)), vec3(1.0 / 2.2));
   return s - max(vec3(0.0), s - 0.85) * 0.37;
 }
+uniform highp sampler2D uBoundary;
 vec4 finish(vec3 rad, vec3 w, vec2 pix) {
   float d = length(w - uCam.xyz);
-  float f = 1.0 - exp(-d * HAZE_DENSITY);
-  vec3 c = toneMap(mix(rad, HAZE, f));
+  float f = 1.0 - exp(-d * HAZE_DENSITY / (1.0 + max(0.0, uCam.y - 900.0) / 3400.0));
+  float edge = textureLod(uBoundary, (w.xz - uFog2.xy) * uFog2.z, 0.0).r;
+  vec3 c = toneMap(mix(rad, HAZE, mix(f, 1.0, smoothstep(0.0, 1.0, edge))));
   float n = fract(sin(dot(floor(pix), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
   return vec4(c + n / 255.0, 1.0);
 }

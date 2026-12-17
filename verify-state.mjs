@@ -1,4 +1,4 @@
-﻿// Pure reducer/state-machine tests (no browser, no GPU, no network).
+// Pure reducer/state-machine tests (no browser, no GPU, no network).
 import assert from 'node:assert/strict';
 import { makeInitialState, reduce, advance, camPos } from './state.js';
 
@@ -77,12 +77,19 @@ assert.equal(Object.keys(r.state.jobs).length, 0);
 assert.equal(r.state.layers.ground, false);
 
 // 11) camera fly is a pure timed transition
-r = reduce(makeInitialState(packInfo), { type: 'camera.fly', target: [0, 5, 0], offset: [100, 100, 100], now: NOW, dur: 100 });
+r = reduce(makeInitialState(packInfo), { type: 'camera.fly', target: [entry.centerX, 5, entry.centerZ], offset: [100, 100, 100], now: NOW, dur: 100 });
 let s3 = r.state;
 s3 = advance(s3, NOW + 50, 0.016, null);
-assert.ok(Math.abs(s3.camera.target[0] - s.camera.target[0]) >= 0);
+assert.ok(s3.camera.fly);
 s3 = advance(s3, NOW + 200, 0.016, null);
-assert.deepEqual(s3.camera.target, [0, 5, 0]);
+assert.deepEqual(s3.camera.target, [entry.centerX, 5, entry.centerZ]);
 assert.equal(s3.camera.fly, null);
 
-console.log('state-machine tests: 11 passed');
+import { constrainTarget, coverage } from './coverage.js';
+const l = [[0,0],[0,1],[1,0]].map(([tx,tz]) => ({tx,tz,originX:tx*960,originZ:tz*960,tileMeters:960}));
+assert.deepEqual(constrainTarget([1500,5,1200], l), [1500,5,672]);
+assert.deepEqual(constrainTarget([-100,5,-100], l), [288,5,288]);
+const area = coverage(l);
+assert.ok(area.hidden(3000,3000));
+assert.ok(!area.hidden(480,480));
+console.log('state-machine and boundary tests passed');

@@ -1,5 +1,13 @@
 import sys, os, gzip, json, struct, math, time, zlib, hashlib, re
 sys.stdout.reconfigure(encoding="utf-8")
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from pathlib import Path
+from contextlib import contextmanager
+from tempfile import NamedTemporaryFile
+import inspect
+import shutil
+import tempfile
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
 import numpy as np
 import mapbox_earcut as earcut
 from matplotlib.path import Path as MPath
@@ -32,6 +40,38 @@ class Terrain:
         tx = fx - ix; tz = fz - iz
         h = self.h.reshape(self.rows, self.cols)
         return (h[iz, ix] * (1 - tx) * (1 - tz) + h[iz, ix + 1] * tx * (1 - tz) + h[iz + 1, ix] * (1 - tx) * tz + h[iz + 1, ix + 1] * tx * tz)
+    def mesh_at(self, x, z):
+        """Height on the triangulated terrain mesh the viewer renders (diagonal (ix+1,iz)-(ix,iz+1)), not bilinear."""
+        fx = np.clip((np.asarray(x, dtype=np.float64) - self.ox) / self.pitch, 0, self.cols - 1.001)
+        fz = np.clip((np.asarray(z, dtype=np.float64) - self.oz) / self.pitch, 0, self.rows - 1.001)
+        ix = np.floor(fx).astype(int); iz = np.floor(fz).astype(int)
+        tx = fx - ix; tz = fz - iz
+        h = self.h.reshape(self.rows, self.cols)
+        ha = h[iz, ix]; hb = h[iz, ix + 1]; hc = h[iz + 1, ix]; hd = h[iz + 1, ix + 1]
+        return np.where(tx + tz <= 1.0, ha + (hb - ha) * tx + (hc - ha) * tz, hd + (hc - hd) * (1 - tx) + (hb - hd) * (1 - tz))
+    def _normals(self):
+        """Smooth per-grid-node normals with the same central differences decodeTerrain() uses."""
+        grid = getattr(self, "_nrm", None)
+        if grid is None:
+            h = np.rint(self.h.reshape(self.rows, self.cols) * 10.0) / 10.0
+            l = np.concatenate([h[:, :1], h[:, :-1]], axis=1); r = np.concatenate([h[:, 1:], h[:, -1:]], axis=1)
+            u = np.concatenate([h[:1, :], h[:-1, :]], axis=0); d = np.concatenate([h[1:, :], h[-1:, :]], axis=0)
+            nx = (l - r) / (2.0 * self.pitch); nz = (u - d) / (2.0 * self.pitch)
+            inv = 1.0 / np.sqrt(nx * nx + 1.0 + nz * nz)
+            grid = self._nrm = (nx * inv, inv, nz * inv)
+        return grid
+    def normal_at(self, x, z):
+        """Smooth terrain normal at (x, z), interpolated across the rendered mesh triangles."""
+        fx = np.clip((np.asarray(x, dtype=np.float64) - self.ox) / self.pitch, 0, self.cols - 1.001)
+        fz = np.clip((np.asarray(z, dtype=np.float64) - self.oz) / self.pitch, 0, self.rows - 1.001)
+        ix = np.floor(fx).astype(int); iz = np.floor(fz).astype(int)
+        tx = fx - ix; tz = fz - iz
+        gx, gy, gz = self._normals()
+        low = tx + tz <= 1.0
+        def at(g):
+            a = g[iz, ix]; b = g[iz, ix + 1]; c = g[iz + 1, ix]; d = g[iz + 1, ix + 1]
+            return np.where(low, a + (b - a) * tx + (c - a) * tz, d + (c - d) * (1 - tx) + (b - d) * (1 - tz))
+        return at(gx), at(gy), at(gz)
 
 def clean_ring(r):
     pts = [(float(p[0]), float(p[1])) for p in r]
@@ -490,45 +530,85 @@ def approach_edges(decks, terrain=None):
             ends.append((a, b, float(deck_y_at(deck, (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, terrain))))
     return ends
 
-def grade_road(flat, tris, terrain, offset, ends):
-    # Refine long triangles locally so the ramp follows the road footprint.
-    pts = list(flat)
-    pending = tris.reshape(-1, 3).tolist()
-    faces = []
+# Ground overlays (parks, roads, paved areas, streams) are triangulated flat first; draping heights only at the ring
+# vertices turned a large park or ridge road into one planar sheet hovering over valleys and sinking under ridges.
+# Split the longest edge of any triangle whose plane leaves the rendered terrain by more than GROUND_TOL, keeping the
+# mesh conforming through shared midpoints, and refine near bridge ends so the road ramp still follows the deck.
+GROUND_TOL = 0.30
+GROUND_MIN_EDGE = 2.0
+GROUND_LEVELS = 16
+
+def drape_ground(flat, tris, terrain, offset, ends=(), tol=GROUND_TOL):
+    pts = [(float(p[0]), float(p[1])) for p in flat]
+    faces = [(int(a), int(b), int(c)) for a, b, c in np.asarray(tris, dtype=np.int64).reshape(-1, 3)]
     mids = {}
-    boxes = [(min(a[0], b[0])-24, min(a[1], b[1])-24,
-              max(a[0], b[0])+24, max(a[1], b[1])+24) for a,b,_ in ends]
-    while pending:
-        face = pending.pop()
-        xs, zs = zip(*(pts[i] for i in face))
-        if any(max(xs) >= l and min(xs) <= r and max(zs) >= t and min(zs) <= bottom
-               for l,t,r,bottom in boxes):
-            lengths = [math.dist(pts[face[i]], pts[face[i-1]]) for i in range(3)]
-            if max(lengths) > 3:
-                i = lengths.index(max(lengths))
-                a,b,c = face[i-1], face[i], face[i-2]
-                key = min(a,b), max(a,b)
-                if key not in mids:
-                    mids[key] = len(pts)
-                    pts.append(tuple((u+v)*.5 for u,v in zip(pts[a],pts[b])))
-                m = mids[key]
-                pending.extend(((a,m,c), (m,b,c)))
-                continue
-        faces.append(face)
-    pts = np.asarray(pts)
-    heights = terrain.at(*pts.T) + offset
-    nearest = np.full(len(pts), 24.)
-    for a,b,y in ends:
-        delta = np.subtract(b,a)
-        relative = pts - a
-        fraction = np.clip((relative @ delta) / (delta @ delta), 0, 1)
-        dist = np.linalg.norm(relative - fraction[:,None]*delta, axis=1)
-        use = dist < nearest
-        nearest[use] = dist[use]
-        t = np.clip((dist[use]-2.)/22., 0, 1)
-        target = y + max(0., offset-.85)
-        heights[use] = target + (terrain.at(*pts[use].T) + offset - target)*t*t*(3-2*t)
-    return pts, np.asarray(faces, dtype=np.int32), heights
+    boxes = [(min(a[0], b[0]) - 24.0, min(a[1], b[1]) - 24.0, max(a[0], b[0]) + 24.0, max(a[1], b[1]) + 24.0)
+             for a, b, _ in ends]
+    for _ in range(GROUND_LEVELS):
+        if not faces: break
+        P = np.asarray(pts, dtype=np.float64); F = np.asarray(faces, dtype=np.int64)
+        VH = terrain.mesh_at(P[:, 0], P[:, 1])
+        A, B, C = P[F[:, 0]], P[F[:, 1]], P[F[:, 2]]
+        hA, hB, hC = VH[F[:, 0]], VH[F[:, 1]], VH[F[:, 2]]
+        AB, BC, CA = A - B, B - C, C - A
+        L = np.stack([np.hypot(AB[:, 0], AB[:, 1]), np.hypot(BC[:, 0], BC[:, 1]), np.hypot(CA[:, 0], CA[:, 1])], axis=1)
+        cen = (A + B + C) / 3.0
+        err = np.abs(terrain.mesh_at(cen[:, 0], cen[:, 1]) - (hA + hB + hC) / 3.0)
+        for (p, q), (hp, hq) in (((A, B), (hA, hB)), ((B, C), (hB, hC)), ((C, A), (hC, hA))):
+            m = (p + q) * 0.5
+            err = np.maximum(err, np.abs(terrain.mesh_at(m[:, 0], m[:, 1]) - (hp + hq) * 0.5))
+        longest = np.argmax(L, axis=1)
+        maxlen = L[np.arange(len(F)), longest]
+        split = (err > tol) & (maxlen > GROUND_MIN_EDGE)
+        if boxes:
+            x0 = np.minimum(np.minimum(A[:, 0], B[:, 0]), C[:, 0]); x1 = np.maximum(np.maximum(A[:, 0], B[:, 0]), C[:, 0])
+            z0 = np.minimum(np.minimum(A[:, 1], B[:, 1]), C[:, 1]); z1 = np.maximum(np.maximum(A[:, 1], B[:, 1]), C[:, 1])
+            near_end = np.zeros(len(F), dtype=bool)
+            for l, t, r, b in boxes:
+                near_end |= (x1 >= l) & (x0 <= r) & (z1 >= t) & (z0 <= b)
+            split |= near_end & (maxlen > 3.0)
+        if not split.any(): break
+        marks = set()
+        for fi in np.nonzero(split)[0]:
+            k = int(longest[fi]); i, j = int(F[fi, k]), int(F[fi, (k + 1) % 3])
+            marks.add((i, j) if i < j else (j, i))
+        for i, j in sorted(marks):
+            if (i, j) in mids: continue
+            a, b = pts[i], pts[j]
+            mids[(i, j)] = len(pts); pts.append(((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5))
+        out = []
+        for a, b, c in faces:
+            mAB = mids.get((a, b) if a < b else (b, a))
+            mBC = mids.get((b, c) if b < c else (c, b))
+            mCA = mids.get((c, a) if c < a else (a, c))
+            n = (mAB is not None) + (mBC is not None) + (mCA is not None)
+            if n == 0: out.append((a, b, c))
+            elif n == 3: out += [(a, mAB, mCA), (mAB, b, mBC), (mCA, mBC, c), (mAB, mBC, mCA)]
+            elif n == 1:
+                if mAB is not None: out += [(a, mAB, c), (mAB, b, c)]
+                elif mBC is not None: out += [(b, mBC, a), (mBC, c, a)]
+                else: out += [(c, mCA, b), (mCA, a, b)]
+            else:
+                if mCA is None: out += [(mAB, b, mBC), (a, mAB, mBC), (a, mBC, c)]
+                elif mAB is None: out += [(mBC, c, mCA), (b, mBC, mCA), (b, mCA, a)]
+                else: out += [(mCA, a, mAB), (c, mCA, mAB), (c, mAB, b)]
+        faces = out
+    pts = np.asarray(pts, dtype=np.float64)
+    ys = terrain.mesh_at(pts[:, 0], pts[:, 1]) + offset
+    if ends:
+        nearest = np.full(len(pts), 24.0)
+        for a, b, y in ends:
+            delta = np.subtract(b, a)
+            relative = pts - a
+            fraction = np.clip((relative @ delta) / (delta @ delta), 0.0, 1.0)
+            dist = np.linalg.norm(relative - fraction[:, None] * delta, axis=1)
+            use = dist < nearest
+            nearest[use] = dist[use]
+            t = np.clip((dist[use] - 2.0) / 22.0, 0.0, 1.0)
+            target = y + max(0.0, offset - 0.85)
+            ground = terrain.mesh_at(pts[use, 0], pts[use, 1]) + offset
+            ys[use] = target + (ground - target) * (t * t * (3.0 - 2.0 * t))
+    return pts, np.asarray(faces, dtype=np.int64), ys
 
 def build_grounds(d, terrain, tx, tz):
     cm = ColoredMesh()
@@ -550,16 +630,16 @@ def build_grounds(d, terrain, tx, tz):
                               and min(zs)-24 <= max(a[1],b[1]) and max(zs)+24 >= min(a[1],b[1])]
                 cm.poly(rings, off, terrain, col, mat, nearby)
     surf = d.get("surface") or {}
-    poly(surf.get("green") or [], 0.35, (0.30, 0.41, 0.22), 1)        # grass / park
+    poly(surf.get("green") or [], 0.60, (0.30, 0.41, 0.22), 1)        # grass / park
     bodies = build_water(cm, surf.get("water") or [], terrain)
     mob = d.get("mobility") or {}
-    for k in ("roads", "bikePaths"): poly(mob.get(k) or [], 0.62, (0.36, 0.37, 0.38), 3, k == "roads")   # asphalt
+    for k in ("roads", "bikePaths"): poly(mob.get(k) or [], 0.87, (0.36, 0.37, 0.38), 3, k == "roads")   # asphalt
     build_bridges(cm, decks, terrain, bodies)
     st = d.get("street") or {}
-    poly(st.get("roadSurfaces") or [], 0.85, (0.56, 0.54, 0.50), 4, True)   # paved area
-    poly(st.get("crosswalks") or [], 1.05, (0.86, 0.86, 0.84), 5, True)     # paint
-    poly(st.get("humps") or [], 1.20, (0.88, 0.66, 0.22), 5, True)
-    poly(st.get("parkingLots") or [], 0.85, (0.44, 0.45, 0.46), 4)
+    poly(st.get("roadSurfaces") or [], 1.10, (0.56, 0.54, 0.50), 4, True)   # paved area
+    poly(st.get("crosswalks") or [], 1.30, (0.86, 0.86, 0.84), 5, True)     # paint
+    poly(st.get("humps") or [], 1.45, (0.88, 0.66, 0.22), 5, True)
+    poly(st.get("parkingLots") or [], 1.10, (0.44, 0.45, 0.46), 4)
     # sensitive zones: terrain-draped forest floor (small cells so hills do not poke through; buildings were filtered out)
     forest_col = rgb('#3a5230')
     for ring in tile_sensitive_rings(tx, tz):
@@ -574,12 +654,14 @@ def build_grounds(d, terrain, tx, tz):
                 o = len(fvx)
                 for (px, pz) in ((gx, gz), (gx + step, gz), (gx + step, gz + step), (gx, gz + step)):
                     px = min(TILE_HALF, max(-TILE_HALF, float(px))); pz = min(TILE_HALF, max(-TILE_HALF, float(pz)))
-                    fvx.append(px); fvz.append(pz); fvy.append(float(terrain.at(px, pz)) + 0.50)
+                    fvx.append(px); fvz.append(pz); fvy.append(float(terrain.mesh_at(px, pz)) + 0.55)
                 if fvx[o] == fvx[o + 1] or fvz[o] == fvz[o + 3]: continue
                 ftris += [base + o, base + o + 1, base + o + 2, base + o, base + o + 2, base + o + 3]
         if fvx:
             cm.x += fvx; cm.y += fvy; cm.z += fvz
             cm.c.extend(list(forest_col) * len(fvx)); cm.m.extend([1] * len(fvx))
+            nxs, _, nzs = terrain.normal_at(np.asarray(fvx), np.asarray(fvz))
+            cm.nw.extend(int(c) for c in encode_normal(nxs, nzs))
             cm.idx.extend(ftris); cm.n += len(fvx)
     if cm.n == 0: return []
     GROUND_STATS.append(cm.n)
@@ -719,7 +801,7 @@ def build_water(cm, items, terrain):
         if level_flat:
             cm.flat([cr] + chs, body.level, WATER_COL, M_WATER)
         else:
-            cm.poly([cr] + chs, 0.35, terrain, WATER_COL, M_WATER)
+            cm.poly([cr] + chs, 0.60, terrain, WATER_COL, M_WATER)
         # revetment: a 2.6 m strip rising from the waterline onto the bank, outward from every shore edge
         for rr, cc in [(cr, cut)] + [(c, [False] * len(c)) for c in chs]:
             outward = 1.0 if ring_signed_area(rr) > 0 else -1.0
@@ -1212,9 +1294,13 @@ def _load_sensitive():
         if len(pts) >= 3: out.append(pts)
     return out
 SENSITIVE_POLYS = _load_sensitive()
+SENSITIVE_BOUNDS = [(min(xs), max(xs), min(zs), max(zs), ring)
+                    for ring in SENSITIVE_POLYS for xs, zs in [zip(*ring)]]
+
 def sens_contains(wx, wz):
-    for ring in SENSITIVE_POLYS:
-        if _ring_contains(ring, wx, wz): return True
+    for left, right, top, bottom, ring in SENSITIVE_BOUNDS:
+        if left <= wx <= right and top <= wz <= bottom and _ring_contains(ring, wx, wz):
+            return True
     return False
 def in_sensitive(tx, tz, pt):
     if not SENSITIVE_POLYS: return False
@@ -1277,6 +1363,173 @@ def _cell(x, z):
     cx = min(3, max(0, int((x + TILE_HALF) // 240.0))); cz = min(3, max(0, int((z + TILE_HALF) // 240.0)))
     return cz * 4 + cx
 
+# ---------------------------------------------------------------- woodland (ported from LocationQuest mapped/woodland.js)
+# Trees stand on a 7 m lattice where the satellite cover ('0' = tree cover) or an OSM wood/forest polygon says so,
+# clear of buildings, roads, water, fields, trails and the city wall. Species follow the forest-type grid.
+WOOD_PITCH = 7.0
+WOOD_THIN = (WOOD_PITCH / 10.5) ** 2
+# species order of the original project: pine, oak, acacia, cherry, ginkgo, maple -> lqm (shape, tint)
+WOOD_KINDS = [(2, 6), (0, 3), (0, 2), (0, 5), (1, 1), (0, 8)]
+WOOD_NEEDLES = {'n': .85, 'b': .1, 'm': .45, 'A': .38, 'B': .36, 'C': .4, 'D': .31, 'E': .14, 'F': .52, 'G': .45, 'H': .32, 'I': .35, 'J': .5, 'K': .43, 'L': .35,
+                '1': .22, '2': .36, '3': .5, '4': .3, '5': 0, '6': .15, '7': .17, '8': .3, '9': .3}
+WOOD_BROAD = [(1, .52), (2, .24), (3, .1), (5, .14)]
+WOOD_GARDEN = [(0, .2), (1, .25), (3, .25), (5, .2), (4, .1)]
+WOOD_FOOTPATH = ("cycleway", "footway", "steps", "path", "pedestrian")
+
+def _wood_hash(gx, gz):
+    h = ((gx.astype(np.int64) * 374761393 + gz.astype(np.int64) * 668265263) & 0xffffffff)
+    h = ((h ^ (h >> 13)) * 1274126177) & 0xffffffff
+    return ((h ^ (h >> 16)) & 0xffffffff).astype(np.uint32)
+
+def _wood_entries(items):
+    out = []
+    for it in items or []:
+        ring = clean_ring(it.get("ring") or [])
+        if len(ring) < 3: continue
+        xs = [p[0] for p in ring]; zs = [p[1] for p in ring]
+        holes = [clean_ring(h) for h in (it.get("holes") or []) if h and len(h) >= 3]
+        out.append((min(xs), max(xs), min(zs), max(zs), MPath(np.asarray(ring, dtype=np.float64)),
+                    [MPath(np.asarray(h, dtype=np.float64)) for h in holes]))
+    return out
+
+def _wood_inside(px, pz, entries):
+    hit = np.zeros(len(px), dtype=bool)
+    for x0, x1, z0, z1, path, holes in entries:
+        sel = (~hit) & (px >= x0) & (px <= x1) & (pz >= z0) & (pz <= z1)
+        if not sel.any(): continue
+        ix = np.nonzero(sel)[0]; q = np.column_stack([px[ix], pz[ix]])
+        ins = path.contains_points(q)
+        for hp in holes: ins &= ~hp.contains_points(q)
+        hit[ix[ins]] = True
+    return hit
+
+def _wood_within(px, pz, entries, reach, touch=None):
+    hit = np.zeros(len(px), dtype=bool)
+    for x0, x1, z0, z1, path, holes in entries:
+        sel = (px > x0 - reach) & (px < x1 + reach) & (pz > z0 - reach) & (pz < z1 + reach)
+        if not sel.any(): continue
+        ix = np.nonzero(sel)[0]
+        if touch is None:
+            hit[ix] = True; continue
+        q = np.column_stack([px[ix], pz[ix]])
+        ins = np.zeros(len(ix), dtype=bool)
+        for dx, dz in ((0.0, 0.0), (touch, 0.0), (-touch, 0.0), (0.0, touch), (0.0, -touch)):
+            qq = q + (dx, dz)
+            inside = path.contains_points(qq)
+            for hp in holes: inside &= ~hp.contains_points(qq)
+            ins |= inside
+        hit[ix[ins]] = True
+    return hit
+
+def _wood_wall_mask(px, pz, street):
+    hit = np.zeros(len(px), dtype=bool)
+    for f in (street or {}).get("fences") or []:
+        if f.get("role") != "city_wall": continue
+        path = f.get("path") or []
+        for (ax, az), (bx, bz) in zip(path, path[1:]):
+            dx, dz = bx - ax, bz - az; l2 = dx * dx + dz * dz
+            if l2 <= 0: continue
+            sel = (px > min(ax, bx) - 6.0) & (px < max(ax, bx) + 6.0) & (pz > min(az, bz) - 6.0) & (pz < max(az, bz) + 6.0)
+            if not sel.any(): continue
+            ix = np.nonzero(sel)[0]
+            t = np.clip(((px[ix] - ax) * dx + (pz[ix] - az) * dz) / l2, 0.0, 1.0)
+            hit[ix[(px[ix] - ax - t * dx) ** 2 + (pz[ix] - az - t * dz) ** 2 < 36.0]] = True
+    return hit
+
+def _wood_sensitive_mask(px, pz, tx, tz):
+    hit = np.zeros(len(px), dtype=bool)
+    if not SENSITIVE_POLYS: return hit
+    wx = tx * 960.0 + 480.0 + px; wz = tz * 960.0 + 480.0 + pz
+    for left, right, top, bottom, ring in SENSITIVE_BOUNDS:
+        sel = (~hit) & (wx >= left) & (wx <= right) & (wz >= top) & (wz <= bottom)
+        if not sel.any(): continue
+        ix = np.nonzero(sel)[0]
+        inside = np.zeros(len(ix), dtype=bool)
+        xs = ring_x = [p[0] for p in ring]; zs = [p[1] for p in ring]
+        for k, j in enumerate(ix):
+            x, z = wx[j], wz[j]; c = False; n = len(ring)
+            for i in range(n):
+                xi, zi = xs[i], zs[i]; xj, zj = xs[i - 1], zs[i - 1]
+                if (zi > z) != (zj > z) and x < (xj - xi) * (z - zi) / (zj - zi) + xi: c = not c
+            inside[k] = c
+        hit[ix[inside]] = True
+    return hit
+
+def _pick_kind(weights, part):
+    out = np.full(len(part), weights[-1][0], dtype=np.int32); acc = np.zeros(len(part), dtype=bool); cum = 0.0
+    for kind, share in weights:
+        take = (~acc) & (part < cum + share); out[take] = kind; acc |= take; cum += share
+    return out
+
+def build_woodland(d, terrain, tx, tz):
+    cover = (d.get("elevation") or {}).get("cover")
+    if not cover or not cover.get("cells"): return []
+    def grid_at(grid, cells, xs, zs):
+        cols, rows = int(grid["cols"]), int(grid["rows"]); ox, oz = grid["origin"]; pitch = float(grid["pitch"])
+        ci = np.floor((xs - ox) / pitch + 0.5).astype(int); ri = np.floor((zs - oz) / pitch + 0.5).astype(int)
+        valid = (ci >= 0) & (ci < cols) & (ri >= 0) & (ri < rows)
+        arr = np.frombuffer(cells.encode("ascii"), dtype=np.uint8)
+        out = np.zeros(len(xs), dtype=np.uint8); out[valid] = arr[ri[valid] * cols + ci[valid]]
+        return out, valid
+    wx0, wz0 = tx * 960.0, tz * 960.0
+    gxs = np.arange(math.ceil(wx0 / WOOD_PITCH) * WOOD_PITCH, wx0 + 960.0, WOOD_PITCH)
+    gzs = np.arange(math.ceil(wz0 / WOOD_PITCH) * WOOD_PITCH, wz0 + 960.0, WOOD_PITCH)
+    GX, GZ = np.meshgrid(gxs, gzs)
+    seed = _wood_hash(np.rint(GX).astype(np.int64), np.rint(GZ).astype(np.int64))
+    x = GX - (wx0 + 480.0) + ((seed % 100).astype(np.float64) / 100.0 - 0.5) * 5.4
+    z = GZ - (wz0 + 480.0) + (((seed >> 8) % 100).astype(np.float64) / 100.0 - 0.5) * 5.4
+    keep = (np.abs(x) <= TILE_HALF - 0.01) & (np.abs(z) <= TILE_HALF - 0.01)
+    x = x[keep]; z = z[keep]; seed = seed[keep]
+    if len(x) == 0: return []
+    kind, valid = grid_at(cover, cover["cells"], x, z)
+    keep = valid.copy()
+    chance = ((seed >> 16) % 100).astype(np.int32)
+    surf = d.get("surface") or {}
+    green = surf.get("green") or []
+    wood_entries = _wood_entries([s for s in green if s.get("role") in ("wood", "forest")])
+    wood = _wood_inside(x, z, wood_entries) if wood_entries else np.zeros(len(x), dtype=bool)
+    street = d.get("street") or {}; mob = d.get("mobility") or {}
+    buildings = _wood_entries((d.get("structures") or {}).get("buildings") or [])
+    walls = _wood_within(x, z, buildings, 8.0, 5.2) if buildings else np.zeros(len(x), dtype=bool)
+    wood &= ~walls
+    planted = wood | ((chance < 46 * WOOD_THIN) & (kind != 48))
+    keep &= (kind == 48) | (((kind == 49) | (kind == 50)) & (chance <= 5 * WOOD_THIN)) | planted
+    keep &= ~(chance > 92)
+    ix = np.nonzero(keep)[0]
+    if len(ix) == 0: return []
+    px = x[ix]; pz = z[ix]; sd = seed[ix]; kk = kind[ix]; ws = wood[ix]; pl = planted[ix]
+    # the satellite cover's rare shrub/grass planting on tower estates (buildings such as towers) is omitted here
+    built = _wood_within(px, pz, buildings, 20.0, None) if buildings else np.zeros(len(px), dtype=bool)
+    paved = _wood_within(px, pz, _wood_entries([*(mob.get("roads") or []), *(mob.get("bikePaths") or []),
+                        *(street.get("roadSurfaces") or []), *(street.get("parkingLots") or [])]), 6.0, 5.0)
+    wet = _wood_within(px, pz, _wood_entries([*(surf.get("water") or []), *(surf.get("riverZone") or [])]), 9.0, 8.0)
+    field = _wood_within(px, pz, _wood_entries([s for s in green if s.get("role") == "pitch"]), 5.0, None)
+    trail = _wood_within(px, pz, _wood_entries([r for r in (mob.get("roads") or []) if r.get("role") in WOOD_FOOTPATH]), 9.0, 8.0)
+    wall = _wood_wall_mask(px, pz, street)
+    sens = _wood_sensitive_mask(px, pz, tx, tz)
+    drop = ((~pl) & built) | wet | field | paved | trail | wall | sens
+    px, pz, sd, kk, ws = px[~drop], pz[~drop], sd[~drop], kk[~drop], ws[~drop]
+    n = len(px)
+    if n == 0: return []
+    fgrid = (d.get("vegetation") or {}).get("forest")
+    if fgrid and fgrid.get("cells"):
+        letter, _ = grid_at(fgrid, fgrid["cells"], px, pz)
+    else:
+        letter = np.full(n, ord("."), dtype=np.uint8)
+    needles = np.full(n, 0.25)
+    for ch, prob in WOOD_NEEDLES.items():
+        needles[letter == ord(ch)] = prob
+    part = ((sd >> 20) % 1000).astype(np.float64) / 1000.0
+    other = ((sd >> 10) % 1000).astype(np.float64) / 1000.0
+    is_wood = ws | (kk == 48)
+    species = np.where(part < needles, 0, _pick_kind(WOOD_BROAD, other))
+    species = np.where(is_wood, species, _pick_kind(WOOD_GARDEN, part))
+    height = (8.5 + (((sd >> 5) % 50).astype(np.float64) / 10.0)) * np.where(species == 0, 1.12, 1.0)
+    ys = terrain.mesh_at(px, pz)
+    kinds = np.asarray(WOOD_KINDS, dtype=np.int32)[species]
+    return list(zip(kinds[:, 0].tolist(), px.tolist(), pz.tolist(), ys.tolist(),
+                    (kinds[:, 0] * 16 + kinds[:, 1]).tolist(), np.clip(np.rint(height * 10.0), 0, 255).astype(int).tolist()))
+
 def build_trees(d, terrain, tx, tz):
     rows = []
     for it in (d.get("vegetation") or {}).get("trees", []):
@@ -1306,6 +1559,7 @@ def build_trees(d, terrain, tx, tz):
                 shape, tint, h = spec
                 h = h * (0.78 + 0.44 * (hsh[5] / 255.0))
                 rows.append((shape, x, z, float(terrain.at(x, z)), shape * 16 + tint, min(255, int(round(h * 10)))))
+    rows.extend(build_woodland(d, terrain, tx, tz))
     if not rows: return []
     rows.sort(key=lambda r: (r[0], _cell(r[1], r[2])))
     xs, zs, ys = [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]
@@ -1367,11 +1621,18 @@ def grid_part(level, px, pz, leaf_terrain):
 # ---------------- landmark: Namsan Seoul Tower (colored mesh, kind 4) ----------------
 def rgb(h): return (int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16))
 
+def encode_normal(nx, nz):
+    """Packs a terrain normal's x/z tilt into two bytes (u16 in vertex position.w); 0 means 'use the triangle normal'."""
+    u = np.clip(np.rint((np.asarray(nx, dtype=np.float64) * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint16)
+    v = np.clip(np.rint((np.asarray(nz, dtype=np.float64) * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint16)
+    code = (u | (v << 8)).astype(np.uint16)
+    return np.where(code == 0, np.uint16(0x8080), code).astype(np.uint16)
+
 class ColoredMesh:
     def __init__(self):
-        self.x = []; self.y = []; self.z = []; self.c = []; self.m = []; self.idx = []; self.n = 0
-    def _push(self, v, col, mat=0):
-        self.x.append(v[0]); self.y.append(v[1]); self.z.append(v[2]); self.c.extend(col[:3]); self.m.append(mat)
+        self.x = []; self.y = []; self.z = []; self.c = []; self.m = []; self.nw = []; self.idx = []; self.n = 0
+    def _push(self, v, col, mat=0, nw=0):
+        self.x.append(v[0]); self.y.append(v[1]); self.z.append(v[2]); self.c.extend(col[:3]); self.m.append(mat); self.nw.append(int(nw))
     def lathe(self, cx, cz, profile, sides, col, mat=0):
         col = self._col(col)
         rings = []
@@ -1392,19 +1653,17 @@ class ColoredMesh:
         self.n += len(rings) * sides
     def cyl(self, cx, cz, r0, r1, h0, h1, col, sides=32, mat=0):
         self.lathe(cx, cz, [(r0, h0), (r1, h1)], sides, col, mat)
-    def poly(self, rings, yoff, terrain, col, mat=0, ends=()):
+    def poly(self, rings, yoff, terrain, col, mat=0, ends=(), tol=GROUND_TOL):
         flat, tris = triangulate(rings)
         if len(tris) == 0: return
         col = rgb(col) if isinstance(col, str) else tuple(int(round(v * 255.0)) for v in col[:3])
-        if ends:
-            pts, tris, ys = grade_road(flat, tris, terrain, yoff, ends)
-        else:
-            pts = np.asarray(flat)
-            ys = terrain.at(*pts.T) + yoff
+        pts, faces, ys = drape_ground(flat, tris, terrain, yoff, ends, tol)
         base = self.n
+        nx, _, nz = terrain.normal_at(pts[:, 0], pts[:, 1])
+        ncode = encode_normal(nx, nz)
         for i in range(len(pts)):
-            self._push((float(pts[i, 0]), float(ys[i]), float(pts[i, 1])), col, mat)
-        self.idx.extend([int(v) for v in (tris + base).ravel()])
+            self._push((float(pts[i, 0]), float(ys[i]), float(pts[i, 1])), col, mat, ncode[i])
+        self.idx.extend([int(v) for v in (faces + base).ravel()])
         self.n += len(pts)
     def _col(self, col):
         if isinstance(col, str): return rgb(col)
@@ -1534,7 +1793,8 @@ def pack_colored(m, kind, pal=0):
     n = m.n; idx = np.asarray(m.idx, dtype=np.uint16)
     if n > 65535: raise ValueError('colored verts > 65535')
     xs = quant(np.asarray(m.x), 480.0); ys = qy(np.asarray(m.y)); zs = quant(np.asarray(m.z), 480.0)
-    pos = np.stack([xs, ys, zs, np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
+    nw = np.asarray(m.nw, dtype=np.uint16) if len(m.nw) == n else np.zeros(n, dtype=np.uint16)
+    pos = np.stack([xs, ys, zs, nw], axis=1).astype("<u2")
     colarr = np.asarray(m.c, dtype=np.uint8).reshape(-1, 3)
     mats = np.asarray(m.m, dtype=np.uint8).reshape(-1, 1)
     rgba = np.concatenate([colarr, mats], axis=1).tobytes()
@@ -1548,7 +1808,7 @@ def pack_payload(parts, level, tx, tz):
     for p in parts:
         kind, pal, cnt, idxc, data = p[:5]
         scale = p[5] if len(p) > 5 else 0
-        if kind == 1:
+        if kind in (1, 2, 3):  # allow buildings, trees and furniture to stream independently
             cur = head_len + table_len + len(body)
             body += b"\0" * ((-cur) % BLK)
         rel = head_len + table_len + len(body)
@@ -1657,6 +1917,59 @@ def build_horizon(dirs):
     print("horizon %dx%d levels=%d el %.3f..%.3f raw %.2fMB" % (W, HH, len(mips), el_min, el_max, sum(len(m) for m in mips) / 1e6))
     return {'w': W, 'h': HH, 'levels': len(mips), 'elMin': el_min, 'elMax': el_max, 'mips': mips}
 
+def overview_tile(layers, terrain, parts, payload, tx, tz):
+    """Resident scenery plus the detail directory, so buildings can stream independently."""
+    grid = np.frombuffer(parts[0][4], dtype="<u2", offset=8).reshape(81, 81)[::4, ::4]
+    coarse = [(0, 0, grid.size, 0, struct.pack("<II", 21, 21) + grid.tobytes())]
+    # The overview is drawn on the 21x21 coarse terrain mesh (48 m spacing), so its ground cover must drape on that
+    # same mesh rather than the detailed 12 m terrain, or it would float over / sink under the coarse hills.
+    coarse_terrain = Terrain({"cols": 21, "rows": 21, "origin": [-480.0, -480.0], "pitch": 48.0, "heights": (grid.astype(np.float64) / 10.0).ravel().tolist()})
+    mesh = ColoredMesh()
+    surface = layers.get("surface") or {}
+    for items, color, material, lift in [
+        (surface.get("green", []), (0.30, 0.41, 0.22), M_GRASS, 1.00),
+        (layers["mobility"].get("roads", []), (0.36, 0.37, 0.38), M_ASPHALT, 1.35),
+    ]:
+        for item in items:
+            ring = clean_ring(item.get("ring") or [])
+            if len(ring) < 3:
+                continue
+            if material == M_ASPHALT and (item.get("widthM") or 0) < 12:
+                continue
+            if material == M_GRASS and abs(ring_signed_area(ring)) < 3000:
+                continue
+            clipped, _ = clip_square(ring)
+            if len(clipped) >= 3:
+                holes = [clip_square(clean_ring(h))[0] for h in item.get("holes") or []]
+                mesh.poly([clipped] + [h for h in holes if len(h) >= 3], lift, coarse_terrain, color, material, tol=0.60)
+    for ring in tile_sensitive_rings(tx, tz):
+        mesh.poly([ring], 1.10, coarse_terrain, (0.23, 0.32, 0.19), M_GRASS, tol=0.60)
+    # Reuse the surveyed water levels and deduplicated deck tops from the detailed mesh.
+    for part in parts:
+        if part[0] != 5:
+            continue
+        _, _, n, count, data = part
+        colors = np.frombuffer(data, dtype="u1", count=n*4, offset=n*8).reshape(-1,4)
+        indices = np.frombuffer(data, dtype="<u2", count=count, offset=n*12).reshape(-1,3)
+        deck = (colors[:,3] == M_ASPHALT) & (colors[:,0] == round(DECK_COL[0]*255))
+        selected = indices[(deck | (colors[:,3] == M_WATER))[indices[:,0]]]
+        if len(selected):
+            vertices, remap = np.unique(selected.ravel(), return_inverse=True)
+            positions = np.frombuffer(data, dtype="<u2", count=n*4).reshape(-1,4)
+            packed = positions[vertices].tobytes() + colors[vertices].tobytes() + remap.astype("<u2").tobytes()
+            coarse.append((5, 0, len(vertices), remap.size, packed))
+    if mesh.n:
+        coarse.append(pack_colored(mesh, 5))
+    coarse.extend(part for part in parts if part[0] == 1 and len(part) > 5 and part[5] == 3)
+    directory = payload[:32 + 20*len(parts)]
+    result = bytearray(struct.pack("<II", len(directory), len(coarse)) + directory)
+    for kind, _, n, count, data, *_ in coarse:
+        result.extend(struct.pack("<IIII", kind, n, count, len(data)))
+        result.extend(data)
+        result.extend(bytes(-len(result) % 4))
+    return result
+
+
 def build_leaf_payload(d, terrain, boxes, tx, tz):
     parts = []
     parts.extend(grid_part(0, 0, 0, None) if False else [])
@@ -1682,18 +1995,96 @@ def build_leaf_payload(d, terrain, boxes, tx, tz):
         parts.extend(build_namsan_tower(terrain, tx, tz))
     return parts
 
-t0 = time.time()
-dirs = sorted(dd for dd in os.listdir(SRC) if os.path.isdir(os.path.join(SRC, dd)))
-if os.environ.get("LQM_ONLY"): dirs = [dd for dd in dirs if dd in os.environ["LQM_ONLY"].split(",")]
-horizon = build_horizon(dirs)
-atlas_stored, atlas_raw, atlas_meta = TX.build_atlas(horizon)
-WALL_AVG = atlas_meta['wall_avg']; ROOF_AVG = atlas_meta['roof_avg']
-print('atlas raw %.2fMB stored %.2fMB' % (len(atlas_raw)/1e6, len(atlas_stored)/1e6))
-find_arch_sites(sorted(dd for dd in os.listdir(SRC) if os.path.isdir(os.path.join(SRC, dd))))
-leaf_entries = []   # (level, tx, tz, payload, partCount)
-leaf_terrain = {}   # (tx,tz) -> Terrain
-leaf_boxes_world = {}
-for ti, td in enumerate(dirs):
+
+CACHE = Path(__file__).resolve().parent / ".lqm-cache"
+
+@contextmanager
+def atomic_output(path):
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            yield stream
+            stream.close()
+            try:
+                os.replace(temp, path)
+            except PermissionError:
+                # Windows may allow writing an existing file but deny renaming over it.
+                if os.name != "nt" or not path.is_file():
+                    raise
+                with path.open("r+b") as dest, tempfile.TemporaryFile() as backup:
+                    shutil.copyfileobj(dest, backup)
+                    dest.seek(0)
+                    try:
+                        with temp.open("rb") as source:
+                            shutil.copyfileobj(source, dest)
+                        dest.truncate()
+                        dest.flush()
+                    except BaseException:
+                        backup.seek(0)
+                        dest.seek(0)
+                        shutil.copyfileobj(backup, dest)
+                        dest.truncate()
+                        raise
+        finally:
+            stream.close()
+            temp.unlink(missing_ok=True)
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def save_cache(path, meta, data):
+    with atomic_output(path) as stream:
+        stream.write(json.dumps([meta, digest([meta, hashlib.sha256(data).hexdigest()])]).encode() + b"\n")
+        stream.write(data)
+
+
+def load_cache(path):
+    try:
+        with path.open("rb") as stream:
+            meta, checksum = json.loads(stream.readline())
+            data = stream.read()
+        if digest([meta, hashlib.sha256(data).hexdigest()]) == checksum:
+            return meta, data
+    except (FileNotFoundError, ValueError, UnicodeError):
+        pass
+    return None
+
+
+def build_textures(dirs, key):
+    path = CACHE / ("atlas-" + key)
+    cached = load_cache(path)
+    if cached:
+        return cached
+    stored, raw, meta = TX.build_atlas(build_horizon(dirs))
+    result = (len(raw), meta)
+    save_cache(path, result, stored)
+    return result, stored
+
+
+def bridge_data(dirs, key):
+    path = CACHE / ("bridges-" + key)
+    cached = load_cache(path)
+    if cached:
+        return cached[0]
+    find_arch_sites(dirs)
+    sites = {name: [x, z, axis.tolist()] for name, (x,z,axis) in ARCH_SITES.items()}
+    save_cache(path, (sites, DECK_HEIGHTS), b"")
+    return sites, DECK_HEIGHTS
+
+
+def init_worker(meta, sites, heights):
+    global WALL_AVG, ROOF_AVG
+    WALL_AVG, ROOF_AVG = meta["wall_avg"], meta["roof_avg"]
+    ARCH_SITES.update(sites)
+    DECK_HEIGHTS.update(heights)
+
+
+def bake_tile(job):
+    td, path = job
+    PARTY_STATS[:] = [0, 0]
+    GROUND_STATS.clear()
     p = os.path.join(SRC, td)
     layers = {}
     for f in os.listdir(p):
@@ -1703,60 +2094,145 @@ for ti, td in enumerate(dirs):
     layers = drop_landmark_buildings(filter_sensitive_layers(layers, tx, tz))
     CUR_ORIGIN[0], CUR_ORIGIN[1] = tx * 960 + 480.0, tz * 960 + 480.0
     boxes = building_boxes((layers.get("structures") or {}).get("buildings") or [], terrain, WALL_AVG, ROOF_AVG)
-    leaf_terrain[(tx, tz)] = terrain
-    leaf_boxes_world[(tx, tz)] = [(tx * 960 + 480 + x0, tx * 960 + 480 + x1, tz * 960 + 480 + z0, tz * 960 + 480 + z1, base, top) for (x0, x1, z0, z1, base, top, _wr, _rr) in boxes]
     parts = build_leaf_payload(layers, terrain, boxes, tx, tz)
     payload, pc, bb = pack_payload(parts, 0, tx, tz)
-    leaf_entries.append((0, tx, tz, payload, pc, bb))
-    if ti % 30 == 0: print("  leaf", ti, td, f"{len(payload)/1e6:.2f}MB", round(time.time() - t0, 1), "s")
 
-# detail scales are stored inside each leaf tile as separate parts (mip chain)
-all_entries = leaf_entries
+    blocks = []
+    sizes = []
+    padded = payload + bytes(-len(payload) % BLK)
+    for start in range(0, len(padded), BLK):
+        raw = padded[start:start + BLK]
+        compressed = zlib.compress(raw, 6, wbits=31)
+        block = compressed if len(compressed) < BLK else raw
+        blocks.append(block)
+        sizes.append(len(block))
+    overview = overview_tile(layers, terrain, parts, payload, tx, tz)
+    save_cache(path, [pc, bb, len(payload), sizes, PARTY_STATS, GROUND_STATS], b"".join(blocks) + overview)
 
-# pack
-entries = []; data_blocks = []; block_meta = []; first_block = 0
-for level, tx, tz, payload, partCount, baseBlocks in all_entries:
-    padlen = (-len(payload)) % BLK
-    padded = payload + b"\0" * padlen
-    nblocks = len(padded) // BLK
-    for bi in range(nblocks):
-        raw = padded[bi * BLK:(bi + 1) * BLK]
-        gz = zlib.compress(raw, 6, wbits=31)
-        if len(gz) < len(raw): data_blocks.append(gz); block_meta.append((len(raw), len(gz), 1))
-        else: data_blocks.append(raw); block_meta.append((len(raw), len(raw), 0))
-    flags_lm = 1 if (level == 0 and (tx, tz) == (-12, 0)) else 0
-    entries.append((level, tx, tz, partCount, flags_lm, first_block, nblocks, len(payload), baseBlocks))
-    first_block += nblocks
 
-dir_buf = bytearray(struct.pack("<I", len(entries)))
-for level, tx, tz, partCount, fl, fb, nb, pb, bb in entries:
-    dir_buf += struct.pack("<BxhhHHIIII6x", level, tx, tz, partCount, fl, fb, nb, pb, bb)
-table_buf = bytearray()
-for rawLen, storedLen, codec in block_meta:
-    table_buf += struct.pack("<IIBB2x", rawLen, storedLen, codec, 0)
+def pack_hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
-dir_off = PAGE
-table_off = dir_off + len(dir_buf); table_off += (-table_off) % 16
-data_start = table_off + len(table_buf); data_start += (-data_start) % PAGE
-blocks_end = data_start + sum(m[1] for m in block_meta)
-atlas_off = blocks_end + (-blocks_end) % PAGE
-atlas_stored_len = len(atlas_stored)
-file_bytes = atlas_off + atlas_stored_len
-header = struct.pack("<8sIIIIIIIIQQII", b"LQM1\0\0\0\0", 1, PAGE, BLK, len(entries), dir_off, len(dir_buf), table_off, len(table_buf), data_start, file_bytes, 960, 0)
-header += struct.pack("<QQQB7x", atlas_off, atlas_stored_len, len(atlas_raw), 1)
-header = header.ljust(PAGE, b"\0")
-with open(OUT, "wb") as f:
-    f.write(header); f.write(dir_buf)
-    f.write(b"\0" * (table_off - (dir_off + len(dir_buf))))
-    f.write(table_buf)
-    f.write(b"\0" * (data_start - (table_off + len(table_buf))))
-    pos = data_start
-    for b in data_blocks:
-        f.write(b)
-    pos = data_start + sum(m[1] for m in block_meta)
-    f.write(b"\0" * (atlas_off - pos))
-    f.write(atlas_stored)
-raw_total = sum(m[0] for m in block_meta) + len(atlas_raw); comp_total = sum(m[1] for m in block_meta) + atlas_stored_len
-print("ground verts max %d mean %d" % (max(GROUND_STATS), sum(GROUND_STATS) // len(GROUND_STATS)))
-print(f"party walls {PARTY_STATS[1]}/{PARTY_STATS[0]} edges ({100.0*PARTY_STATS[1]/max(1,PARTY_STATS[0]):.1f}%)")
-print(f"PACK {OUT} {file_bytes/1e6:.2f} MB entries={len(entries)} (L0=156 L1..={len(entries)-156}) blocks={len(block_meta)} raw {raw_total/1e6:.2f}MB stored {comp_total/1e6:.2f}MB (atlas raw {len(atlas_raw)/1e6:.2f}MB stored {atlas_stored_len/1e6:.2f}MB) build {time.time()-t0:.1f}s")
+
+def main():
+    t0 = time.time()
+    CACHE.mkdir(exist_ok=True)
+    source = Path(SRC)
+    all_dirs = sorted(p.name for p in source.iterdir() if p.is_dir())
+    only = os.environ.get("LQM_ONLY")
+    dirs = [td for td in all_dirs if not only or td in only.split(",")]
+    if not dirs:
+        raise ValueError("No matching tiles")
+    # Layer filenames include the upstream content hash. Also track local edits.
+    inputs = {}
+    for td in all_dirs:
+        inputs[td] = {}
+        with os.scandir(source / td) as files:
+            for f in files:
+                if f.name.endswith(".json.gz"):
+                    info = f.stat()
+                    inputs[td][f.name] = (info.st_size, info.st_mtime_ns)
+
+    def layers(names, selected):
+        return [(td, name, value) for td in selected for name, value in sorted(inputs[td].items())
+                if name.split("-")[0] in names]
+
+    version = [sys.version, np.__version__, earcut.__version__, zlib.ZLIB_RUNTIME_VERSION]
+    texture_code = Path(TX.__file__).read_text(encoding="utf8")
+    atlas_key = digest([version, texture_code, inspect.getsource(build_horizon), layers({"elevation"}, dirs)])
+    code = Path(__file__).read_text(encoding="utf8")
+    output = Path(OUT).resolve()
+    stamp = CACHE / ("output-" + digest(str(output)))
+    signature = digest([version, code, texture_code, inputs, dirs, SENSITIVE_POLYS, sorted(LANDMARK_REPLACED)])
+    previous = load_cache(stamp)
+    if previous and previous[0][0] == signature and output.is_file():
+        if pack_hash(output) == previous[0][1]:
+            print(f"PACK {OUT} up to date ({len(dirs)} tiles) in {time.time()-t0:.2f}s")
+            return
+    # Output and cache bookkeeping do not change any tile geometry.
+    geometry = code.split("CACHE = Path(", 1)[0] + inspect.getsource(bake_tile)
+    bridge_key = digest([version, geometry, layers({"mobility", "edge", "surface"}, all_dirs)])
+    with ThreadPoolExecutor(2) as pool:
+        atlas = pool.submit(build_textures, dirs, atlas_key)
+        sites, heights = bridge_data(all_dirs, bridge_key)
+        (atlas_size, meta), atlas_stored = atlas.result()
+    shared = digest([version, geometry, texture_code, meta, sites, heights, SENSITIVE_POLYS, sorted(LANDMARK_REPLACED)])
+    jobs = [(td, CACHE / ("tile-" + digest([shared, td, inputs[td]]))) for td in dirs]
+    missing = [job for job in jobs if not job[1].exists()]
+    workers = min(len(missing), int(os.environ.get("LQM_WORKERS", min(12, os.cpu_count() or 1))))
+    print(f"cache {len(jobs)-len(missing)}/{len(jobs)}, workers {workers}, setup {time.time()-t0:.2f}s", flush=True)
+    init_worker(meta, sites, heights)
+    if workers > 1:
+        with ProcessPoolExecutor(workers, initializer=init_worker, initargs=(meta, sites, heights)) as pool:
+            for i, _ in enumerate(pool.map(bake_tile, missing), 1):
+                if i % 20 == 0:
+                    print(f"baked {i}/{len(missing)} in {time.time()-t0:.1f}s", flush=True)
+    else:
+        for job in missing:
+            bake_tile(job)
+
+    entries, data_blocks, block_meta = [], [], []
+    total_party = [0, 0]
+    ground_stats = []
+    panorama = zlib.compressobj(4, wbits=31)
+    overview = bytearray()
+    for td, path in jobs:
+        result = load_cache(path)
+        if result is None:
+            bake_tile((td, path))
+            result = load_cache(path)
+        (pc, bb, size, sizes, party, ground), data = result
+        tx, tz = map(int, td.split("_"))
+        total_party = [a+b for a,b in zip(total_party, party)]
+        ground_stats.extend(ground)
+        entries.append((0, tx, tz, pc, int((tx,tz)==(-12,0)), len(block_meta), len(sizes), size, bb))
+        block_meta.extend((BLK, length, int(length < BLK)) for length in sizes)
+        split = sum(sizes)
+        data_blocks.append(data[:split])
+        overview.extend(panorama.compress(data[split:]))
+    overview.extend(panorama.flush())
+    print(f"overview {len(overview)/1e6:.2f} MB")
+
+    dir_buf = bytearray(struct.pack("<I", len(entries)))
+    for level, tx, tz, partCount, fl, fb, nb, pb, bb in entries:
+        dir_buf += struct.pack("<BxhhHHIIII6x", level, tx, tz, partCount, fl, fb, nb, pb, bb)
+    table_buf = bytearray()
+    for rawLen, storedLen, codec in block_meta:
+        table_buf += struct.pack("<IIBB2x", rawLen, storedLen, codec, 0)
+
+    dir_off = PAGE
+    table_off = dir_off + len(dir_buf); table_off += (-table_off) % 16
+    data_start = table_off + len(table_buf); data_start += (-data_start) % PAGE
+    blocks_end = data_start + sum(m[1] for m in block_meta)
+    atlas_off = blocks_end + (-blocks_end) % PAGE
+    atlas_stored_len = len(atlas_stored)
+    overview_off = atlas_off + atlas_stored_len
+    file_bytes = overview_off + len(overview)
+    header = struct.pack("<8sIIIIIIIIQQII", b"LQM1\0\0\0\0", 1, PAGE, BLK, len(entries), dir_off, len(dir_buf), table_off, len(table_buf), data_start, file_bytes, 960, 0)
+    header += struct.pack("<QQQB7x", atlas_off, atlas_stored_len, atlas_size, 1)
+    header += struct.pack("<QQ", overview_off, len(overview))
+    header = header.ljust(PAGE, b"\0")
+    with atomic_output(Path(OUT)) as f:
+        f.write(header); f.write(dir_buf)
+        f.write(b"\0" * (table_off - (dir_off + len(dir_buf))))
+        f.write(table_buf)
+        f.write(b"\0" * (data_start - (table_off + len(table_buf))))
+        pos = data_start
+        for b in data_blocks:
+            f.write(b)
+        pos = data_start + sum(m[1] for m in block_meta)
+        f.write(b"\0" * (atlas_off - pos))
+        f.write(atlas_stored)
+        f.write(overview)
+    save_cache(stamp, [signature, pack_hash(output)], b"")
+    raw_total = sum(m[0] for m in block_meta) + atlas_size
+    comp_total = sum(m[1] for m in block_meta) + atlas_stored_len + len(overview)
+    if ground_stats:
+        print("ground verts max %d mean %d" % (max(ground_stats), sum(ground_stats) // len(ground_stats)))
+    print(f"party walls {total_party[1]}/{total_party[0]} edges ({100.0*total_party[1]/max(1,total_party[0]):.1f}%)")
+    print(f"PACK {OUT} {file_bytes/1e6:.2f} MB entries={len(entries)} (L0={len(entries)}) blocks={len(block_meta)} raw {raw_total/1e6:.2f}MB stored {comp_total/1e6:.2f}MB (atlas raw {atlas_size/1e6:.2f}MB stored {atlas_stored_len/1e6:.2f}MB) build {time.time()-t0:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

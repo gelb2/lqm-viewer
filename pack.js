@@ -6,31 +6,32 @@ export const BLK = 65536, YMAX = 1024, TILE = 960, MARGIN = 160;
 
 let statsListener = null;
 export function setStatsListener(fn) { statsListener = fn; }
-const origFetch = globalThis.fetch.bind(globalThis);
-globalThis.fetch = async (url, init) => {
-  const res = await origFetch(url, init);
-  if (String(url) === PACK && res.status === 206) {
-    const cr = res.headers.get('Content-Range');
-    if (cr) {
-      const [a, b] = cr.replace(/^bytes /, '').split('/')[0].split('-').map(Number);
-      statsListener?.(b - a + 1);
-    }
+export const fetchRaw = globalThis.fetch.bind(globalThis);
+async function fetch(url, init) {
+  const res = await fetchRaw(url, init);
+  const range = res.headers.get('Content-Range')?.split('/')[0];
+  if (res.status !== 206 || range !== init.headers.Range.replace('=', ' ')) {
+    await res.body?.cancel();
+    throw new Error('Invalid map Range response: ' + res.status);
   }
+  const [a,b] = range.slice(6).split('-').map(Number);
+  statsListener?.(b-a+1);
   return res;
-};
-export const fetchRaw = origFetch;
+}
 
 export async function loadPackInfo() {
-  const hb = new Uint8Array(await (await fetch(PACK, { headers: { Range: 'bytes=0-4095' } })).arrayBuffer());
+  const hb = new Uint8Array(await (await fetch(PACK, { headers: { Range: 'bytes=0-98303' } })).arrayBuffer());
   const dv = new DataView(hb.buffer);
   if (new TextDecoder().decode(hb.subarray(0, 4)) !== 'LQM1') throw new Error('LQM 팩이 아닙니다');
   const header = {
     entryCount: dv.getUint32(20, true), dirOff: dv.getUint32(24, true), dirBytes: dv.getUint32(28, true),
     tableOff: dv.getUint32(32, true), tableBytes: dv.getUint32(36, true),
     dataStart: Number(dv.getBigUint64(40, true)), fileBytes: Number(dv.getBigUint64(48, true)),
+    overviewOffset: Number(dv.getBigUint64(96, true)), overviewSize: Number(dv.getBigUint64(104, true)),
     atlas: { off: Number(dv.getBigUint64(64, true)), stored: Number(dv.getBigUint64(72, true)), raw: Number(dv.getBigUint64(80, true)), codec: dv.getUint8(88) },
   };
-  const meta = new Uint8Array(await (await fetch(PACK, { headers: { Range: `bytes=${header.dirOff}-${header.tableOff + header.tableBytes - 1}` } })).arrayBuffer());
+  const end = header.tableOff + header.tableBytes;
+  const meta = end <= hb.length ? hb.slice(header.dirOff, end) : new Uint8Array(await (await fetch(PACK, { headers: { Range: `bytes=${header.dirOff}-${header.tableOff + header.tableBytes - 1}` } })).arrayBuffer());
   const mdv = new DataView(meta.buffer);
   const count = mdv.getUint32(0, true);
   const dir = new Map(), leaves = [];
@@ -59,6 +60,37 @@ export async function loadPackInfo() {
 }
 
 // Facade texture atlas: two RGBA8 sRGB texture arrays (walls + roofs) with full mip chains.
+// One contiguous gzip member for the entire city. Older packs leave the header fields zero.
+export async function loadOverview({ header, leaves }) {
+  const { overviewOffset: start, overviewSize: size } = header;
+  if (!size) return null;
+  const response = await fetch(PACK, { headers: { Range: `bytes=${start}-${start + size - 1}` } });
+  if (response.status !== 206) throw new Error('Overview Range unavailable');
+  const stream = response.body.pipeThrough(new DecompressionStream('gzip'));
+  const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+  const view = new DataView(raw.buffer);
+  let cursor = 0;
+  function read() {
+    const value = view.getUint32(cursor, true);
+    cursor += 4;
+    return value;
+  }
+  const tiles = leaves.map(entry => {
+    const directorySize = read(), count = read();
+    const parts = parseParts(raw.subarray(cursor, cursor + directorySize));
+    cursor += directorySize;
+    const meshes = [];
+    for (let i = 0; i < count; i++) {
+      const kind = read(), vertices = read(), indexCount = read(), length = read();
+      meshes.push({ kind, count: vertices, indexCount, bytes: raw.subarray(cursor, cursor + length) });
+      cursor += Math.ceil(length / 4) * 4;
+    }
+    return { entry, parts, meshes };
+  });
+  if (cursor !== raw.length) throw new Error('Invalid overview length');
+  return tiles;
+}
+
 export async function loadAtlas(header) {
   const a = header.atlas;
   const buf = new Uint8Array(await (await fetch(PACK, { headers: { Range: `bytes=${a.off}-${a.off + a.stored - 1}` } })).arrayBuffer());
@@ -155,14 +187,14 @@ export function makeBlockReader(header, table) {
   }
   // Fetch many parts of one tile; missing blocks from all parts are merged into contiguous Range runs.
   async function fetchParts(e, parts) {
-    const need = [];
+    const missing = new Set();
     for (const p of parts) {
       if (!p) continue;
       const b0 = e.firstBlock + Math.floor(p.byteOffset / BLK);
       const b1 = e.firstBlock + Math.floor((p.byteOffset + p.byteLength - 1) / BLK);
-      for (let k = b0; k <= b1; k++) if (!blockCache.has(k)) need.push(k);
+      for (let k = b0; k <= b1; k++) if (!blockCache.has(k)) missing.add(k);
     }
-    need.sort((a, b) => a - b);
+    const need = [...missing].sort((a, b) => a - b);
     for (let i = 0; i < need.length;) {
       let j = i;
       while (j + 1 < need.length && need[j + 1] === need[j] + 1) j++;
