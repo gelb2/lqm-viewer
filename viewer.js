@@ -53,14 +53,14 @@ function sweep(s) {
       const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
       const raw = new Uint8Array(await new Response(stream).arrayBuffer());
       const dv = new DataView(raw.buffer, raw.byteOffset);
-      if (new TextDecoder().decode(raw.subarray(0, 4)) === 'LQB2') {
+      if (new TextDecoder().decode(raw.subarray(0, 4)) === 'LQB3') {
         const nv = dv.getUint32(4, true), ni = dv.getUint32(8, true);
         const wvn = dv.getUint32(12, true), win = dv.getUint32(16, true);
         let off = 20;
-        const vertices = raw.subarray(off, off + nv * 24); off += nv * 24;
-        const indices = raw.subarray(off, off + ni * 2); off += ni * 2;
+        const vertices = raw.subarray(off, off + nv * 28); off += nv * 28;
+        const indices = raw.subarray(off, off + ni * 4); off += ni * 4;
         const waterVertices = raw.subarray(off, off + wvn * 12); off += wvn * 12;
-        const waterIndices = raw.subarray(off, off + win * 2);
+        const waterIndices = raw.subarray(off, off + win * 4);
         basemap = R.buildBasemap({ vertexCount: nv, indexCount: ni, vertices, indices, waterVertexCount: wvn, waterIndexCount: win, waterVertices, waterIndices });
         basemapUbo = R.makeUbo({ originX: 0, originZ: 0 }, 1);
         if (basemapUbo.data) { basemapUbo.data[6] = 1; basemapUbo.setAlpha(1); }

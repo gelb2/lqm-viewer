@@ -196,6 +196,37 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let forest = mix(vec3<f32>(0.024, 0.044, 0.018), vec3<f32>(0.066, 0.100, 0.035), smoothstep(0.28, 0.78, cn)) * (0.8 + 0.4 * nz);
   return finish(shade(mix(built, forest, wood), n), i.wpos, i.pos.xy);
 }`;
+// Basemap terrain: world-space underlay with real far-field data. Vertex cover = (forest, urban, green) weights
+// baked from OSM land cover, so the same lowland/woodland shading follows real town, field and forest patches.
+const WGSL_BASEMAP = WGSL_GLOBAL + `
+struct VO { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) cov: vec3<f32>, @location(3) h: f32 };
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) cov: vec4<f32>) -> VO {
+  var o: VO;
+  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.nrm = nrm; o.cov = cov.xyz; o.h = p.y;
+  return o;
+}
+@fragment fn fs(i: VO) -> @location(0) vec4<f32> {
+  let n = normalize(i.nrm);
+  let nz = vnoise(i.wpos.xz * 0.06) * 0.6 + vnoise(i.wpos.xz * 0.25) * 0.4;
+  let cov = clamp(i.cov, vec3<f32>(0.0), vec3<f32>(1.0));
+  // procedural lowland patchwork (outside / under the OSM-covered area)
+  let carpet = vnoise(i.wpos.xz * 0.011) * 0.6 + vnoise(i.wpos.xz * 0.037 + vec2<f32>(7.0, 3.0)) * 0.4;
+  var built = mix(vec3<f32>(0.07, 0.08, 0.065), vec3<f32>(0.14, 0.135, 0.12), carpet) * (0.82 + 0.36 * nz);
+  // mapped fields/parks and built-up blocks
+  let blocks = vnoise(i.wpos.xz * 0.11 + vec2<f32>(3.0, 11.0)) * 0.55 + vnoise(i.wpos.xz * 0.37) * 0.45;
+  let urban = mix(vec3<f32>(0.12, 0.115, 0.108), vec3<f32>(0.205, 0.19, 0.17), blocks) * (0.8 + 0.4 * nz);
+  let green = mix(vec3<f32>(0.052, 0.072, 0.036), vec3<f32>(0.118, 0.118, 0.064), vnoise(i.wpos.xz * 0.019) * 0.55 + blocks * 0.45) * (0.82 + 0.36 * nz);
+  built = mix(built, green, cov.z);
+  built = mix(built, urban, cov.y);
+  // woodland: high ground / steep slopes first, then low hills, then mapped forests override
+  var wood = clamp(smoothstep(62.0, 105.0, i.h + nz * 20.0) + smoothstep(0.93, 0.80, n.y), 0.0, 1.0);
+  wood = clamp(wood + smoothstep(0.45, 0.75, vnoise(i.wpos.xz * 0.02 + vec2<f32>(31.0, 17.0))) * smoothstep(18.0, 55.0, i.h + nz * 8.0) * 0.7, 0.0, 1.0);
+  wood = clamp(max(wood * (1.0 - 0.5 * cov.y), cov.x * 1.2), 0.0, 1.0);
+  let q = vec2<f32>(i.wpos.x * 0.8 - i.wpos.z * 0.6, i.wpos.x * 0.6 + i.wpos.z * 0.8);
+  let cn = vnoise(q * 0.13) * 0.5 + vnoise(q * 0.37 + vec2<f32>(17.0, 3.0)) * 0.35 + vnoise(q * 0.9) * 0.15;
+  let forest = mix(vec3<f32>(0.024, 0.044, 0.018), vec3<f32>(0.066, 0.100, 0.035), smoothstep(0.28, 0.78, cn)) * (0.8 + 0.4 * nz);
+  return finish(shade(mix(built, forest, wood), n), i.wpos, i.pos.xy);
+}`;
 // Trees: one mesh per shape, near and far detail drawn by separate pipelines; each keeps only the instances on its
 // side of TREE_NEAR. w = (shape * 16 + tint) * 256 + height in decimetres. Crowns use wrap lighting and darken
 // towards their underside, with leaf clumps from noise.
@@ -384,8 +415,8 @@ async function makeWGPU(device, stage, atlas) {
   // of small height differences between the coarse mesh and the fine tile terrain
   const pBasemap = device.createRenderPipeline({
     layout,
-    vertex: { module: device.createShaderModule({ code: WGSL_TERRAIN }), entryPoint: 'vs', buffers: [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }] },
-    fragment: { module: device.createShaderModule({ code: WGSL_TERRAIN }), entryPoint: 'fs', targets: [{ format: fmt }] },
+    vertex: { module: device.createShaderModule({ code: WGSL_BASEMAP }), entryPoint: 'vs', buffers: [{ arrayStride: 28, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'unorm8x4' }] }] },
+    fragment: { module: device.createShaderModule({ code: WGSL_BASEMAP }), entryPoint: 'fs', targets: [{ format: fmt }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
     multisample: { count: 4 },
@@ -504,10 +535,10 @@ async function makeWGPU(device, stage, atlas) {
       let tris = 0; PROP_STATS.tris = PROP_STATS.acc; PROP_STATS.acc = 0;
       if (basemap && basemapUbo) {
         pass.setPipeline(pBasemap); pass.setBindGroup(1, basemapUbo.bg);
-        pass.setVertexBuffer(0, basemap.vb); pass.setIndexBuffer(basemap.ib, 'uint16');
+        pass.setVertexBuffer(0, basemap.vb); pass.setIndexBuffer(basemap.ib, 'uint32');
         pass.drawIndexed(basemap.indexCount); tris += basemap.indexCount / 3;
         if (basemap.waterIndexCount) {
-          pass.setPipeline(pBasemapWater); pass.setVertexBuffer(0, basemap.waterVB); pass.setIndexBuffer(basemap.waterIB, 'uint16');
+          pass.setPipeline(pBasemapWater); pass.setVertexBuffer(0, basemap.waterVB); pass.setIndexBuffer(basemap.waterIB, 'uint32');
           pass.drawIndexed(basemap.waterIndexCount); tris += basemap.waterIndexCount / 3;
         }
       }
@@ -743,6 +774,33 @@ void main() {
   vec3 alb = srgb2lin(vec3(0.42, 0.50, 0.44));
   oC = finish(waterRad(alb, vW.xz, vRel, fw, uSun.w), vW, gl_FragCoord.xy);
 }`;
+const GL_BT_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec4 aCov;
+uniform mat4 uVP;
+out vec3 vW; out vec3 vN; out vec3 vCov; out float vH;
+void main() { vW = aPos; vN = aNrm; vCov = aCov.xyz; vH = aPos.y; gl_Position = uVP * vec4(aPos, 1.0); }`;
+const GL_BT_FS = GLS_PRE + `
+in vec3 vW; in vec3 vN; in vec3 vCov; in float vH; out vec4 oC;
+void main() {
+  vec3 n = normalize(vN);
+  float nz = vnoise(vW.xz * 0.06) * 0.6 + vnoise(vW.xz * 0.25) * 0.4;
+  vec3 cov = clamp(vCov, vec3(0.0), vec3(1.0));
+  float carpet = vnoise(vW.xz * 0.011) * 0.6 + vnoise(vW.xz * 0.037 + vec2(7.0, 3.0)) * 0.4;
+  vec3 built = mix(vec3(0.07, 0.08, 0.065), vec3(0.14, 0.135, 0.12), carpet) * (0.82 + 0.36 * nz);
+  float blocks = vnoise(vW.xz * 0.11 + vec2(3.0, 11.0)) * 0.55 + vnoise(vW.xz * 0.37) * 0.45;
+  vec3 urban = mix(vec3(0.12, 0.115, 0.108), vec3(0.205, 0.19, 0.17), blocks) * (0.8 + 0.4 * nz);
+  vec3 green = mix(vec3(0.052, 0.072, 0.036), vec3(0.118, 0.118, 0.064), vnoise(vW.xz * 0.019) * 0.55 + blocks * 0.45) * (0.82 + 0.36 * nz);
+  built = mix(built, green, cov.z);
+  built = mix(built, urban, cov.y);
+  float wood = clamp(smoothstep(62.0, 105.0, vH + nz * 20.0) + smoothstep(0.93, 0.80, n.y), 0.0, 1.0);
+  wood = clamp(wood + smoothstep(0.45, 0.75, vnoise(vW.xz * 0.02 + vec2(31.0, 17.0))) * smoothstep(18.0, 55.0, vH + nz * 8.0) * 0.7, 0.0, 1.0);
+  wood = clamp(max(wood * (1.0 - 0.5 * cov.y), cov.x * 1.2), 0.0, 1.0);
+  vec2 q = vec2(vW.x * 0.8 - vW.z * 0.6, vW.x * 0.6 + vW.z * 0.8);
+  float cn = vnoise(q * 0.13) * 0.5 + vnoise(q * 0.37 + vec2(17.0, 3.0)) * 0.35 + vnoise(q * 0.9) * 0.15;
+  vec3 forest = mix(vec3(0.024, 0.044, 0.018), vec3(0.066, 0.100, 0.035), smoothstep(0.28, 0.78, cn)) * (0.8 + 0.4 * nz);
+  oC = finish(shade(mix(built, forest, wood), n), vW, gl_FragCoord.xy);
+}`;
 
 function makeWGL(stage, atlas) {
   const canvas = document.createElement('canvas');
@@ -757,7 +815,7 @@ function makeWGL(stage, atlas) {
     for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name] = gl.getUniformLocation(p, info.name); }
     return { p, u };
   }
-  const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTRN = prog(GL_PROP_VS(true, true), GL_PROP_FS(true)), PTRF = prog(GL_PROP_VS(true, false), GL_PROP_FS(true)), PP = prog(GL_PROP_VS(false), GL_PROP_FS(false)), PBG = prog(GL_BG_VS, GL_BG_FS), PBW = prog(GL_BW_VS, GL_BW_FS), PLM = prog(GL_LM_VS, GL_LM_FS);
+  const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTRN = prog(GL_PROP_VS(true, true), GL_PROP_FS(true)), PTRF = prog(GL_PROP_VS(true, false), GL_PROP_FS(true)), PP = prog(GL_PROP_VS(false), GL_PROP_FS(false)), PBG = prog(GL_BG_VS, GL_BG_FS), PBW = prog(GL_BW_VS, GL_BW_FS), PBT = prog(GL_BT_VS, GL_BT_FS), PLM = prog(GL_LM_VS, GL_LM_FS);
   function texArray(arr, size, layers, levels) {
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
@@ -867,8 +925,9 @@ function makeWGL(stage, atlas) {
     buildBasemap(bytes) {
       const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
       const vb = buf(gl.ARRAY_BUFFER, bytes.vertices), ib = buf(gl.ELEMENT_ARRAY_BUFFER, bytes.indices);
-      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
+      gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 28, 24);
       gl.bindVertexArray(null); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
       let waterVao = null, waterVB = null, waterIB = null;
       if (bytes.waterVertexCount) {
@@ -925,12 +984,12 @@ function makeWGL(stage, atlas) {
       let tris = 0; PROP_STATS.tris = PROP_STATS.acc; PROP_STATS.acc = 0;
       if (st.basemap) {
         gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
-        setGlobals(PT, vp, eye, now); gl.uniform4f(PT.u.uMisc, 0, 0, 1, 0);
-        gl.bindVertexArray(st.basemap.vao); gl.drawElements(gl.TRIANGLES, st.basemap.indexCount, gl.UNSIGNED_SHORT, 0);
+        setGlobals(PBT, vp, eye, now);
+        gl.bindVertexArray(st.basemap.vao); gl.drawElements(gl.TRIANGLES, st.basemap.indexCount, gl.UNSIGNED_INT, 0);
         tris += st.basemap.indexCount / 3;
         if (st.basemap.waterIndexCount) {
           setGlobals(PBW, vp, eye, now);
-          gl.bindVertexArray(st.basemap.waterVao); gl.drawElements(gl.TRIANGLES, st.basemap.waterIndexCount, gl.UNSIGNED_SHORT, 0);
+          gl.bindVertexArray(st.basemap.waterVao); gl.drawElements(gl.TRIANGLES, st.basemap.waterIndexCount, gl.UNSIGNED_INT, 0);
           tris += st.basemap.waterIndexCount / 3;
         }
         gl.bindVertexArray(null);
