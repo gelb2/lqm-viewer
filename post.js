@@ -10,10 +10,12 @@
 // The pass reads the camera from a small uniform block of its own (view-projection, eye, view basis), so it does not
 // depend on the world shaders' bindings.
 
-import { LIGHT, toneMap } from './shading.js';
+import { toneMap, lightAt, START } from './shading.js';
 
 export const SKY_DIST = 60000.0;
-const HALO = toneMap(LIGHT.halo.map(x => x * 1.6)).map(x => x * LIGHT.glare);   // display colour of the glare
+// display colour of the glare under a light (the moon's a quarter of the sun's, none once it has set)
+const haloOf = L => toneMap(L.halo.map(x => x * 1.6), L.exposure).map(x => x * L.glare);
+const FALLBACK = lightAt(START.dawn);
 const KERNEL = (() => {
   // twelve directions in the upper hemisphere, denser near the surface, lengths 0.2..1
   const out = []; let s = 7;
@@ -28,7 +30,7 @@ const f3 = a => a.map(x => x.toFixed(5)).join(', ');
 
 // ---------------------------------------------------------------- WGSL
 const WGSL_COMMON = `
-struct P { vp: mat4x4<f32>, cam: vec4<f32>, f: vec4<f32>, r: vec4<f32>, u: vec4<f32>, sun: vec4<f32>, px: vec4<f32> };
+struct P { vp: mat4x4<f32>, cam: vec4<f32>, f: vec4<f32>, r: vec4<f32>, u: vec4<f32>, sun: vec4<f32>, px: vec4<f32>, glare: vec4<f32> };
 @group(0) @binding(0) var<uniform> U: P;
 @group(0) @binding(1) var scene: texture_2d<f32>;
 @group(0) @binding(2) var aoTex: texture_2d<f32>;
@@ -105,7 +107,7 @@ fn lum(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); 
     vis = vis / 8.0;
     let r = length((uv - U.sun.xy) * vec2<f32>(U.px.z / U.px.w, 1.0));
     let g = vis * (exp(-r * 9.0) * 0.30 + exp(-r * 60.0) * 0.55 + exp(-r * 400.0) * 0.6);
-    c = c + vec3<f32>(${f3(HALO)}) * g * (1.0 - c * 0.6);
+    c = c + U.glare.rgb * g * (1.0 - c * 0.6);
   }
   // grade: a touch more colour in the mid-tones, slightly deeper darks, warm highlights and cool shadows
   let l = lum(c);
@@ -129,12 +131,13 @@ function uniforms(st, w, h, out) {
   out.set([f[0], f[1], f[2], 0], 20);
   out.set([r[0] * th * asp, r[1] * th * asp, r[2] * th * asp, 0], 24);
   out.set([u[0] * th, u[1] * th, u[2] * th, 0], 28);
-  const s = LIGHT.sunDir, S = [eye[0] + s[0] * 1e4, eye[1] + s[1] * 1e4, eye[2] + s[2] * 1e4];
+  const L = st.light ?? FALLBACK, s = L.sunDir, S = [eye[0] + s[0] * 1e4, eye[1] + s[1] * 1e4, eye[2] + s[2] * 1e4];
   const cx = vp[0] * S[0] + vp[4] * S[1] + vp[8] * S[2] + vp[12], cy = vp[1] * S[0] + vp[5] * S[1] + vp[9] * S[2] + vp[13], cw = vp[3] * S[0] + vp[7] * S[1] + vp[11] * S[2] + vp[15];
   const sx = cx / cw * 0.5 + 0.5, sy = 0.5 - cy / cw * 0.5;
-  const on = cw > 0 && sx > -0.3 && sx < 1.3 && sy > -0.3 && sy < 1.3 ? 1 : 0;
+  const on = L.glare > 0.001 && cw > 0 && sx > -0.3 && sx < 1.3 && sy > -0.3 && sy < 1.3 ? 1 : 0;
   out.set([sx, sy, on, 0], 32);
   out.set([1 / w, 1 / h, w, h], 36);
+  out.set([...haloOf(L), 0], 40);
   return out;
 }
 const norm3 = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
@@ -156,8 +159,8 @@ export function makePostWGPU(device, fmt) {
     return device.createRenderPipeline({ layout, vertex: { module: m, entryPoint: 'vs' }, fragment: { module: m, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-list' } });
   };
   const pAO = pipe(WGSL_AO, 'rgba8unorm'), pComp = pipe(WGSL_COMPOSITE, fmt);
-  const ubuf = device.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const udata = new Float32Array(40);
+  const ubuf = device.createBuffer({ size: 176, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const udata = new Float32Array(44);
   const smp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
   let sceneTex, aoTex, bgAO, bgComp, W = 0, H = 0;
   return {
@@ -190,7 +193,7 @@ void main() { vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.
 // GL textures run bottom-up: uv.y here is 1 - the WGSL uv.y; ray() and the projection below account for it
 const GL_COMMON = `#version 300 es
 precision highp float;
-uniform mat4 uVP; uniform vec4 uCamP, uF, uR, uU, uSunP, uPx;
+uniform mat4 uVP; uniform vec4 uCamP, uF, uR, uU, uSunP, uPx, uGlare;
 uniform highp sampler2D uScene; uniform highp sampler2D uAO;
 in vec2 vUv; out vec4 oC;
 float dist(vec2 uv) { return texture(uScene, uv).a; }
@@ -249,7 +252,7 @@ void main() {
     vis /= 8.0;
     float r = length((uv - sun) * vec2(uPx.z / uPx.w, 1.0));
     float g = vis * (exp(-r * 9.0) * 0.30 + exp(-r * 60.0) * 0.55 + exp(-r * 400.0) * 0.6);
-    c += vec3(${f3(HALO)}) * g * (1.0 - c * 0.6);
+    c += uGlare.rgb * g * (1.0 - c * 0.6);
   }
   float l = lum(c);
   c = mix(vec3(l), c, 1.07);
@@ -267,7 +270,7 @@ export function makePostGL(gl, prog) {
   const vao = gl.createVertexArray();
   const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
   let W = 0, H = 0, msFbo, msColor, msDepth, rsFbo, rsTex, aoFbo, aoTex;
-  const udata = new Float32Array(40);
+  const udata = new Float32Array(44);
   const tex = (w, h, ifmt, fmt, type) => {
     // on a unit of its own: the backend keeps its own textures bound on units 0-5
     gl.activeTexture(gl.TEXTURE10); const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
@@ -280,7 +283,7 @@ export function makePostGL(gl, prog) {
     gl.useProgram(P.p);
     gl.uniformMatrix4fv(P.u.uVP, false, udata.subarray(0, 16));
     const v4 = (n, o) => { if (P.u[n]) gl.uniform4fv(P.u[n], udata.subarray(o, o + 4)); };
-    v4('uCamP', 16); v4('uF', 20); v4('uR', 24); v4('uU', 28); v4('uSunP', 32); v4('uPx', 36);
+    v4('uCamP', 16); v4('uF', 20); v4('uR', 24); v4('uU', 28); v4('uSunP', 32); v4('uPx', 36); v4('uGlare', 40);
     if (P.u.uScene) gl.uniform1i(P.u.uScene, 8); if (P.u.uAO) gl.uniform1i(P.u.uAO, 9);
   };
   return {

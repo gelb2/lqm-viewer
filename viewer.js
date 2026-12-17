@@ -8,6 +8,7 @@ import { pickBackend } from './backend.js';
 import { openLandmarks, landmarkStreamer } from './landmarks.js';
 import { loadLeafAtlas, loadTreeAtlas } from './treeatlas.js';
 import { MAP_URLS } from './mapfiles.js';
+import { mountClock } from './timeofday.js';
 
 const $ = id => document.getElementById(id);
 const stage = $('stage');
@@ -51,6 +52,7 @@ function sweep(s) {
   const reader = makeBlockReader(packInfo.header, packInfo.table);
   const area = coverage(packInfo.leaves);
   const R = await pickBackend(stage, atlas, area, treeAtlas, leafAtlas?.data);
+  const clock = mountClock(stage, () => invalidate());   // time of day and its time-lapse
   const canvas = R.canvas;
   // Always-resident coarse basemap (make_basemap.py), loaded off the critical path: state and detail tiles start
   // while it downloads/parses, then it is attached and the view redraws.
@@ -246,7 +248,7 @@ function sweep(s) {
       }
     }
     const landmarks = s.landmarks.map(l => ({ e: l.e, res: resources.get(l.resId), ubo: resources.get(l.uboId) }));
-    return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo });
+    return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo, light: clock.light });
   }
 
   // ---------------- input ----------------
@@ -455,6 +457,7 @@ function sweep(s) {
   function frame(now) {
     queued = false;
     if (document.hidden) return;
+    clock.tick(now);
     flushTwo();
     const dt = Math.min(0.05, (now - lastFrame) / 1000);
     lastFrame = now;
@@ -479,6 +482,7 @@ function sweep(s) {
     renderState(state(), now);
     if (firstFrame) { firstFrame = false; msgEl.textContent = ''; }
     updateUi();
+    if (clock.playing) invalidate();
   }
   basemapTask.then(result => { if (!result) return; basemap = result.map; basemapUbo = result.ubo; skyline = result.sky; invalidate(); });
   updateViewport();
@@ -486,6 +490,7 @@ function sweep(s) {
   invalidate();
 
   window.__v = {
+    clock,
     overviewCount: overview.size, get state() { return state(); }, get backend() { return R.kind; }, dispatch, advance, resources, packInfo, fileBytes: packInfo.header.fileBytes, dirSize: packInfo.dir.size,
     get cam() { return state().camera; }, camDist: () => camDist(state().camera), INIT,
     get tileCount() { return Object.keys(state().tiles).length; }, get landmarks() { return state().landmarks; },

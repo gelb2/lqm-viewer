@@ -3,11 +3,13 @@ import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
 import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_FADE, TREE_TINTS, SIGN_COLS } from './props.js';
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
-import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, CLEAR, LIGHT, LIT, IMPOSTOR_GAIN } from './shading.js';
-// after dark: the light a lamp head gives off and the light the street lamps leave on the roads (radiance per albedo)
-const LAMP_HEAD = (6.0 * LIGHT.lamps).toFixed(3), LIT_K = (0.6 * LIGHT.lamps).toFixed(3),
-  FLOOD = `vec3(${[1.0, 0.76, 0.48].map(x => (x * 1.4 * LIGHT.lamps).toFixed(4)).join(', ')})`,
-  STREET = [1.0, 0.80, 0.56].map(x => (x * 0.45 * LIGHT.lamps).toFixed(4));
+import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, lightAt, packLight, clearOf, dynWGSL, LIGHT_VEC4S, START } from './shading.js';
+// after dark (scaled by the clock's STREET_ON / FLOOD_ON): the light a lamp head gives off, the light the street lamps
+// leave on the roads and the floodlights on the landmarks (radiance per albedo)
+const LAMP_HEAD = '(6.0 * STREET_ON)', LIT_K = '0.6',
+  FLOOD = '(vec3(1.4, 1.064, 0.672) * FLOOD_ON)', STREET = '(vec3(0.45, 0.36, 0.252) * STREET_ON)';
+// the light when the viewer passes none: the clock's start (?time=day|dusk|night, else the morning)
+const DEFAULT_LIGHT = lightAt(START[(/[?&]time=(day|dusk|night)\b/.exec(globalThis.location?.search || '') || [0, 'dawn'])[1]]);
 const PROPS = buildPropMeshes();
 const PROP_VCOUNT = PROPS.data.length / 9;
 const f3 = (v, t) => `vec3${t}(${v.map(x => x.toFixed(4)).join(', ')})`;
@@ -135,6 +137,7 @@ struct Global {
   sun: vec4<f32>,
   fog: vec4<f32>,
   fog2: vec4<f32>,
+  L: array<vec4<f32>, ${LIGHT_VEC4S}>,
 };
 @group(0) @binding(0) var<uniform> G: Global;
 struct Tile { origin: vec4<f32>, misc: vec4<f32> };
@@ -180,7 +183,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   ditherDiscard(i.pos.xy, T.origin.w);
   let V = normalize(-i.rel);
   var rad: vec3<f32>;
-  if (kind == 2u) { rad = shade(i.fac.xyz, n)${LIT ? ' + WIN_GLOW * 0.5 * (1.0 - abs(n.y))' : ''}; }
+  if (kind == 2u) { rad = shade(i.fac.xyz, n) + WIN_GLOW * 0.5 * (1.0 - abs(n.y)); }
   else if (kind == 1u) { rad = shade(cRoof, n); }
   else { rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V); }
   return finish(rad, i.wpos, i.pos.xy);
@@ -225,7 +228,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let R = reflect(normalize(i.rel), n);
     return finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
   }
-  return finish(shade(alb, n)${LIT ? ' + alb * vec3<f32>(' + STREET.join(', ') + ') * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 2.5 && mat < 4.5)' : ''}, i.wpos, i.pos.xy);
+  return finish(shade(alb, n) + alb * ${STREET} * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 2.5 && mat < 4.5), i.wpos, i.pos.xy);
 }`;
 // Landmarks: positions relative to the chunk centre (T.origin.xyz) in units of its half-extent (T.misc.xyz), smooth
 // normals from the original models, two-sided (the originals draw both sides), a sun glint on metal and glass.
@@ -246,13 +249,13 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let V = -normalize(i.rel);
   let R = reflect(-V, n);
   let F = pow(1.0 - max(dot(n, V), 0.0), 5.0);
-  let glint = max(dot(R, SUN_DIR), 0.0);${LIT ? `
+  let glint = max(dot(R, SUN_DIR), 0.0);
   let paneUV = vec2<f32>(select(wp.x, wp.z, abs(n.x) > abs(n.z)) / 3.2, wp.y / 3.8) + vec2<f32>(0.013);
-  let paneFW = max(fwidth(paneUV), vec2<f32>(1e-4));` : ''}
+  let paneFW = max(fwidth(paneUV), vec2<f32>(1e-4));
   var rad: vec3<f32>;
   if ((fl & 12u) != 0u) {
     // window glass: a dim room behind it, the sky mirrored more as the view grazes, a sharp glint of the sun
-    rad = shade(alb, n) * 0.30 + skyRad(R) * (0.08 + 0.80 * F) + SUN_COL * 0.30 * pow(glint, 220.0);${LIT ? `
+    rad = shade(alb, n) * 0.30 + skyRad(R) * (0.08 + 0.80 * F) + SUN_COL * 0.30 * pow(glint, 220.0);
     // after dark: about half the windows lit, each its own (cells of a storey by a bay), warm or white; lamps always
     // one window per storey and bay, fixed in the world so folded and faceted skins (두산타워) keep one grid across
     // their kinks: a dark frame and spandrel round each pane, a quarter of the rooms lit, brighter towards the ceiling,
@@ -267,9 +270,9 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let slats = mix(0.72 + 0.28 * step(0.5, fract(fv * 18.0)), 0.86, far);
     let tone = select(vec3<f32>(1.0, 0.72, 0.42), vec3<f32>(0.82, 0.90, 1.0), fract(h * 41.0) < 0.5);
     let room = tone * mix((0.35 + 0.65 * smoothstep(0.18, 0.86, fv)) * pane, 0.47, far) * mix(1.0, 0.45 * slats, blind);
-    let on = step(0.75, h) * (0.35 + 0.65 * fract(h * 23.0));
+    let on = step(1.0 - 0.25 * LAMPS, h) * (0.35 + 0.65 * fract(h * 23.0));
     rad = rad * mix(1.0, 0.55, (1.0 - pane) * (1.0 - far));
-    rad = rad + select(room * on * ${LIT_K}, vec3<f32>(1.0, 0.70, 0.36) * ${LIT_K} * 1.8, (fl & 8u) != 0u) * (1.0 - F);` : ''}
+    rad = rad + select(room * on * ${LIT_K}, vec3<f32>(1.0, 0.70, 0.36) * ${LIT_K} * 1.8 * STREET_ON, (fl & 8u) != 0u) * (1.0 - F);
   } else if ((fl & 1u) != 0u) {
     // metal: the sky and the sun mirrored in the metal's own colour, less light scattered
     rad = shade(alb, n) * 0.6 + alb * (skyRad(R) * (0.35 + 0.5 * F) + SUN_COL * 0.8 * pow(glint, 64.0));
@@ -280,11 +283,11 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     // paint and stone weather: broad stains, streaks running down, each patch a shade apart
     let worn = vnoise(vec2<f32>(wp.x + wp.z, wp.y * 0.3) * 0.7) * 0.6 + vnoise(wp.xz * 0.15 + vec2<f32>(wp.y * 0.05)) * 0.4;
     rad = shade(alb * (0.90 + 0.20 * worn), n);
-  }${LIT ? `
+  }
   // after dark the landmarks are floodlit from the ground: warm on the walls, fading up their first storeys
   if ((fl & 12u) == 0u) {
     rad = rad + alb * ${FLOOD} * exp(-max(wp.y - (T.origin.y - T.misc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));
-  }` : ''}
+  }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
 const WGSL_TERRAIN = WGSL_GLOBAL + `
@@ -434,7 +437,7 @@ struct VSOut {
   else if (dth > i.info.w) { discard; }
   ${arrW('TINT', TREE_TINTS)}
   let alb = tex.rgb * 5.0 * TINT[min(u32(i.info.x), ${TREE_TINTS.length - 1}u)] * i.info.y;
-  return finish(alb * vec3<f32>(${IMPOSTOR_GAIN.map(x => x.toFixed(4)).join(', ')}), i.wpos, i.pos.xy);
+  return finish(alb * GAIN, i.wpos, i.pos.xy);
 }`;
 const WGSL_POINT = WGSL_GLOBAL + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32>, @location(3) @interpolate(flat) info: vec2<f32> };
@@ -593,7 +596,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const layout = device.createPipelineLayout({ bindGroupLayouts: [globalBGL, tileBGL] });
   const bgTileBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const bgTileBg = device.createBindGroup({ layout: tileBGL, entries: [{ binding: 0, resource: { buffer: bgTileBuf } }] });
-  const gubo = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const gubo = device.createBuffer({ size: 128 + LIGHT_VEC4S * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const bgbuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const bgdata = new Float32Array(16);
   const gbg = device.createBindGroup({ layout: globalBGL, entries: [
@@ -605,8 +608,8 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     { binding: 11, resource: treeView }, { binding: 12, resource: treeSamp },
   ] });
   const mk = (code, vbl) => device.createRenderPipeline({
-    layout, vertex: { module: device.createShaderModule({ code }), entryPoint: 'vs', buffers: vbl },
-    fragment: { module: device.createShaderModule({ code }), entryPoint: 'fs', targets: [{ format: sfmt }] },
+    layout, vertex: { module: device.createShaderModule({ code: dynWGSL(code) }), entryPoint: 'vs', buffers: vbl },
+    fragment: { module: device.createShaderModule({ code: dynWGSL(code) }), entryPoint: 'fs', targets: [{ format: sfmt }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' }, multisample: { count: 4 },
   });
@@ -619,8 +622,8 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const pTreeImpostor = hasImpostors ? mk(wgslTreeImpostor(treeAtlas), [{ arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }]) : null;
   const pBg = device.createRenderPipeline({
     layout,
-    vertex: { module: device.createShaderModule({ code: WGSL_BG }), entryPoint: 'vs' },
-    fragment: { module: device.createShaderModule({ code: WGSL_BG }), entryPoint: 'fs', targets: [{ format: sfmt }] },
+    vertex: { module: device.createShaderModule({ code: dynWGSL(WGSL_BG) }), entryPoint: 'vs' },
+    fragment: { module: device.createShaderModule({ code: dynWGSL(WGSL_BG) }), entryPoint: 'fs', targets: [{ format: sfmt }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
     multisample: { count: 4 },
@@ -629,8 +632,8 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   // of small height differences between the coarse mesh and the fine tile terrain
   const terrainPipeline = writeDepth => device.createRenderPipeline({
     layout,
-    vertex: { module: device.createShaderModule({ code: WGSL_BASEMAP }), entryPoint: 'vs', buffers: [{ arrayStride: 28, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'unorm8x4' }] }] },
-    fragment: { module: device.createShaderModule({ code: WGSL_BASEMAP }), entryPoint: 'fs', targets: [{ format: sfmt }] },
+    vertex: { module: device.createShaderModule({ code: dynWGSL(WGSL_BASEMAP) }), entryPoint: 'vs', buffers: [{ arrayStride: 28, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'unorm8x4' }] }] },
+    fragment: { module: device.createShaderModule({ code: dynWGSL(WGSL_BASEMAP) }), entryPoint: 'fs', targets: [{ format: sfmt }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: writeDepth, depthCompare: writeDepth ? 'less' : 'always' },
     multisample: { count: 4 },
@@ -639,8 +642,8 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const pOuterTerrain = terrainPipeline(true);
   const pBasemapWater = device.createRenderPipeline({
     layout,
-    vertex: { module: device.createShaderModule({ code: WGSL_BASEWATER }), entryPoint: 'vs', buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }] },
-    fragment: { module: device.createShaderModule({ code: WGSL_BASEWATER }), entryPoint: 'fs', targets: [{ format: sfmt }] },
+    vertex: { module: device.createShaderModule({ code: dynWGSL(WGSL_BASEWATER) }), entryPoint: 'vs', buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }] },
+    fragment: { module: device.createShaderModule({ code: dynWGSL(WGSL_BASEWATER) }), entryPoint: 'fs', targets: [{ format: sfmt }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
     multisample: { count: 4 },
@@ -653,7 +656,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     return b;
   };
   const propVB = wbuf(PROPS.data, GPUBufferUsage.VERTEX);
-  const gdata = new Float32Array(32);
+  const gdata = new Float32Array(32 + LIGHT_VEC4S * 4);
   let msaaTex, depthTex, msaaView, depthView;
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(1600000 / Math.max(1, canvas.clientWidth * canvas.clientHeight)));
@@ -729,8 +732,9 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     buildPoints(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, false); const vb = wbuf(inst, GPUBufferUsage.VERTEX); return { type: 'point', vb, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { vb.destroy(); } }; },
     render(st) {
       const { eye, target, vp, now, tiles, landmarks, basemap, basemapUbo } = st;
+      const light = st.light ?? DEFAULT_LIGHT, clear = clearOf(light);
       gdata.set(vp, 0); gdata.set([eye[0], eye[1], eye[2], 1], 16); gdata.set([-0.52, 0.78, 0.34, now * 0.001], 20);
-      gdata.set([0.043, 0.055, 0.075, 4800], 24); gdata.set(area.transform, 28);
+      gdata.set([0.043, 0.055, 0.075, 4800], 24); gdata.set(area.transform, 28); packLight(light, gdata.subarray(32));
       device.queue.writeBuffer(gubo, 0, gdata);
       {
         const fwd = v3.norm(v3.sub(target, eye));
@@ -744,7 +748,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
       const swap = ctx.getCurrentTexture().createView();
       const enc = device.createCommandEncoder();
       const pass = enc.beginRenderPass({
-        colorAttachments: [{ view: msaaView, resolveTarget: post ? post.target : swap, clearValue: { r: CLEAR[0], g: CLEAR[1], b: CLEAR[2], a: post ? SKY_DIST : 1 }, loadOp: 'clear', storeOp: 'discard' }],
+        colorAttachments: [{ view: msaaView, resolveTarget: post ? post.target : swap, clearValue: { r: clear[0], g: clear[1], b: clear[2], a: post ? SKY_DIST : 1 }, loadOp: 'clear', storeOp: 'discard' }],
         depthStencilAttachment: { view: depthView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
       });
       pass.setBindGroup(0, gbg);
@@ -841,7 +845,7 @@ void main() {
   if (dth > uOrigin.w) discard;
   vec3 V = normalize(-vRel);
   vec3 rad;
-  if (kind == 2u) rad = shade(vFac.xyz, n)${LIT ? ' + WIN_GLOW * 0.5 * (1.0 - abs(n.y))' : ''};
+  if (kind == 2u) rad = shade(vFac.xyz, n) + WIN_GLOW * 0.5 * (1.0 - abs(n.y));
   else if (kind == 1u) rad = shade(cRoof, n);
   else rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V);
   oC = finish(rad, vW, gl_FragCoord.xy);
@@ -881,7 +885,7 @@ void main() {
     vec3 R = reflect(normalize(vRel), n);
     oC = finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), vW, gl_FragCoord.xy); return;
   }
-  oC = finish(shade(alb, n)${LIT ? ' + alb * vec3(' + STREET.join(', ') + ') * ((mat > 2.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0)' : ''}, vW, gl_FragCoord.xy);
+  oC = finish(shade(alb, n) + alb * ${STREET} * ((mat > 2.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0), vW, gl_FragCoord.xy);
 }`;
 const GL_T_VS = `#version 300 es
 precision highp float;
@@ -1002,12 +1006,12 @@ void main() {
   vec3 V = -normalize(vRel);
   vec3 R = reflect(-V, n);
   float F = pow(1.0 - max(dot(n, V), 0.0), 5.0);
-  float glint = max(dot(R, SUN_DIR), 0.0);${LIT ? `
+  float glint = max(dot(R, SUN_DIR), 0.0);
   vec2 paneUV = vec2(abs(n.x) > abs(n.z) ? wp.z : wp.x, wp.y) / vec2(3.2, 3.8) + vec2(0.013);
-  vec2 paneFW = max(fwidth(paneUV), vec2(1e-4));` : ''}
+  vec2 paneFW = max(fwidth(paneUV), vec2(1e-4));
   vec3 rad;
   if ((fl & 12u) != 0u) {
-    rad = shade(alb, n) * 0.30 + skyRad(R) * (0.08 + 0.80 * F) + SUN_COL * 0.30 * pow(glint, 220.0);${LIT ? `
+    rad = shade(alb, n) * 0.30 + skyRad(R) * (0.08 + 0.80 * F) + SUN_COL * 0.30 * pow(glint, 220.0);
     vec3 q = floor(wp / vec3(3.2, 3.8, 3.2) + vec3(0.013));
     float h = hash21(q.xz * 0.37 + vec2(q.y * 1.71 + 5.1, q.y * 0.53 + 1.3));
     float fu = fract(paneUV.x), fv = fract(paneUV.y);
@@ -1018,9 +1022,9 @@ void main() {
     float slats = mix(0.72 + 0.28 * step(0.5, fract(fv * 18.0)), 0.86, far);
     vec3 tone = fract(h * 41.0) < 0.5 ? vec3(0.82, 0.90, 1.0) : vec3(1.0, 0.72, 0.42);
     vec3 room = tone * mix(vec3((0.35 + 0.65 * smoothstep(0.18, 0.86, fv)) * pane), vec3(0.47), far) * mix(1.0, 0.45 * slats, blind);
-    float on = step(0.75, h) * (0.35 + 0.65 * fract(h * 23.0));
+    float on = step(1.0 - 0.25 * LAMPS, h) * (0.35 + 0.65 * fract(h * 23.0));
     rad *= mix(1.0, 0.55, (1.0 - pane) * (1.0 - far));
-    rad += ((fl & 8u) != 0u ? vec3(1.0, 0.70, 0.36) * ${LIT_K} * 1.8 : room * on * ${LIT_K}) * (1.0 - F);` : ''}
+    rad += ((fl & 8u) != 0u ? vec3(1.0, 0.70, 0.36) * ${LIT_K} * 1.8 * STREET_ON : room * on * ${LIT_K}) * (1.0 - F);
   } else if ((fl & 1u) != 0u) {
     rad = shade(alb, n) * 0.6 + alb * (skyRad(R) * (0.35 + 0.5 * F) + SUN_COL * 0.8 * pow(glint, 64.0));
   } else if ((fl & 2u) != 0u) {
@@ -1028,8 +1032,8 @@ void main() {
   } else {
     float worn = vnoise(vec2(wp.x + wp.z, wp.y * 0.3) * 0.7) * 0.6 + vnoise(wp.xz * 0.15 + vec2(wp.y * 0.05)) * 0.4;
     rad = shade(alb * (0.90 + 0.20 * worn), n);
-  }${LIT ? `
-  if ((fl & 12u) == 0u) rad += alb * ${FLOOD} * exp(-max(wp.y - (uOrigin.y - uMisc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));` : ''}
+  }
+  if ((fl & 12u) == 0u) rad += alb * ${FLOOD} * exp(-max(wp.y - (uOrigin.y - uMisc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
 const GL_BW_VS = `#version 300 es
@@ -1118,7 +1122,7 @@ void main() {
   else if (dth > vInfo.w) discard;
   ${arrG('TINT', TREE_TINTS)}
   vec3 alb = tex.rgb * 5.0 * TINT[min(uint(vInfo.x), ${TREE_TINTS.length - 1}u)] * vInfo.y;
-  oC = finish(alb * vec3(${IMPOSTOR_GAIN.map(x => x.toFixed(4)).join(', ')}), vW, gl_FragCoord.xy);
+  oC = finish(alb * GAIN, vW, gl_FragCoord.xy);
 }`;
 
 function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
@@ -1229,12 +1233,14 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     gl.bindVertexArray(null);
     return { vao, ib };
   }
+  const lightData = new Float32Array(LIGHT_VEC4S * 4);
   function setGlobals(P, vp, eye, now) {
     gl.useProgram(P.p);
     if (P.u.uVP) gl.uniformMatrix4fv(P.u.uVP, false, vp);
     if (P.u.uCam) gl.uniform4f(P.u.uCam, eye[0], eye[1], eye[2], 1);
     if (P.u.uSun) gl.uniform4f(P.u.uSun, -0.52, 0.78, 0.34, now * 0.001);
     if (P.u.uFog) gl.uniform4f(P.u.uFog, 0.043, 0.055, 0.075, 4800);
+    if (P.u['uL[0]']) gl.uniform4fv(P.u['uL[0]'], lightData);
 
   }
   return {
@@ -1321,9 +1327,11 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     buildPoints(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, false); const { vao, ib } = instVao(propBuf, inst); return { type: 'point', vao, ib, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
     render(st) {
       const { vp, eye, target, now, tiles, landmarks } = st;
+      const light = st.light ?? DEFAULT_LIGHT, clear = clearOf(light);
+      packLight(light, lightData);
       if (post) post.begin();
       gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.clearColor(CLEAR[0], CLEAR[1], CLEAR[2], post ? SKY_DIST : 1); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.clearColor(clear[0], clear[1], clear[2], post ? SKY_DIST : 1); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
       if (horizonCfg) {
         const fwd = v3.norm(v3.sub(target, eye));

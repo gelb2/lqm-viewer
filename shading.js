@@ -1,4 +1,5 @@
 // Shading shared by both GPU backends: one daylight model, one facade model, written once in WGSL and once in GLSL.
+// The light changes with the clock (lightAt): the shaders read it from 20 vec4 uploaded every frame (LIGHT_SLOTS).
 //
 // Light follows the original LocationQuest "day" profile (lighting-profile.json):
 // sun #fff0da at 9 / pi, sky hemisphere #9dc0f5 over #a3977f at 1.1 / pi, mirrored sky at 0.5,
@@ -15,11 +16,12 @@ const lin = h => { const v = [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) 
 const mul = (a, k) => a.map(x => x * k);
 const norm = a => { const l = Math.hypot(...a); return a.map(x => x / l); };
 
-// Two times of day. Dawn (the default) follows the original's region "dawn" profile: a low warm sun (#ffd19c), a sky
-// from #4f80bd to a pale warm horizon #dcd6cb, fog #b3c6d8 and cool air #8fa8cf, and three times the day's ground
-// mist lying low (its height 13 against the day's 22) and over the river. Here the sun stands 14 degrees up in the
-// east-south-east, where it is when Seoul goes to work, and the mist is a layer over the low ground (densest under
-// MIST_Y0, thinning by e every MIST_H metres up) that the hills and towers rise out of. ?time=day gives the day.
+// Four lights of the day after the original's region profiles (lighting-profile.json), joined by the sun's height:
+// night, the dawn (morning) or dusk (evening) light round sunrise and sunset, the day. Dawn: a low warm sun (#ffd19c),
+// a sky from #4f80bd to a pale warm horizon #dcd6cb, fog #b3c6d8, cool air #8fa8cf and a mist lying over the low ground
+// (densest under MIST_Y0, thinning by e every MIST_H metres up) that the hills and towers rise out of. Dusk and night
+// light the city: windows, shops, landmarks, street lamps, and low cloud lit from below. `el`/`az` place a profile's
+// own sun (the moon for night); the clock (lightAt) puts the sun where it is over Seoul.
 const PROFILES = {
   dawn: {
     el: 14, az: [0.88, 0.47],                // from the east-south-east (+x east, +z south)
@@ -37,15 +39,13 @@ const PROFILES = {
     mist: 0.0, mistY0: 18, mistH: 42, glow: 0.10,
     skyZen: '#3d78c0', skyHor: '#c4d6e6', halo: '#fff0d8', cloudDark: '#8a98ab', cloud: [0.50, 0.78],
   },
-  // the city after dark, after the original's region "dusk" and "night": the windows, the shops, the landmarks and the
-  // street lamps lit (lamps: how many of them), and the low cloud lit from below by the city
   dusk: {
     el: 7, az: [-0.94, -0.30],               // setting in the west-north-west
     sun: ['#ff9c57', 7.5], hemiSky: ['#7f9ee0', 1.35], hemiGround: ['#8a7058', 1.2], env: 0.45, fill: 0.04,
     haze: '#b39fb0', air: '#7f7fb0', hazeDensity: 0.00008, exposure: 1.1,
     mist: 0.0003, mistY0: 25, mistH: 45, glow: 0.30,
     skyZen: '#2d55a0', skyHor: '#f2b07e', halo: '#ff9c57', cloudDark: '#6f6a88', cloud: [0.56, 0.84],
-    lamps: 0.6, cityGlow: '#000000', glare: 1.0,
+    cityGlow: '#000000', glare: 1.0,
     mirror: ['#2d55a0', '#c89a88', '#9a8080', '#3a3438'],   // what water and glass mirror: zenith, horizon, low, ground
   },
   night: {
@@ -54,34 +54,102 @@ const PROFILES = {
     haze: '#2b4069', air: '#22335a', hazeDensity: 0.00009, exposure: 1.25,
     mist: 0.0003, mistY0: 20, mistH: 40, glow: 0.04,
     skyZen: '#0a1634', skyHor: '#2c4270', halo: '#a9c2ff', cloudDark: '#141c2e', cloud: [0.58, 0.86],
-    lamps: 1, cityGlow: '#5a3a2a', glare: 0.25,
+    cityGlow: '#5a3a2a', glare: 0.25,
     mirror: ['#0a1634', '#2c4270', '#1e2a40', '#0c1018'],
   },
 };
-export const TIME = (/[?&]time=(day|dusk|night)\b/.exec(globalThis.location?.search || '') || [0, 'dawn'])[1];
-const P = PROFILES[TIME];
-const SUN_EL = P.el * Math.PI / 180, SUN_AZ = norm(P.az);
-// how bright a lit surface is under a profile, per channel (sun on a side face, sky, mist): the far-tree impostors are
-// baked under the dawn light and scaled by this to the light in use
-const level = q => {
-  const s = lin(q.sun[0]).map(x => x * q.sun[1] / Math.PI * (0.5 * Math.sin(q.el * Math.PI / 180) + 0.25) * (1 + q.fill * 4));
-  const h = lin(q.hemiSky[0]).map((x, i) => (x * q.hemiSky[1] + lin(q.hemiGround[0])[i] * q.hemiGround[1]) / (2 * Math.PI));
-  return s.map((x, i) => x + h[i] + q.env * [0.26, 0.33, 0.42][i]);
-};
-export const IMPOSTOR_GAIN = level(P).map((x, i) => x / level(PROFILES.dawn)[i]);
-export const LIGHT = {
-  sunDir: norm([Math.cos(SUN_EL) * SUN_AZ[0], Math.sin(SUN_EL), Math.cos(SUN_EL) * SUN_AZ[1]]),
-  sun: mul(lin(P.sun[0]), P.sun[1] / Math.PI),
-  hemiSky: mul(lin(P.hemiSky[0]), P.hemiSky[1] / Math.PI), hemiGround: mul(lin(P.hemiGround[0]), P.hemiGround[1] / Math.PI),
-  envSky: mul([0.22, 0.36, 0.58], P.env), envGround: mul([0.30, 0.30, 0.26], P.env),
-  fill: mul(lin(P.sun[0]), P.sun[1] / Math.PI * P.fill),   // sunlight the mist scatters from every side
-  ...Object.fromEntries(['zenith', 'horizon', 'low', 'ground'].map((k, i) => [k, lin((P.mirror ?? ['#2f70b8', '#b9d3e4', '#d9dccf', '#6a6a5e'])[i])])),
-  haze: lin(P.haze), air: lin(P.air), hazeDensity: P.hazeDensity, exposure: P.exposure,
-  mist: P.mist, mistY0: P.mistY0, mistH: P.mistH, glow: P.glow,
-  // sky dome: zenith, the pale band at the horizon, the warm light scattered round the sun, cloud shadow side
-  skyZen: lin(P.skyZen), skyHor: lin(P.skyHor), halo: lin(P.halo), cloudDark: lin(P.cloudDark), cloud: P.cloud,
-  lamps: P.lamps ?? 0, cityGlow: lin(P.cityGlow ?? '#000000'), glare: P.glare ?? 1,
-};
+const dirOf = (el, az) => { const e = el * Math.PI / 180, a = norm(az); return norm([Math.cos(e) * a[0], Math.sin(e), Math.cos(e) * a[1]]); };
+// a profile as linear light, the sun its own
+function toLight(P) {
+  return {
+    sunDir: dirOf(P.el, P.az),
+    sun: mul(lin(P.sun[0]), P.sun[1] / Math.PI),
+    hemiSky: mul(lin(P.hemiSky[0]), P.hemiSky[1] / Math.PI), hemiGround: mul(lin(P.hemiGround[0]), P.hemiGround[1] / Math.PI),
+    envSky: mul([0.22, 0.36, 0.58], P.env), envGround: mul([0.30, 0.30, 0.26], P.env),
+    fill: mul(lin(P.sun[0]), P.sun[1] / Math.PI * P.fill),   // sunlight the mist scatters from every side
+    ...Object.fromEntries(['zenith', 'horizon', 'low', 'ground'].map((k, i) => [k, lin((P.mirror ?? ['#2f70b8', '#b9d3e4', '#d9dccf', '#6a6a5e'])[i])])),
+    haze: lin(P.haze), air: lin(P.air), hazeDensity: P.hazeDensity, exposure: P.exposure,
+    mist: P.mist, mistY0: P.mistY0, mistH: P.mistH, glow: P.glow,
+    // sky dome: zenith, the pale band at the horizon, the warm light scattered round the sun, cloud shadow side
+    skyZen: lin(P.skyZen), skyHor: lin(P.skyHor), halo: lin(P.halo), cloudDark: lin(P.cloudDark), cloud: P.cloud,
+    cityGlow: lin(P.cityGlow ?? '#000000'), glare: P.glare ?? 1,
+    lamps: 0, shops: 0, street: 0, flood: 0,
+  };
+}
+const LIGHTS = Object.fromEntries(Object.entries(PROFILES).map(([k, p]) => [k, toLight(p)]));
+// The light the far-tree impostors are baked under (tools/bake_tree_impostors.mjs): the dawn profile as it stands.
+export const LIGHT = LIGHTS.dawn;
+const lerp = (a, b, t) => typeof a === 'number' ? a + (b - a) * t : a.map((x, i) => x + (b[i] - x) * t);
+const mixLight = (a, b, t) => Object.fromEntries(Object.keys(a).map(k => [k, lerp(a[k], b[k], t)]));
+const clamp01 = x => Math.min(1, Math.max(0, x));
+const smooth = (e0, e1, x) => { const t = clamp01((x - e0) / (e1 - e0)); return t * t * (3 - 2 * t); };
+// how bright a lit surface is (sun on a side face, sky, mist): the impostors are scaled by its ratio to the bake's
+const level = L => L.sun.map((x, i) => x * (0.5 * Math.max(L.sunDir[1], 0) + 0.25) + (L.hemiSky[i] + L.hemiGround[i] + L.envSky[i] + L.envGround[i]) / 2 + L.fill[i]);
+const BAKED = level(LIGHT);
+
+// The sun over Seoul (37.57 N, 126.98 E; clocks keep 135 E, so the sun is highest at 12:32) in late April
+// (declination 12.9 degrees): it rises at 5:52 east-north-east and sets at 19:12. Returns the direction towards it.
+const LAT = 37.57 * Math.PI / 180, DECL = 12.9 * Math.PI / 180;
+export function sunAt(hour) {
+  const H = (hour - 12.53) * 15 * Math.PI / 180;
+  const east = -Math.cos(DECL) * Math.sin(H);
+  const north = Math.sin(DECL) * Math.cos(LAT) - Math.cos(DECL) * Math.cos(H) * Math.sin(LAT);
+  const up = Math.sin(DECL) * Math.sin(LAT) + Math.cos(DECL) * Math.cos(H) * Math.cos(LAT);
+  return [east, up, -north];
+}
+// The light at a clock time (hours, 0-24). By the sun's height e: the day above 30 degrees, the dawn or dusk light
+// from 10 down to -4 (civil twilight), night below -12, blended between. The sun's own light fades out as it sets
+// (gone 1.5 degrees under the horizon); from 9 degrees under, the light comes from the moon instead. After dark the
+// windows light one by one, fewer after midnight and more again as the city wakes; shops shut at about 23, the
+// landmarks' floodlights at midnight, the street lamps burn from sunset to sunrise.
+export function lightAt(hour) {
+  hour = ((hour % 24) + 24) % 24;
+  const sd = sunAt(hour), e = Math.asin(sd[1]) * 180 / Math.PI;
+  const T = hour > 12.53 ? LIGHTS.dusk : LIGHTS.dawn;
+  let L = e >= 30 ? LIGHTS.day : e >= 10 ? mixLight(T, LIGHTS.day, (e - 10) / 20) : e >= -4 ? T
+    : e >= -12 ? mixLight(LIGHTS.night, T, (e + 12) / 8) : LIGHTS.night;
+  L = { ...L };
+  let k, halo;
+  if (e > -9) { L.sunDir = sd; k = smooth(-1.5, 3, e); halo = smooth(-10, -2, e); }
+  else { L.sunDir = LIGHTS.night.sunDir; k = halo = 1 - smooth(-13, -9, e); }
+  L.sun = mul(L.sun, k); L.fill = mul(L.fill, k); L.halo = mul(L.halo, halo); L.glare *= halo * (L.sunDir[1] > -0.03 ? 1 : 0);
+  const dark = 1 - smooth(-6, 5, e);
+  // share of rooms with someone up: all evening, a quarter in the small hours, back up from five
+  const awake = hour >= 17 ? (hour < 23 ? 1 : 1 - 0.75 * smooth(23, 27, hour)) : hour < 3 ? 1 - 0.75 * smooth(-1, 3, hour) : hour < 5 ? 0.25 : 0.25 + 0.6 * smooth(5, 7, hour);
+  L.lamps = dark * awake;
+  L.shops = dark * (hour >= 12 ? 1 - smooth(22.5, 23.5, hour) : smooth(8.5, 9.5, hour));
+  L.street = 1 - smooth(-2, 4, e);
+  L.flood = dark * (hour >= 12 ? 1 - smooth(23.5, 24, hour) : 0);
+  L.gain = level(L).map((x, i) => x / BAKED[i]);
+  L.hour = hour; L.elevation = e;
+  return L;
+}
+// the clock time a ?time= name stood for, so old links open as they looked
+export const START = { dawn: 7.0, day: 13.0, dusk: 19.25, night: 22.5 };
+
+// Light as the shaders read it: 20 vec4 (see LIGHT_SLOTS), uploaded every frame.
+export const LIGHT_SLOTS = [
+  ['SUN_DIR', 'sunDir', 'LAMPS', 'lamps'], ['SUN_COL', 'sun', 'SHOPS', 'shops'], ['HEMI_SKY', 'hemiSky', 'HAZE_DENSITY', 'hazeDensity'],
+  ['HEMI_GND', 'hemiGround', 'EXPOSURE', 'exposure'], ['ENV_SKY', 'envSky', 'MIST', 'mist'], ['ENV_GND', 'envGround', 'MIST_Y0', 'mistY0'],
+  ['FILL', 'fill', 'MIST_H', 'mistH'], ['SKY_ZEN', 'zenith', 'CLOUD_LO', L => L.cloud[0]], ['SKY_HOR', 'horizon', 'CLOUD_HI', L => L.cloud[1]],
+  ['SKY_LOW', 'low', 'GLOW', 'glow'], ['SKY_GRD', 'ground', 'STREET_ON', 'street'], ['HAZE', 'haze', 'FLOOD_ON', 'flood'],
+  ['SKY_Z', 'skyZen'], ['SKY_H', 'skyHor'], ['HALO', 'halo'], ['CLOUD_DK', 'cloudDark'], ['AIR', 'air'], ['CITY_GLOW', 'cityGlow'],
+  ['GAIN', 'gain'], ['WIN_GLOW', L => WIN_GLOW_FULL.map(x => x * L.lamps)],
+];
+export const LIGHT_VEC4S = LIGHT_SLOTS.length;
+export function packLight(L, out = new Float32Array(LIGHT_VEC4S * 4)) {
+  const get = (L, f) => typeof f === 'function' ? f(L) : L[f];
+  LIGHT_SLOTS.forEach(([, v, , w], i) => {
+    const a = get(L, v); out[i * 4] = a[0]; out[i * 4 + 1] = a[1]; out[i * 4 + 2] = a[2]; out[i * 4 + 3] = w ? get(L, w) : 0;
+  });
+  return out;
+}
+// shader names -> where they live: `G.L[i].xyz` (WGSL, applied to the composed module) or `uL[i].xyz` (GLSL defines)
+const SLOT_REF = Object.fromEntries(LIGHT_SLOTS.flatMap(([v, , w], i) => [[v, [i, 'xyz']], ...(w ? [[w, [i, 'w']]] : [])]));
+const SLOT_RE = new RegExp(`\\b(${Object.keys(SLOT_REF).join('|')})\\b`, 'g');
+export const dynWGSL = code => code.replace(SLOT_RE, n => `G.L[${SLOT_REF[n][0]}].${SLOT_REF[n][1]}`);
+const GLSL_SLOTS = `uniform vec4 uL[${LIGHT_VEC4S}];\n` + Object.entries(SLOT_REF).map(([n, [i, c]]) => `#define ${n} uL[${i}].${c}`).join('\n') + '\n';
+
 // palette frame colours (textures.py DISTRICT_PALETTE order, then hanok)
 const FRAMES = ['#e6e3da', '#4b504e', '#dcd9cf', '#33393b', '#3c4244', '#2a3034', '#7d6a50', '#4c5c63', '#59646a', '#59605f', '#4d575b', '#555b58', '#4a3324'].map(lin);
 export const FAM_COVER = [0.22, 0.45, 0.44, 0.78, 0.06, 0.0, 0.0, 0.0];   // make_lqm.py FAM_COVER
@@ -89,8 +157,8 @@ export const GLASS_ALB = [0.055, 0.065, 0.075];                         // make_
 const SIGNS = [[0.62, 0.06, 0.05], [0.06, 0.16, 0.50], [0.80, 0.55, 0.05], [0.05, 0.32, 0.14], [0.82, 0.82, 0.80], [0.30, 0.07, 0.38], [0.75, 0.25, 0.03], [0.02, 0.02, 0.025]];
 
 // ---- JS port of the tone curve, for the clear colour (sky haze behind everything) ----
-function aces(c) {
-  const e = LIGHT.exposure / 0.6; c = c.map(x => x * e);
+function aces(c, exposure) {
+  const e = exposure / 0.6; c = c.map(x => x * e);
   const mi = [[0.59719, 0.35458, 0.04823], [0.07600, 0.90834, 0.01566], [0.02840, 0.13383, 0.83777]];
   const mo = [[1.60475, -0.53108, -0.07367], [-0.10208, 1.10813, -0.00605], [-0.00327, -0.07276, 1.07602]];
   const mv = (m, v) => m.map(r => r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
@@ -98,8 +166,8 @@ function aces(c) {
   v = v.map(x => (x * (x + 0.0245786) - 0.000090537) / (x * (0.983729 * x + 0.4329510) + 0.238081));
   return mv(mo, v).map(x => Math.min(1, Math.max(0, x)));
 }
-export function toneMap(c) {
-  let t = aces(c);
+export function toneMap(c, exposure = LIGHT.exposure) {
+  let t = aces(c, exposure);
   t = t.map(x => x + (x * x * (3 - 2 * x) - x) * 0.48).map(x => Math.max(x - 0.005, 0) / 0.995);
   const l = 0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2];
   const s = Math.min(1, Math.max(0, (l - 0.02) / 0.48)), k = s * s * (3 - 2 * s);
@@ -108,24 +176,11 @@ export function toneMap(c) {
   return t.map(x => { let s2 = Math.pow(Math.max(x, 1e-6), 1 / 2.2); s2 -= Math.max(0, s2 - 0.85) * 0.37; return s2; });   // display value
 }
 export const CLEAR = toneMap(LIGHT.haze);
+export const clearOf = L => toneMap(L.haze, L.exposure);   // the colour behind everything under a light
 
 // ---------------------------------------------------------------- WGSL
 const w3 = a => `vec3<f32>(${a.map(x => x.toFixed(5)).join(', ')})`;
 export const WGSL_LIGHT = `
-const SUN_DIR = ${w3(LIGHT.sunDir)};
-const SUN_COL = ${w3(LIGHT.sun)};
-const HEMI_SKY = ${w3(LIGHT.hemiSky)};
-const HEMI_GND = ${w3(LIGHT.hemiGround)};
-const ENV_SKY = ${w3(LIGHT.envSky)};
-const ENV_GND = ${w3(LIGHT.envGround)};
-const FILL = ${w3(LIGHT.fill)};
-const SKY_ZEN = ${w3(LIGHT.zenith)};
-const SKY_HOR = ${w3(LIGHT.horizon)};
-const SKY_LOW = ${w3(LIGHT.low)};
-const SKY_GRD = ${w3(LIGHT.ground)};
-const HAZE = ${w3(LIGHT.haze)};
-const HAZE_DENSITY = ${LIGHT.hazeDensity.toFixed(6)};
-const EXPOSURE = ${LIGHT.exposure.toFixed(3)};
 fn srgb2lin(c: vec3<f32>) -> vec3<f32> {
   return select(pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
 }
@@ -145,16 +200,6 @@ fn skyRad(d: vec3<f32>) -> vec3<f32> {
   }
   return mix(SKY_LOW, SKY_GRD, min(1.0, -d.y * 9.0)) * 0.62;
 }
-const SKY_Z = ${w3(LIGHT.skyZen)};
-const SKY_H = ${w3(LIGHT.skyHor)};
-const HALO = ${w3(LIGHT.halo)};
-const CLOUD_DK = ${w3(LIGHT.cloudDark)};
-const AIR = ${w3(LIGHT.air)};
-const GLOW = ${LIGHT.glow.toFixed(4)};
-const MIST = ${LIGHT.mist.toFixed(6)};
-const MIST_Y0 = ${LIGHT.mistY0.toFixed(2)};
-const MIST_H = ${LIGHT.mistH.toFixed(2)};
-const CITY_GLOW = ${w3(LIGHT.cityGlow)};
 // the air: the colour distant things fade to, brighter and warmer towards the sun; the sky meets it at the horizon
 fn airCol(d: vec3<f32>) -> vec3<f32> {
   let mu = dot(normalize(vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(0.0, 1e-4, 0.0)), normalize(vec3<f32>(SUN_DIR.x, 0.0, SUN_DIR.z)));
@@ -188,7 +233,7 @@ fn clouds(d: vec3<f32>, cam: vec3<f32>, time: f32, oct: i32) -> vec4<f32> {
   if (t <= 0.0) { return vec4<f32>(0.0); }
   let p = (cam.xz + d.xz * t) / 2600.0 + vec2<f32>(time * 0.0016, time * 0.0007);
   let n = fbm(p, oct);
-  let cov = smoothstep(${LIGHT.cloud[0].toFixed(3)}, ${LIGHT.cloud[1].toFixed(3)}, n);
+  let cov = smoothstep(CLOUD_LO, CLOUD_HI, n);
   if (cov <= 0.0) { return vec4<f32>(0.0); }
   let lit = clamp((n - fbm(p + SUN_DIR.xz * 0.06, oct)) * 7.0 + 0.55, 0.0, 1.0);
   let mu = max(dot(d, SUN_DIR), 0.0);
@@ -234,17 +279,15 @@ fn faceCamRel(n0: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
   return select(-n0, n0, dot(n0, rel) <= 0.0);
 }`;
 
-// after dark: whether rooms are lit at all, and the mean light of a wall of windows seen from afar (half the
-// rooms lit, half warm and half white, some behind curtains)
-export const LIT = LIGHT.lamps > 0;
-export const WIN_GLOW = [0.95, 0.80, 0.62].map(x => x * 0.28 * 0.85 * 0.8 * 0.6 * 0.3 * LIGHT.lamps);   // points of light, not a wash: a third of the mean
+// after dark: the mean light of a wall of windows seen from afar with every room up (28 % lit, half warm and half
+// white, some behind curtains), a third of it so the far city reads as points of light, not a wash; times LAMPS
+const WIN_GLOW_FULL = [0.95, 0.80, 0.62].map(x => x * 0.28 * 0.85 * 0.8 * 0.6 * 0.3);
 const FRAMES_W = `array<vec3<f32>, 13>(${FRAMES.map(w3).join(', ')})`;
 const SIGNS_W = `array<vec3<f32>, 8>(${SIGNS.map(w3).join(', ')})`;
 const COVER_W = `array<f32, 8>(${FAM_COVER.map(x => x.toFixed(3)).join(', ')})`;
 
 export const WGSL_FACADE = `
-const LIT_ROOM = ${LIGHT.lamps ? (0.6 * LIGHT.lamps).toFixed(3) : "0.0"};
-const WIN_GLOW = ${w3(WIN_GLOW)};
+const LIT_ROOM = 0.6;
 fn rectMask(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, fw: vec2<f32>) -> f32 {
   let a = smoothstep(lo - fw, lo + fw, p);
   let b = vec2<f32>(1.0) - smoothstep(hi - fw, hi + fw, p);
@@ -306,7 +349,7 @@ fn facade(uvw: vec2<f32>, fwIn: vec2<f32>, wallTex: vec3<f32>, matId: i32, seedU
     wallAlb = wallAlb * (1.0 + select(0.10, 0.22, fam == 1u) * slab);
   }
   let farAlb = mix(wallAlb, ${w3(GLASS_ALB)}, cover[fam]);
-  let farRad = shade(farAlb, n) * ao${LIT ? ' + WIN_GLOW * cover[fam]' : ''};
+  let farRad = shade(farAlb, n) * ao + WIN_GLOW * cover[fam];
   let fade = smoothstep(0.20, 0.45, max(fw.x, fw.y));
   if (fade >= 0.999) { return farRad; }
 
@@ -337,7 +380,7 @@ fn facade(uvw: vec2<f32>, fwIn: vec2<f32>, wallTex: vec3<f32>, matId: i32, seedU
       let sk = u32(hash21(vec2<f32>(bay + sd * 0.13, 3.3)) * 8.0) % 8u;
       let letters = step(0.5, hash21(floor(vec2<f32>(fu * 26.0, fv * 30.0)) + vec2<f32>(bay, sd))) * rectMask(p, vec2<f32>(0.16, 0.80), vec2<f32>(0.70, 0.89), fw);
       let signAlb = mix(signs[sk], vec3<f32>(0.85, 0.84, 0.80), letters * 0.85);
-      rad = mix(rad, shade(signAlb, n) + signAlb * ${(0.10 + 0.9 * LIGHT.lamps).toFixed(3)}, band);
+      rad = mix(rad, shade(signAlb, n) + signAlb * (0.10 + 0.9 * SHOPS), band);
     }
     // glass: a room behind it, curtains or blinds per pane, the sky and the street mirrored on top
     let ph = hash21(vec2<f32>(bay + sd * 0.37, fl * 1.7 + sd * 0.11));
@@ -372,15 +415,15 @@ fn facade(uvw: vec2<f32>, fwIn: vec2<f32>, wallTex: vec3<f32>, matId: i32, seedU
     }
     if (w.typ == 7) { glassRad = shade(vec3<f32>(0.10, 0.075, 0.055), n); }
     rad = mix(rad, shade(frameAlb, n), frameM);
-${LIT ? `    if (w.typ <= 5 || w.typ == 8) {
-      // after dark about half the rooms are lit, as many by white LEDs as by warm lamps, dimmer behind curtains;
-      // nearly every shop is open
-      let on = step(select(0.72, 0.20, w.typ == 5), fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
+    if (w.typ <= 5 || w.typ == 8) {
+      // after dark the rooms light one by one (up to 28 % with everyone up), as many by white LEDs as by warm lamps,
+      // dimmer behind curtains; most shops are open until late
+      let on = step(select(1.0 - 0.28 * LAMPS, 1.0 - 0.8 * SHOPS, w.typ == 5), fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
       let tone = select(vec3<f32>(1.0, 0.72, 0.42), vec3<f32>(0.82, 0.90, 1.0), fract(ph * 41.0) < 0.5);
       let room = mix(tone, tone * mix(cloth, vec3<f32>(1.0), 0.4), coverC) * (1.0 - 0.6 * coverC) * (0.75 + 0.25 * smoothstep(r.y, r.w, fv));
       glassRad = glassRad + room * on * select(LIT_ROOM, LIT_ROOM * 1.3, w.typ == 5) * (1.0 - F);
     }
-` : ''}    rad = mix(rad, glassRad, glassM);
+    rad = mix(rad, glassRad, glassM);
   }
   return mix(rad * ao, farRad, fade);
 }`;
@@ -394,37 +437,13 @@ fn vnoise(p: vec2<f32>) -> f32 {
 
 // ---------------------------------------------------------------- GLSL (mechanical counterpart of the WGSL above)
 const g3 = a => `vec3(${a.map(x => x.toFixed(5)).join(', ')})`;
-export const GLSL_LIGHT = `
-const vec3 SUN_DIR = ${g3(LIGHT.sunDir)};
-const vec3 SUN_COL = ${g3(LIGHT.sun)};
-const vec3 HEMI_SKY = ${g3(LIGHT.hemiSky)};
-const vec3 HEMI_GND = ${g3(LIGHT.hemiGround)};
-const vec3 ENV_SKY = ${g3(LIGHT.envSky)};
-const vec3 ENV_GND = ${g3(LIGHT.envGround)};
-const vec3 FILL = ${g3(LIGHT.fill)};
-const vec3 SKY_ZEN = ${g3(LIGHT.zenith)};
-const vec3 SKY_HOR = ${g3(LIGHT.horizon)};
-const vec3 SKY_LOW = ${g3(LIGHT.low)};
-const vec3 SKY_GRD = ${g3(LIGHT.ground)};
-const vec3 HAZE = ${g3(LIGHT.haze)};
-const float HAZE_DENSITY = ${LIGHT.hazeDensity.toFixed(6)};
-const float EXPOSURE = ${LIGHT.exposure.toFixed(3)};
+export const GLSL_LIGHT = GLSL_SLOTS + `
 float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y); }
 vec3 srgb2lin(vec3 c) { return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, vec3(lessThanEqual(c, vec3(0.04045)))); }
 vec3 ambient(vec3 n) { float k = n.y * 0.5 + 0.5; return mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k) + FILL; }
 vec3 shade(vec3 alb, vec3 n) { return alb * (SUN_COL * max(dot(n, SUN_DIR), 0.0) + ambient(n)); }
-const vec3 SKY_Z = ${g3(LIGHT.skyZen)};
-const vec3 SKY_H = ${g3(LIGHT.skyHor)};
-const vec3 HALO = ${g3(LIGHT.halo)};
-const vec3 CLOUD_DK = ${g3(LIGHT.cloudDark)};
-const vec3 AIR = ${g3(LIGHT.air)};
-const float GLOW = ${LIGHT.glow.toFixed(4)};
-const float MIST = ${LIGHT.mist.toFixed(6)};
-const float MIST_Y0 = ${LIGHT.mistY0.toFixed(2)};
-const float MIST_H = ${LIGHT.mistH.toFixed(2)};
-const vec3 CITY_GLOW = ${g3(LIGHT.cityGlow)};
 // the air: the colour distant things fade to, brighter and warmer towards the sun; the sky meets it at the horizon
 vec3 airCol(vec3 d) {
   float mu = dot(normalize(vec3(d.x, 0.0, d.z) + vec3(0.0, 1e-4, 0.0)), normalize(vec3(SUN_DIR.x, 0.0, SUN_DIR.z)));
@@ -456,7 +475,7 @@ vec4 clouds(vec3 d, vec3 cam, float time, int oct) {
   if (t <= 0.0) { return vec4(0.0); }
   vec2 p = (cam.xz + d.xz * t) / 2600.0 + vec2(time * 0.0016, time * 0.0007);
   float n = fbm(p, oct);
-  float cov = smoothstep(${LIGHT.cloud[0].toFixed(3)}, ${LIGHT.cloud[1].toFixed(3)}, n);
+  float cov = smoothstep(CLOUD_LO, CLOUD_HI, n);
   if (cov <= 0.0) { return vec4(0.0); }
   float lit = clamp((n - fbm(p + SUN_DIR.xz * 0.06, oct)) * 7.0 + 0.55, 0.0, 1.0);
   float mu = max(dot(d, SUN_DIR), 0.0);
@@ -503,8 +522,7 @@ vec3 faceCamRel(vec3 n0, vec3 rel) { return dot(n0, rel) <= 0.0 ? n0 : -n0; }
 `;
 
 export const GLSL_FACADE = `
-const float LIT_ROOM = ${LIGHT.lamps ? (0.6 * LIGHT.lamps).toFixed(3) : "0.0"};
-const vec3 WIN_GLOW = ${g3(WIN_GLOW)};
+const float LIT_ROOM = 0.6;
 const vec3 FRAMES[13] = vec3[13](${FRAMES.map(g3).join(', ')});
 const vec3 SIGNS[8] = vec3[8](${SIGNS.map(g3).join(', ')});
 const float COVER[8] = float[8](${FAM_COVER.map(x => x.toFixed(3)).join(', ')});
@@ -553,7 +571,7 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, 
     wallAlb *= 1.0 + (fam == 1u ? 0.22 : 0.10) * slab;
   }
   vec3 farAlb = mix(wallAlb, ${g3(GLASS_ALB)}, COVER[fam]);
-  vec3 farRad = shade(farAlb, n) * ao${LIT ? ' + WIN_GLOW * COVER[fam]' : ''};
+  vec3 farRad = shade(farAlb, n) * ao + WIN_GLOW * COVER[fam];
   float fade = smoothstep(0.20, 0.45, max(fw.x, fw.y));
   if (fade >= 0.999) return farRad;
   vec4 r; int typ;
@@ -581,7 +599,7 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, 
       uint sk = uint(hash21(vec2(bay + sd * 0.13, 3.3)) * 8.0) % 8u;
       float letters = step(0.5, hash21(floor(vec2(fu * 26.0, fv * 30.0)) + vec2(bay, sd))) * rectMask(p, vec2(0.16, 0.80), vec2(0.70, 0.89), fw);
       vec3 signAlb = mix(SIGNS[sk], vec3(0.85, 0.84, 0.80), letters * 0.85);
-      rad = mix(rad, shade(signAlb, n) + signAlb * ${(0.10 + 0.9 * LIGHT.lamps).toFixed(3)}, band);
+      rad = mix(rad, shade(signAlb, n) + signAlb * (0.10 + 0.9 * SHOPS), band);
     }
     float ph = hash21(vec2(bay + sd * 0.37, fl * 1.7 + sd * 0.11));
     float k = fract(ph * 5.7);
@@ -607,13 +625,13 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, 
     if (typ == 6) glassRad = ambient(n) * mix(vec3(0.05), vec3(0.16), smoothstep(0.72, 0.86, fv));
     if (typ == 7) glassRad = shade(vec3(0.10, 0.075, 0.055), n);
     rad = mix(rad, shade(frameAlb, n), frameM);
-${LIT ? `    if (typ <= 5 || typ == 8) {
-      float on = step(typ == 5 ? 0.20 : 0.72, fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
+    if (typ <= 5 || typ == 8) {
+      float on = step(typ == 5 ? 1.0 - 0.8 * SHOPS : 1.0 - 0.28 * LAMPS, fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
       vec3 tone = fract(ph * 41.0) < 0.5 ? vec3(0.82, 0.90, 1.0) : vec3(1.0, 0.72, 0.42);
       vec3 room = mix(tone, tone * mix(cloth, vec3(1.0), 0.4), coverC) * (1.0 - 0.6 * coverC) * (0.75 + 0.25 * smoothstep(r.y, r.w, fv));
       glassRad += room * on * (typ == 5 ? LIT_ROOM * 1.3 : LIT_ROOM) * (1.0 - F);
     }
-` : ''}    rad = mix(rad, glassRad, glassM);
+    rad = mix(rad, glassRad, glassM);
   }
   return mix(rad * ao, farRad, fade);
 }
