@@ -2,6 +2,7 @@
 // Vertex: position (m), normal, colour = 9 floats. Colour codes, decoded by the prop shaders:
 //   r in [0, 1]   linear albedo
 //   r < 0         foliage: the instance's species tint times -r
+//   r in (1, 2)   lamp or lit panel: albedo r - 1, giving off light after dark
 //   r in [2, 3)   sign face: a colour picked per instance
 //   r >= 3        signal lamp, slot r - 3 (0 red, 1 amber, 2 green); one slot is lit per instance
 // Points stand in a local frame whose +z points at the road (the instance yaw turns it), y up from the ground.
@@ -264,7 +265,7 @@ function lampMesh() {
   const o = [];
   prism(o, 0, 0, 0.12, 0.07, -0.7, 8.1, 6, STEEL);
   beam(o, [0, 7.9, 0], [0, 8.35, 1.9], 0.05, STEEL);
-  box(o, -0.17, 0.17, 8.18, 8.38, 1.75, 2.55, LIGHT_GREY, { '-y': [0.9, 0.86, 0.75] });
+  box(o, -0.17, 0.17, 8.18, 8.38, 1.75, 2.55, LIGHT_GREY, { '-y': [1.9, 0.86, 0.75] });
   return o;
 }
 function stopMesh() {
@@ -272,7 +273,7 @@ function stopMesh() {
   box(o, -2.6, 2.6, 2.45, 2.62, -1.35, 0.45, roof);
   for (const x of [-2.5, 2.5]) for (const z of [-1.25, 0.3]) box(o, x - 0.05, x + 0.05, -0.7, 2.45, z - 0.05, z + 0.05, STEEL);
   box(o, -2.5, 2.5, 0.25, 2.35, -1.28, -1.22, GLASS);
-  box(o, 2.45, 2.55, 0.25, 2.35, -1.2, 0.2, [0.75, 0.74, 0.70]);               // lit advertising panel
+  box(o, 2.45, 2.55, 0.25, 2.35, -1.2, 0.2, [1.75, 0.74, 0.70]);               // lit advertising panel
   box(o, -2.0, 1.6, 0.38, 0.45, -1.15, -0.75, [0.30, 0.18, 0.10]);             // bench
   prism(o, -3.2, 0.2, 0.05, 0.05, -0.7, 2.9, 4, STEEL);
   box(o, -3.5, -2.9, 2.2, 2.9, 0.16, 0.24, [0.02, 0.17, 0.22]);               // route board

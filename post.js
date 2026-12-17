@@ -13,7 +13,7 @@
 import { LIGHT, toneMap } from './shading.js';
 
 export const SKY_DIST = 60000.0;
-const HALO = toneMap(LIGHT.halo.map(x => x * 1.6));   // display colour of the glare
+const HALO = toneMap(LIGHT.halo.map(x => x * 1.6)).map(x => x * LIGHT.glare);   // display colour of the glare
 const KERNEL = (() => {
   // twelve directions in the upper hemisphere, denser near the surface, lengths 0.2..1
   const out = []; let s = 7;

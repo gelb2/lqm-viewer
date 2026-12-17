@@ -3,7 +3,9 @@ import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
 import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_FADE, TREE_TINTS, SIGN_COLS } from './props.js';
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
-import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, CLEAR } from './shading.js';
+import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, CLEAR, LIGHT, LIT, IMPOSTOR_GAIN } from './shading.js';
+// after dark: the light a lamp head gives off and the light the street lamps leave on the roads (radiance per albedo)
+const LAMP_HEAD = (6.0 * LIGHT.lamps).toFixed(3), LIT_K = (1.3 * LIGHT.lamps).toFixed(3), STREET = [1.0, 0.80, 0.56].map(x => (x * 0.9 * LIGHT.lamps).toFixed(4));
 const PROPS = buildPropMeshes();
 const PROP_VCOUNT = PROPS.data.length / 9;
 const f3 = (v, t) => `vec3${t}(${v.map(x => x.toFixed(4)).join(', ')})`;
@@ -176,7 +178,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   ditherDiscard(i.pos.xy, T.origin.w);
   let V = normalize(-i.rel);
   var rad: vec3<f32>;
-  if (kind == 2u) { rad = shade(i.fac.xyz, n); }
+  if (kind == 2u) { rad = shade(i.fac.xyz, n)${LIT ? ' + WIN_GLOW * 0.35 * (1.0 - abs(n.y))' : ''}; }
   else if (kind == 1u) { rad = shade(cRoof, n); }
   else { rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V); }
   return finish(rad, i.wpos, i.pos.xy);
@@ -221,7 +223,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let R = reflect(normalize(i.rel), n);
     return finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
   }
-  return finish(shade(alb, n), i.wpos, i.pos.xy);
+  return finish(shade(alb, n)${LIT ? ' + alb * vec3<f32>(${STREET.join(', ')}) * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 2.5 && mat < 4.5)' : ''}, i.wpos, i.pos.xy);
 }`;
 // Landmarks: positions relative to the chunk centre (T.origin.xyz) in units of its half-extent (T.misc.xyz), smooth
 // normals from the original models, two-sided (the originals draw both sides), a sun glint on metal and glass.
@@ -237,12 +239,33 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   var n = normalize(i.nrm);
   if (dot(n, i.rel) > 0.0) { n = -n; }
   let fl = u32(i.col.a * 255.0 + 0.5);
-  let alb = srgb2lin(i.col.rgb);
-  var rad = shade(alb, n);
-  if ((fl & 3u) != 0u) {
-    let R = reflect(normalize(i.rel), n);
-    let k = select(0.10, 0.22, (fl & 1u) != 0u);
-    rad = rad * (1.0 - k * 0.5) + skyRad(R) * k * 0.35 + SUN_COL * k * pow(max(dot(R, SUN_DIR), 0.0), 48.0);
+  var alb = srgb2lin(i.col.rgb);
+  let wp = i.wpos;
+  let V = -normalize(i.rel);
+  let R = reflect(-V, n);
+  let F = pow(1.0 - max(dot(n, V), 0.0), 5.0);
+  let glint = max(dot(R, SUN_DIR), 0.0);
+  var rad: vec3<f32>;
+  if ((fl & 12u) != 0u) {
+    // window glass: a dim room behind it, the sky mirrored more as the view grazes, a sharp glint of the sun
+    rad = shade(alb, n) * 0.30 + skyRad(R) * (0.08 + 0.80 * F) + SUN_COL * 0.30 * pow(glint, 220.0);${LIT ? `
+    // after dark: about half the windows lit, each its own (cells of a storey by a bay), warm or white; lamps always
+    let t = normalize(vec3<f32>(-n.z, 0.0, n.x) + vec3<f32>(1e-4, 0.0, 0.0));
+    let cell = select(floor(vec2<f32>(dot(wp.xz, t.xz) / 3.2, wp.y / 3.8)), floor(wp.xz / 4.0), abs(n.y) > 0.7);
+    let h = hash21(cell * 0.37 + vec2<f32>(5.1, 1.3));
+    let tone = select(vec3<f32>(1.0, 0.72, 0.42), vec3<f32>(0.82, 0.90, 1.0), fract(h * 41.0) < 0.5);
+    let on = step(0.45, h) * (0.4 + 0.7 * fract(h * 23.0));
+    rad = rad + select(tone * on * ${LIT_K}, vec3<f32>(1.0, 0.70, 0.36) * ${LIT_K} * 1.8, (fl & 8u) != 0u) * (1.0 - F);` : ''}
+  } else if ((fl & 1u) != 0u) {
+    // metal: the sky and the sun mirrored in the metal's own colour, less light scattered
+    rad = shade(alb, n) * 0.6 + alb * (skyRad(R) * (0.35 + 0.5 * F) + SUN_COL * 0.8 * pow(glint, 64.0));
+  } else if ((fl & 2u) != 0u) {
+    // polished stone, glazed tile
+    rad = shade(alb, n) * (1.0 - 0.3 * F) + skyRad(R) * (0.04 + 0.5 * F) + SUN_COL * 0.15 * pow(glint, 64.0);
+  } else {
+    // paint and stone weather: broad stains, streaks running down, each patch a shade apart
+    let worn = vnoise(vec2<f32>(wp.x + wp.z, wp.y * 0.3) * 0.7) * 0.6 + vnoise(wp.xz * 0.15 + vec2<f32>(wp.y * 0.05)) * 0.4;
+    rad = shade(alb * (0.90 + 0.20 * worn), n);
   }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
@@ -393,7 +416,7 @@ struct VSOut {
   else if (dth > i.info.w) { discard; }
   ${arrW('TINT', TREE_TINTS)}
   let alb = tex.rgb * 5.0 * TINT[min(u32(i.info.x), ${TREE_TINTS.length - 1}u)] * i.info.y;
-  return finish(alb, i.wpos, i.pos.xy);
+  return finish(alb * vec3<f32>(${IMPOSTOR_GAIN.map(x => x.toFixed(4)).join(', ')}), i.wpos, i.pos.xy);
 }`;
 const WGSL_POINT = WGSL_GLOBAL + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32>, @location(3) @interpolate(flat) info: vec2<f32> };
@@ -422,6 +445,10 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let lamp = LAMP[min(slot, 2u)];
     if (slot == on) { return finish(lamp, i.wpos, i.pos.xy); }
     return finish(shade(lamp * 0.01, n), i.wpos, i.pos.xy);
+  }
+  if (i.col.x > 1.0 && i.col.x < 2.0) {
+    alb = vec3<f32>(i.col.x - 1.0, i.col.yz);
+    return finish(shade(alb, n) + alb * ${LAMP_HEAD}, i.wpos, i.pos.xy);
   }
   if (i.col.x >= 2.0) {
     ${arrW('SIGN', SIGN_COLS)}
@@ -796,7 +823,7 @@ void main() {
   if (dth > uOrigin.w) discard;
   vec3 V = normalize(-vRel);
   vec3 rad;
-  if (kind == 2u) rad = shade(vFac.xyz, n);
+  if (kind == 2u) rad = shade(vFac.xyz, n)${LIT ? ' + WIN_GLOW * 0.35 * (1.0 - abs(n.y))' : ''};
   else if (kind == 1u) rad = shade(cRoof, n);
   else rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V);
   oC = finish(rad, vW, gl_FragCoord.xy);
@@ -836,7 +863,7 @@ void main() {
     vec3 R = reflect(normalize(vRel), n);
     oC = finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), vW, gl_FragCoord.xy); return;
   }
-  oC = finish(shade(alb, n), vW, gl_FragCoord.xy);
+  oC = finish(shade(alb, n)${LIT ? ' + alb * vec3(${STREET.join(', ')}) * ((mat > 2.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0)' : ''}, vW, gl_FragCoord.xy);
 }`;
 const GL_T_VS = `#version 300 es
 precision highp float;
@@ -907,6 +934,10 @@ void main() {
     vec3 lamp = LAMP[min(slot, 2u)];
     oC = slot == on ? finish(lamp, vW, gl_FragCoord.xy) : finish(shade(lamp * 0.01, n), vW, gl_FragCoord.xy); return;
   }
+  if (vCol.x > 1.0 && vCol.x < 2.0) {
+    alb = vec3(vCol.x - 1.0, vCol.yz);
+    oC = finish(shade(alb, n) + alb * ${LAMP_HEAD}, vW, gl_FragCoord.xy); return;
+  }
   if (vCol.x >= 2.0) {
     ${arrG('SIGN', SIGN_COLS)}
     alb = SIGN[uint(vInfo.x * 37.0) % ${SIGN_COLS.length}u];
@@ -949,11 +980,27 @@ void main() {
   if (dot(n, vRel) > 0.0) n = -n;
   uint fl = uint(vCol.a * 255.0 + 0.5);
   vec3 alb = srgb2lin(vCol.rgb);
-  vec3 rad = shade(alb, n);
-  if ((fl & 3u) != 0u) {
-    vec3 R = reflect(normalize(vRel), n);
-    float k = (fl & 1u) != 0u ? 0.22 : 0.10;
-    rad = rad * (1.0 - k * 0.5) + skyRad(R) * k * 0.35 + SUN_COL * k * pow(max(dot(R, SUN_DIR), 0.0), 48.0);
+  vec3 wp = vW;
+  vec3 V = -normalize(vRel);
+  vec3 R = reflect(-V, n);
+  float F = pow(1.0 - max(dot(n, V), 0.0), 5.0);
+  float glint = max(dot(R, SUN_DIR), 0.0);
+  vec3 rad;
+  if ((fl & 12u) != 0u) {
+    rad = shade(alb, n) * 0.30 + skyRad(R) * (0.08 + 0.80 * F) + SUN_COL * 0.30 * pow(glint, 220.0);${LIT ? `
+    vec3 t = normalize(vec3(-n.z, 0.0, n.x) + vec3(1e-4, 0.0, 0.0));
+    vec2 cell = abs(n.y) > 0.7 ? floor(wp.xz / 4.0) : floor(vec2(dot(wp.xz, t.xz) / 3.2, wp.y / 3.8));
+    float h = hash21(cell * 0.37 + vec2(5.1, 1.3));
+    vec3 tone = fract(h * 41.0) < 0.5 ? vec3(0.82, 0.90, 1.0) : vec3(1.0, 0.72, 0.42);
+    float on = step(0.45, h) * (0.4 + 0.7 * fract(h * 23.0));
+    rad += ((fl & 8u) != 0u ? vec3(1.0, 0.70, 0.36) * ${LIT_K} * 1.8 : tone * on * ${LIT_K}) * (1.0 - F);` : ''}
+  } else if ((fl & 1u) != 0u) {
+    rad = shade(alb, n) * 0.6 + alb * (skyRad(R) * (0.35 + 0.5 * F) + SUN_COL * 0.8 * pow(glint, 64.0));
+  } else if ((fl & 2u) != 0u) {
+    rad = shade(alb, n) * (1.0 - 0.3 * F) + skyRad(R) * (0.04 + 0.5 * F) + SUN_COL * 0.15 * pow(glint, 64.0);
+  } else {
+    float worn = vnoise(vec2(wp.x + wp.z, wp.y * 0.3) * 0.7) * 0.6 + vnoise(wp.xz * 0.15 + vec2(wp.y * 0.05)) * 0.4;
+    rad = shade(alb * (0.90 + 0.20 * worn), n);
   }
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
@@ -1043,7 +1090,7 @@ void main() {
   else if (dth > vInfo.w) discard;
   ${arrG('TINT', TREE_TINTS)}
   vec3 alb = tex.rgb * 5.0 * TINT[min(uint(vInfo.x), ${TREE_TINTS.length - 1}u)] * vInfo.y;
-  oC = finish(alb, vW, gl_FragCoord.xy);
+  oC = finish(alb * vec3(${IMPOSTOR_GAIN.map(x => x.toFixed(4)).join(', ')}), vW, gl_FragCoord.xy);
 }`;
 
 function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
@@ -1339,7 +1386,9 @@ let R = null; // active backend
 export async function pickBackend(stage, atlas, area, treeAtlas = null, leafPixels = null) {
   if (navigator.gpu) {
     try {
-      const ad = (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) || (await navigator.gpu.requestAdapter());
+      // Chrome ignores powerPreference on Windows (crbug.com/369219127) and logs a warning; ask once, no option there.
+      const isWindows = /Windows/i.test(navigator.userAgent || '');
+      const ad = await (isWindows ? navigator.gpu.requestAdapter() : navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }));
       if (ad) { const dev = await ad.requestDevice(); return await makeWGPU(dev, stage, atlas, area, treeAtlas, leafPixels); }
     } catch (e) { console.warn('WebGPU 초기화 실패, WebGL2로 전환:', e); }
   }
