@@ -174,20 +174,3 @@ export function decodeInstances(td, bytes, isTree) {
   }
   return { inst: out, kinds };
 }
-export function staticCone() {
-  const sides = 5, rad = 1.8, hgt = 5.6, out = [];
-  for (let i = 0; i < sides; i++) {
-    const a0 = 2 * Math.PI * i / sides, a1 = 2 * Math.PI * (i + 1) / sides;
-    const p0 = [rad * Math.sin(a0), 0, rad * Math.cos(a0)], p1 = [rad * Math.sin(a1), 0, rad * Math.cos(a1)], ap = [0, hgt, 0];
-    const n = v3.norm([Math.sin((a0 + a1) / 2), 0.45, Math.cos((a0 + a1) / 2)]);
-    for (const p of [ap, p1, p0]) out.push(p[0], p[1], p[2], n[0], n[1], n[2]);
-  }
-  return new Float32Array(out);
-}
-export function staticOcta() {
-  const op = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
-  const of = [[0, 2, 4], [4, 2, 1], [1, 2, 5], [5, 2, 0], [0, 4, 3], [4, 1, 3], [1, 5, 3], [5, 0, 3]];
-  const out = [];
-  for (const f of of) for (const i of f) { const p = op[i]; out.push(p[0], p[1] + 2.0, p[2], 0, 1, 0); }
-  return new Float32Array(out);
-}

@@ -1,8 +1,45 @@
 // Rendering backends: WebGPU/WGSL (primary) and WebGL2/GLSL ES 3.00 (automatic fallback).
 import { v3 } from './math.js';
-import { BLK, MARGIN, decodeTerrain, decodeInstances, staticCone, staticOcta } from './pack.js';
+import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
+import { buildPropMeshes, instanceGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_TINTS, SIGN_COLS } from './props.js';
 import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, CLEAR } from './shading.js';
-const CONE_V = staticCone(), OCTA_V = staticOcta();
+const PROPS = buildPropMeshes();
+const PROP_VCOUNT = PROPS.data.length / 9;
+const f3 = (v, t) => `vec3${t}(${v.map(x => x.toFixed(4)).join(', ')})`;
+const arrW = (name, rows) => `var ${name} = array<vec3<f32>, ${rows.length}>(${rows.map(r => f3(r, '<f32>')).join(', ')});`;
+const arrG = (name, rows) => `vec3 ${name}[${rows.length}] = vec3[${rows.length}](${rows.map(r => f3(r, '')).join(', ')});`;
+const fl = v => v.toFixed(1);
+// signal lamps when lit (radiance before tone mapping) and the share of signals showing red / amber / green
+const LAMPS = [[4.5, 0.35, 0.15], [4.2, 2.3, 0.25], [0.25, 3.6, 2.0]];
+/** Issues the prop draws of one tile through `draw`, one per kind and 240 m cell, skipping cells that lie behind
+ * the camera or too far away for that kind (the shader fades and switches detail per instance within a cell).
+ * Returns the triangles submitted. */
+export const PROP_STATS = { tris: 0, acc: 0 };   // triangles the props submitted last frame (for measuring)
+function visibleCell(g, vp) {
+  // the cell's bounding sphere against the four side planes of the view volume (built from rows of the clip matrix)
+  const R = i => [vp[i], vp[4 + i], vp[8 + i], vp[12 + i]], r0 = R(0), r1 = R(1), r3 = R(3);
+  for (const [a, sg] of [[r0, 1], [r0, -1], [r1, 1], [r1, -1]]) {
+    const n = [r3[0] + sg * a[0], r3[1] + sg * a[1], r3[2] + sg * a[2]], d = r3[3] + sg * a[3];
+    if (n[0] * g.x + n[1] * g.y + n[2] * g.z + d < -g.r * Math.hypot(n[0], n[1], n[2])) return false;
+  }
+  return true;
+}
+function propDraws(td, eye, draw, vp) {
+  let tris = 0;
+  const dist = g => Math.max(0, Math.hypot(eye[0] - g.x, eye[2] - g.z) - g.r);
+  if (td.trees && td.trees.count) for (const g of td.trees.groups) {
+    const d = dist(g);
+    if (d >= TREE_FAR || !visibleCell(g, vp)) continue;
+    if (d < TREE_NEAR) { const r = PROPS.ranges.treeNear[g.kind]; draw('tree', true, r, g, td.trees); tris += r[1] / 3 * g.count; }
+    const r = PROPS.ranges.treeFar[g.kind]; draw('tree', false, r, g, td.trees); tris += r[1] / 3 * g.count;
+  }
+  if (td.points && td.points.count) for (const g of td.points.groups) {
+    if (dist(g) >= (POINT_FAR[g.kind] ?? 0) || !visibleCell(g, vp)) continue;
+    const r = PROPS.ranges.point[g.kind]; draw('point', false, r, g, td.points); tris += r[1] / 3 * g.count;
+  }
+  PROP_STATS.acc += tris;
+  return tris;
+}
 // ======================================================================
 // WebGPU / WGSL backend
 // ======================================================================
@@ -113,36 +150,73 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let forest = mix(vec3<f32>(0.024, 0.044, 0.018), vec3<f32>(0.066, 0.100, 0.035), smoothstep(0.28, 0.78, cn)) * (0.8 + 0.4 * nz);
   return finish(shade(mix(built, forest, wood), n), i.wpos, i.pos.xy);
 }`;
-const WGSL_TREE = WGSL_GLOBAL + `
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32> };
-@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) inst: vec4<f32>) -> VSOut {
+// Trees: one mesh per shape, near and far detail drawn by separate pipelines; each keeps only the instances on its
+// side of TREE_NEAR. w = (shape * 16 + tint) * 256 + height in decimetres. Crowns use wrap lighting and darken
+// towards their underside, with leaf clumps from noise.
+const WGSL_TREE = near => WGSL_GLOBAL + `
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32>, @location(3) ly: f32, @location(4) @interpolate(flat) info: vec2<f32> };
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(3) vc: vec3<f32>, @location(2) inst: vec4<f32>) -> VSOut {
   var o: VSOut;
-  let sp = floor(inst.w / 100.0 + 0.5);
-  let sc = inst.w - sp * 100.0;
-  let s = 0.55 + sc * 0.17;
-  let wp = inst.xyz + p * s;
-  o.pos = G.viewProj * vec4<f32>(wp, 1.0); o.wpos = wp; o.nrm = nrm;
-  let k = u32(sp) % 6u;
-  var greens = array<vec3<f32>, 6>(vec3<f32>(0.035, 0.075, 0.022), vec3<f32>(0.045, 0.090, 0.028), vec3<f32>(0.030, 0.062, 0.020), vec3<f32>(0.060, 0.100, 0.030), vec3<f32>(0.040, 0.082, 0.032), vec3<f32>(0.055, 0.085, 0.026));
-  o.col = greens[k];
+  let code = u32(inst.w + 0.5);
+  let s = f32(code & 255u) * 0.01;
+  let a = hash21(inst.xz * 0.37) * 6.2831853;
+  let c = cos(a); let sn = sin(a);
+  let wp = inst.xyz + vec3<f32>(p.x * c + p.z * sn, p.y, -p.x * sn + p.z * c) * s;
+  let d = distance(inst.xz, G.camPos.xz);
+  let keep = ${near ? 'd <= ' + fl(TREE_NEAR) : 'd > ' + fl(TREE_NEAR)};
+  o.pos = select(vec4<f32>(2.0, 2.0, 2.0, 1.0), G.viewProj * vec4<f32>(wp, 1.0), keep);
+  o.wpos = wp; o.nrm = vec3<f32>(nrm.x * c + nrm.z * sn, nrm.y, -nrm.x * sn + nrm.z * c); o.col = vc; o.ly = p.y;
+  o.info = vec2<f32>(f32((code >> 8u) & 15u) + hash21(inst.xz * 1.7) * 0.9, 1.0 - smoothstep(${fl(TREE_FAR * 0.85)}, ${fl(TREE_FAR)}, d));
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
-  return finish(shade(i.col, normalize(i.nrm)), i.wpos, i.pos.xy);
+  ditherDiscard(i.pos.xy, i.info.y);
+  let n = faceCamRel(normalize(i.nrm), i.wpos - G.camPos.xyz);
+  if (i.col.x < 0.0) {
+    ${arrW('TINT', TREE_TINTS)}
+    let leaf = 0.7 + 0.6 * vnoise(i.wpos.xz * 1.3 + vec2<f32>(i.wpos.y * 0.9, 0.0));
+    let ao = mix(0.5, 1.0, clamp((i.ly - 2.5) / 6.5, 0.0, 1.0));
+    let alb = TINT[min(u32(i.info.x), ${TREE_TINTS.length - 1}u)] * (-i.col.x) * leaf * ao * (0.66 + 0.3 * fract(i.info.x));
+    let wrap = max((dot(n, SUN_DIR) + 0.4) / 1.4, 0.0);
+    return finish(alb * (SUN_COL * wrap * 0.9 + ambient(n)), i.wpos, i.pos.xy);
+  }
+  return finish(shade(i.col, n), i.wpos, i.pos.xy);
 }`;
+// Street furniture: one mesh per kind; w = kind * 256 + yaw. Each kind fades out at its own distance.
 const WGSL_POINT = WGSL_GLOBAL + `
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec3<f32> };
-@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) inst: vec4<f32>) -> VSOut {
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32>, @location(3) @interpolate(flat) info: vec2<f32> };
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(3) vc: vec3<f32>, @location(2) inst: vec4<f32>) -> VSOut {
   var o: VSOut;
-  let wp = inst.xyz + p * 1.25;
-  o.pos = G.viewProj * vec4<f32>(wp, 1.0); o.wpos = wp;
-  let k = u32(inst.w + 0.5);
-  var cols = array<vec3<f32>, 3>(vec3<f32>(1.0, 0.65, 0.13), vec3<f32>(0.08, 0.33, 1.0), vec3<f32>(1.0, 0.10, 0.10));
-  o.col = cols[min(k, 2u)];
+  let code = u32(inst.w + 0.5);
+  let a = f32(code & 255u) * (6.2831853 / 256.0);
+  let c = cos(a); let sn = sin(a);
+  let wp = inst.xyz + vec3<f32>(p.x * c + p.z * sn, p.y, -p.x * sn + p.z * c);
+  var far = array<f32, ${POINT_FAR.length}>(${POINT_FAR.map(fl).join(', ')});
+  let fd = far[min(code >> 8u, ${POINT_FAR.length - 1}u)];
+  let d = distance(inst.xz, G.camPos.xz);
+  o.pos = G.viewProj * vec4<f32>(wp, 1.0); o.wpos = wp; o.col = vc;
+  o.nrm = vec3<f32>(nrm.x * c + nrm.z * sn, nrm.y, -nrm.x * sn + nrm.z * c);
+  o.info = vec2<f32>(hash21(inst.xz * 0.71), 1.0 - smoothstep(fd * 0.85, fd, d));
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
-  return finish(i.col * 0.9, i.wpos, i.pos.xy);
+  ditherDiscard(i.pos.xy, i.info.y);
+  let n = faceCamRel(normalize(i.nrm), i.wpos - G.camPos.xyz);
+  var alb = i.col;
+  if (i.col.x >= 3.0) {
+    ${arrW('LAMP', LAMPS)}
+    let slot = u32(i.col.x - 2.5);
+    let on = select(select(2u, 1u, i.info.x < 0.58), 0u, i.info.x < 0.5);
+    let lamp = LAMP[min(slot, 2u)];
+    if (slot == on) { return finish(lamp, i.wpos, i.pos.xy); }
+    return finish(shade(lamp * 0.01, n), i.wpos, i.pos.xy);
+  }
+  if (i.col.x >= 2.0) {
+    ${arrW('SIGN', SIGN_COLS)}
+    alb = SIGN[u32(i.info.x * 37.0) % ${SIGN_COLS.length}u];
+  }
+  let R = reflect(normalize(i.wpos - G.camPos.xyz), n);
+  return finish(shade(alb, n) + SUN_COL * 0.04 * pow(max(dot(R, SUN_DIR), 0.0), 20.0), i.wpos, i.pos.xy);
 }`;
 
 const WGSL_BG = WGSL_GLOBAL + `
@@ -240,8 +314,8 @@ async function makeWGPU(device, stage, atlas) {
   const pBuilding = mk(WGSL_BUILDING, [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }, { shaderLocation: 1, offset: 8, format: 'unorm16x4' }] }]);
   const pColored = mk(WGSL_COLORED, [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }] }, { arrayStride: 4, attributes: [{ shaderLocation: 1, offset: 0, format: 'unorm8x4' }] }]);
   const pTerrain = mk(WGSL_TERRAIN, [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }]);
-  const vblInst = [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }, { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }];
-  const pTree = mk(WGSL_TREE, vblInst), pPoint = mk(WGSL_POINT, vblInst);
+  const vblInst = [{ arrayStride: PROPS.stride, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 3, offset: 24, format: 'float32x3' }] }, { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }];
+  const pTreeNear = mk(WGSL_TREE(true), vblInst), pTreeFar = mk(WGSL_TREE(false), vblInst), pPoint = mk(WGSL_POINT, vblInst);
   const pBg = device.createRenderPipeline({
     layout,
     vertex: { module: device.createShaderModule({ code: WGSL_BG }), entryPoint: 'vs' },
@@ -257,7 +331,7 @@ async function makeWGPU(device, stage, atlas) {
     else { const pad = new Uint8Array(size); pad.set(new Uint8Array(data.buffer, data.byteOffset, len)); device.queue.writeBuffer(b, 0, pad); }
     return b;
   };
-  const coneVB = wbuf(CONE_V, GPUBufferUsage.VERTEX), octaVB = wbuf(OCTA_V, GPUBufferUsage.VERTEX);
+  const propVB = wbuf(PROPS.data, GPUBufferUsage.VERTEX);
   const gdata = new Float32Array(32);
   let msaaTex, depthTex, msaaView, depthView;
   function resize() {
@@ -295,8 +369,8 @@ async function makeWGPU(device, stage, atlas) {
       const vb = wbuf(bytes.subarray(0, n * 16), GPUBufferUsage.VERTEX), ib = wbuf(bytes.subarray(n * 16, n * 16 + m * 2), GPUBufferUsage.INDEX);
       return { type: 'building', vb, ib, indexCount: m, destroy() { vb.destroy(); ib.destroy(); } };
     },
-    buildTrees(td, bytes) { const vb = wbuf(decodeInstances(td, bytes, true), GPUBufferUsage.VERTEX); return { type: 'tree', vb, count: bytes.byteLength >> 3, destroy() { vb.destroy(); } }; },
-    buildPoints(td, bytes) { const vb = wbuf(decodeInstances(td, bytes, false), GPUBufferUsage.VERTEX); return { type: 'point', vb, count: bytes.byteLength >> 3, destroy() { vb.destroy(); } }; },
+    buildTrees(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, true); const vb = wbuf(inst, GPUBufferUsage.VERTEX); return { type: 'tree', vb, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { vb.destroy(); } }; },
+    buildPoints(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, false); const vb = wbuf(inst, GPUBufferUsage.VERTEX); return { type: 'point', vb, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { vb.destroy(); } }; },
     render(st) {
       const { eye, target, vp, now, tiles, landmarks } = st;
       gdata.set(vp, 0); gdata.set([eye[0], eye[1], eye[2], 1], 16); gdata.set([-0.52, 0.78, 0.34, now * 0.001], 20);
@@ -319,13 +393,15 @@ async function makeWGPU(device, stage, atlas) {
       });
       pass.setBindGroup(0, gbg);
       if (horizonCfg) { pass.setBindGroup(1, bgTileBg); pass.setPipeline(pBg); pass.draw(3); }
-      let tris = 0;
+      let tris = 0; PROP_STATS.tris = PROP_STATS.acc; PROP_STATS.acc = 0;
       for (const td of tiles) {
         const bg = td.baseUbo.bg;
         if (td.terrain) { pass.setPipeline(pTerrain); pass.setBindGroup(1, bg); pass.setVertexBuffer(0, td.terrain.vb); pass.setIndexBuffer(td.terrain.ib, 'uint16'); pass.drawIndexed(td.terrain.indexCount); tris += td.terrain.indexCount / 3; }
         if (td.ground) { pass.setPipeline(pColored); pass.setBindGroup(1, bg); pass.setVertexBuffer(0, td.ground.posVB); pass.setVertexBuffer(1, td.ground.colVB); pass.setIndexBuffer(td.ground.ib, 'uint16'); pass.drawIndexed(td.ground.indexCount); tris += td.ground.indexCount / 3; }
-        if (td.trees && td.trees.count) { pass.setPipeline(pTree); pass.setBindGroup(1, bg); pass.setVertexBuffer(0, coneVB); pass.setVertexBuffer(1, td.trees.vb); pass.draw(CONE_V.length / 6, td.trees.count); tris += (CONE_V.length / 18) * td.trees.count; }
-        if (td.points && td.points.count) { pass.setPipeline(pPoint); pass.setBindGroup(1, bg); pass.setVertexBuffer(0, octaVB); pass.setVertexBuffer(1, td.points.vb); pass.draw(OCTA_V.length / 6, td.points.count); tris += (OCTA_V.length / 18) * td.points.count; }
+        tris += propDraws(td, eye, (kind, near, range, g, buf) => {
+          pass.setPipeline(kind === 'point' ? pPoint : near ? pTreeNear : pTreeFar); pass.setBindGroup(1, bg);
+          pass.setVertexBuffer(0, propVB); pass.setVertexBuffer(1, buf.vb); pass.draw(range[1], g.count, range[0], g.first);
+        }, vp);
         for (const recs of td.visuals.values()) for (const rec of recs) {
           if (rec.alpha <= 0.004) continue;
           pass.setPipeline(pBuilding); pass.setBindGroup(1, rec.ubo.bg); pass.setVertexBuffer(0, rec.res.vb); pass.setIndexBuffer(rec.res.ib, 'uint16');
@@ -427,22 +503,56 @@ void main() {
   vec3 forest = mix(vec3(0.024, 0.044, 0.018), vec3(0.066, 0.100, 0.035), smoothstep(0.28, 0.78, cn)) * (0.8 + 0.4 * nz);
   oC = finish(shade(mix(built, forest, wood), n), vW, gl_FragCoord.xy);
 }`;
-const GL_TREE_VS = `#version 300 es
+const GL_PROP_VS = (tree, near) => `#version 300 es
 precision highp float;
-layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec4 aInst;
-uniform mat4 uVP;
-out vec3 vW; out vec3 vN; out vec3 vCol;
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec4 aInst; layout(location=3) in vec3 aCol;
+uniform mat4 uVP; uniform vec4 uCam;
+out vec3 vW; out vec3 vN; out vec3 vCol; out float vLy; flat out vec2 vInfo;
+float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 void main() {
-  float sp = floor(aInst.w / 100.0 + 0.5); float sc = aInst.w - sp * 100.0; float s = 0.55 + sc * 0.17;
-  vec3 wp = aInst.xyz + aPos * s; vW = wp; vN = aNrm;
-  int k = int(mod(sp, 6.0));
-  vec3 greens[6] = vec3[6](vec3(0.035, 0.075, 0.022), vec3(0.045, 0.090, 0.028), vec3(0.030, 0.062, 0.020), vec3(0.060, 0.100, 0.030), vec3(0.040, 0.082, 0.032), vec3(0.055, 0.085, 0.026));
-  vCol = greens[k];
-  gl_Position = uVP * vec4(wp, 1.0);
+  uint code = uint(aInst.w + 0.5);
+  float d = distance(aInst.xz, uCam.xz);
+  ${tree ? `float s = float(code & 255u) * 0.01;
+  float a = hash21(aInst.xz * 0.37) * 6.2831853;` : `float s = 1.0;
+  float a = float(code & 255u) * (6.2831853 / 256.0);`}
+  float c = cos(a), sn = sin(a);
+  vec3 wp = aInst.xyz + vec3(aPos.x * c + aPos.z * sn, aPos.y, -aPos.x * sn + aPos.z * c) * s;
+  vW = wp; vN = vec3(aNrm.x * c + aNrm.z * sn, aNrm.y, -aNrm.x * sn + aNrm.z * c); vCol = aCol; vLy = aPos.y;
+  ${tree ? `vInfo = vec2(float((code >> 8u) & 15u) + hash21(aInst.xz * 1.7) * 0.9, 1.0 - smoothstep(${fl(TREE_FAR * 0.85)}, ${fl(TREE_FAR)}, d));
+  bool keep = ${near ? 'd <= ' + fl(TREE_NEAR) : 'd > ' + fl(TREE_NEAR)};` : `float far[${POINT_FAR.length}] = float[${POINT_FAR.length}](${POINT_FAR.map(fl).join(', ')});
+  float fd = far[min(code >> 8u, ${POINT_FAR.length - 1}u)];
+  vInfo = vec2(hash21(aInst.xz * 0.71), 1.0 - smoothstep(fd * 0.85, fd, d));
+  bool keep = true;`}
+  gl_Position = keep ? uVP * vec4(wp, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
 }`;
-const GL_TREE_FS = GLS_PRE + `
-in vec3 vW; in vec3 vN; in vec3 vCol; out vec4 oC;
-void main() { oC = finish(shade(vCol, normalize(vN)), vW, gl_FragCoord.xy); }`;
+const GL_PROP_FS = tree => GLS_PRE + `
+in vec3 vW; in vec3 vN; in vec3 vCol; in float vLy; flat in vec2 vInfo; out vec4 oC;
+void main() {
+  if (fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) > vInfo.y) discard;
+  vec3 n = faceCamRel(normalize(vN), vW - uCam.xyz);
+  ${tree ? `if (vCol.x < 0.0) {
+    ${arrG('TINT', TREE_TINTS)}
+    float leaf = 0.7 + 0.6 * vnoise(vW.xz * 1.3 + vec2(vW.y * 0.9, 0.0));
+    float ao = mix(0.5, 1.0, clamp((vLy - 2.5) / 6.5, 0.0, 1.0));
+    vec3 alb = TINT[min(uint(vInfo.x), ${TREE_TINTS.length - 1}u)] * (-vCol.x) * leaf * ao * (0.66 + 0.3 * fract(vInfo.x));
+    float wrap = max((dot(n, SUN_DIR) + 0.4) / 1.4, 0.0);
+    oC = finish(alb * (SUN_COL * wrap * 0.9 + ambient(n)), vW, gl_FragCoord.xy); return;
+  }
+  oC = finish(shade(vCol, n), vW, gl_FragCoord.xy);` : `vec3 alb = vCol;
+  if (vCol.x >= 3.0) {
+    ${arrG('LAMP', LAMPS)}
+    uint slot = uint(vCol.x - 2.5);
+    uint on = vInfo.x < 0.5 ? 0u : (vInfo.x < 0.58 ? 1u : 2u);
+    vec3 lamp = LAMP[min(slot, 2u)];
+    oC = slot == on ? finish(lamp, vW, gl_FragCoord.xy) : finish(shade(lamp * 0.01, n), vW, gl_FragCoord.xy); return;
+  }
+  if (vCol.x >= 2.0) {
+    ${arrG('SIGN', SIGN_COLS)}
+    alb = SIGN[uint(vInfo.x * 37.0) % ${SIGN_COLS.length}u];
+  }
+  vec3 R = reflect(normalize(vW - uCam.xyz), n);
+  oC = finish(shade(alb, n) + SUN_COL * 0.04 * pow(max(dot(R, SUN_DIR), 0.0), 20.0), vW, gl_FragCoord.xy);`}
+}`;
 const GL_BG_VS = `#version 300 es
 precision highp float;
 out vec2 vNdc;
@@ -466,22 +576,6 @@ void main() {
   float n = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
   oC = vec4(c + n / 255.0, 1.0);
 }`;
-const GL_POINT_VS = `#version 300 es
-precision highp float;
-layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec4 aInst;
-uniform mat4 uVP;
-out vec3 vW; out vec3 vCol;
-void main() {
-  vec3 wp = aInst.xyz + aPos * 1.25; vW = wp;
-  int k = int(aInst.w + 0.5);
-  vec3 cols[3] = vec3[3](vec3(1.0, 0.65, 0.13), vec3(0.08, 0.33, 1.0), vec3(1.0, 0.10, 0.10));
-  vCol = cols[min(k, 2)];
-  gl_Position = uVP * vec4(wp, 1.0);
-}`;
-const GL_POINT_FS = GLS_PRE + `
-in vec3 vW; in vec3 vCol; out vec4 oC;
-void main() { oC = finish(vCol * 0.9, vW, gl_FragCoord.xy); }`;
-
 function makeWGL(stage, atlas) {
   const canvas = document.createElement('canvas');
   stage.appendChild(canvas);
@@ -495,7 +589,7 @@ function makeWGL(stage, atlas) {
     for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name] = gl.getUniformLocation(p, info.name); }
     return { p, u };
   }
-  const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTR = prog(GL_TREE_VS, GL_TREE_FS), PP = prog(GL_POINT_VS, GL_POINT_FS), PBG = prog(GL_BG_VS, GL_BG_FS);
+  const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTRN = prog(GL_PROP_VS(true, true), GL_PROP_FS(true)), PTRF = prog(GL_PROP_VS(true, false), GL_PROP_FS(true)), PP = prog(GL_PROP_VS(false), GL_PROP_FS(false)), PBG = prog(GL_BG_VS, GL_BG_FS);
   function texArray(arr, size, layers, levels) {
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
@@ -533,8 +627,7 @@ function makeWGL(stage, atlas) {
     horizonCfg = { elMin: hz.elMin, elMax: hz.elMax, k: 1 / (hz.elMax - hz.elMin) };
   }
   const bgVao = gl.createVertexArray();
-  const coneBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, coneBuf); gl.bufferData(gl.ARRAY_BUFFER, CONE_V, gl.STATIC_DRAW);
-  const octaBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, octaBuf); gl.bufferData(gl.ARRAY_BUFFER, OCTA_V, gl.STATIC_DRAW);
+  const propBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, propBuf); gl.bufferData(gl.ARRAY_BUFFER, PROPS.data, gl.STATIC_DRAW);
   const buf = (target, data) => { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; };
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -544,8 +637,9 @@ function makeWGL(stage, atlas) {
   function instVao(geomBuf, instData) {
     const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, geomBuf);
-    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
-    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, PROPS.stride, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, PROPS.stride, 12);
+    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 3, gl.FLOAT, false, PROPS.stride, 24);
     const ib = buf(gl.ARRAY_BUFFER, instData);
     gl.bindBuffer(gl.ARRAY_BUFFER, ib);
     gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 16, 0); gl.vertexAttribDivisor(2, 1);
@@ -593,8 +687,8 @@ function makeWGL(stage, atlas) {
       gl.bindVertexArray(null); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
       return { type: 'building', vao, vb, ib, indexCount: m, count: n, destroy() { gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } };
     },
-    buildTrees(td, bytes) { const inst = decodeInstances(td, bytes, true); const { vao, ib } = instVao(coneBuf, inst); return { type: 'tree', vao, ib, count: bytes.byteLength >> 3, destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
-    buildPoints(td, bytes) { const inst = decodeInstances(td, bytes, false); const { vao, ib } = instVao(octaBuf, inst); return { type: 'point', vao, ib, count: bytes.byteLength >> 3, destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
+    buildTrees(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, true); const { vao, ib } = instVao(propBuf, inst); return { type: 'tree', vao, ib, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
+    buildPoints(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, false); const { vao, ib } = instVao(propBuf, inst); return { type: 'point', vao, ib, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
     render(st) {
       const { vp, eye, target, now, tiles, landmarks } = st;
       gl.viewport(0, 0, canvas.width, canvas.height);
@@ -614,7 +708,7 @@ function makeWGL(stage, atlas) {
         gl.bindVertexArray(bgVao); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.bindVertexArray(null);
         gl.depthMask(true); gl.enable(gl.DEPTH_TEST);
       }
-      let tris = 0;
+      let tris = 0; PROP_STATS.tris = PROP_STATS.acc; PROP_STATS.acc = 0;
       for (const td of tiles) {
         const e = td.entry, ox = e.originX - MARGIN, oz = e.originZ - MARGIN, qr = e.qRange;
         if (td.terrain) {
@@ -625,12 +719,12 @@ function makeWGL(stage, atlas) {
           setGlobals(PC, vp, eye, now); gl.uniform4f(PC.u.uOrigin, ox, oz, qr, 1);
           gl.bindVertexArray(td.ground.vao); gl.drawElements(gl.TRIANGLES, td.ground.indexCount, gl.UNSIGNED_SHORT, 0); tris += td.ground.indexCount / 3;
         }
-        if (td.trees && td.trees.count) {
-          setGlobals(PTR, vp, eye, now); gl.bindVertexArray(td.trees.vao); gl.drawArraysInstanced(gl.TRIANGLES, 0, CONE_V.length / 6, td.trees.count); tris += (CONE_V.length / 18) * td.trees.count;
-        }
-        if (td.points && td.points.count) {
-          setGlobals(PP, vp, eye, now); gl.bindVertexArray(td.points.vao); gl.drawArraysInstanced(gl.TRIANGLES, 0, OCTA_V.length / 6, td.points.count); tris += (OCTA_V.length / 18) * td.points.count;
-        }
+        tris += propDraws(td, eye, (kind, near, range, g, buf) => {
+          setGlobals(kind === 'point' ? PP : near ? PTRN : PTRF, vp, eye, now); gl.bindVertexArray(buf.vao);
+          // no base instance in WebGL2: point the instance attribute at this kind's run instead
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf.ib); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 16, g.first * 16);
+          gl.drawArraysInstanced(gl.TRIANGLES, range[0], range[1], g.count);
+        }, vp);
         for (const recs of td.visuals.values()) for (const rec of recs) {
           if (rec.alpha <= 0.004) continue;
           setGlobals(PB, vp, eye, now); gl.uniform4f(PB.u.uOrigin, ox, oz, qr, rec.alpha);

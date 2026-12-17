@@ -860,6 +860,12 @@ POINT_KIND = {("lamps", None): 0, ("stops", None): 1, ("signals", None): 2, ("si
 def _inside_tile(pt):
     return abs(pt[0]) <= TILE_HALF and abs(pt[1]) <= TILE_HALF
 
+def _cell(x, z):
+    """Which of the tile's 4x4 cells (240 m) a point is in: within a kind, instances are sorted by it, so the viewer
+    can drop whole cells that are too far away or behind the camera (props.js cellOf mirrors this)."""
+    cx = min(3, max(0, int((x + TILE_HALF) // 240.0))); cz = min(3, max(0, int((z + TILE_HALF) // 240.0)))
+    return cz * 4 + cx
+
 def build_trees(d, terrain):
     rows = []
     for it in (d.get("vegetation") or {}).get("trees", []):
@@ -871,7 +877,7 @@ def build_trees(d, terrain):
         h = h * (0.82 + 0.36 * ((hsh & 255) / 255.0))
         rows.append((shape, pt[0], pt[1], float(terrain.at(pt[0], pt[1])), shape * 16 + tint, min(255, int(round(h * 10)))))
     if not rows: return []
-    rows.sort(key=lambda r: r[0])
+    rows.sort(key=lambda r: (r[0], _cell(r[1], r[2])))
     xs, zs, ys = [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]
     data = quant(xs, 480.0).tobytes() + quant(zs, 480.0).tobytes() + qy(ys).tobytes() + np.array([r[4] for r in rows], dtype=np.uint8).tobytes() + np.array([r[5] for r in rows], dtype=np.uint8).tobytes()
     return [(2, 0, len(rows), 0, data)]
@@ -892,7 +898,7 @@ def build_points(d, terrain):
                 a = (int(hashlib.md5(str(it.get("id", "")).encode()).hexdigest()[:4], 16) / 65536.0) * 2 * math.pi
             rows.append((kind, pt[0], pt[1], float(terrain.at(pt[0], pt[1])), int(round(a / (2 * math.pi) * 256)) % 256))
     if not rows: return []
-    rows.sort(key=lambda r: r[0])
+    rows.sort(key=lambda r: (r[0], _cell(r[1], r[2])))
     xs, zs, ys = [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]
     data = quant(xs, 480.0).tobytes() + quant(zs, 480.0).tobytes() + qy(ys).tobytes() + np.array([r[0] for r in rows], dtype=np.uint8).tobytes() + np.array([r[4] for r in rows], dtype=np.uint8).tobytes()
     return [(3, 0, len(rows), 0, data)]
