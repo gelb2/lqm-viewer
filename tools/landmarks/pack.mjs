@@ -122,6 +122,116 @@ function simplify(bin, ratio, err, flags, tris = bin.tris) {
   const [out] = MeshoptSimplifier.simplifyWithAttributes(idx, P, 3, A, 6, [0.4, 0.4, 0.4, 1.2, 1.2, 1.2], null, target, err, flags);
   return out;
 }
+// ---- hidden layers: the originals lay faces a few centimetres over others (a wooden deck 1.2 cm over a roof, a stone
+// coping 2 cm proud of the wall it caps, planks over planks), or twice in one plane. Drawn two-sided, such pairs trade
+// places from frame to frame as soon as the depth buffer cannot tell their gap. Left out, at every level:
+// - a face with another face of the same facing in front of it, between STACK_MIN and STACK along its own normal,
+//   at its centre and three points near its corners (so it is covered there, not merely crossed);
+// - one of two faces of the same facing in one plane (the later), and a downward face in the plane of an upward one
+//   (the bottom of a slab of no thickness: from above it fights the top, from below it is under the ground).
+// - a face only partly in the plane of an earlier one (the same coping laid twice, its corners a few centimetres
+//   apart and its quad cut along the other diagonal) is pushed SINK back along its normal, so the earlier one is what
+//   shows where both lie.
+// Faces facing each other across a gap both stay: each is what is seen from its own side.
+// Models of different groups overlap too (a stone post of the city set in the cap of the fortress wall), so the faces
+// of one cell are tested against every bin of the cell and the edges of its neighbours'. Decisions are made on the
+// original positions and applied after every cell is done.
+const STACK = 0.03, STACK_MIN = 0.0015, SINK = 0.01;
+function hiddenLayers(own, around, lo, hi) {
+  const src = [];   // [bin, face index]
+  for (const bin of around) {
+    const mine = own.includes(bin), V = bin.v, T = bin.tris;
+    for (let t = 0; t < T.length / 3; t++) {
+      if (!mine) {
+        let near = true;
+        for (const ax of [0, 2]) {
+          const c = [V[T[t * 3]].p[ax], V[T[t * 3 + 1]].p[ax], V[T[t * 3 + 2]].p[ax]];
+          if (Math.max(...c) < lo[ax / 2] - 1 || Math.min(...c) > hi[ax / 2] + 1) near = false;
+        }
+        if (!near) continue;
+      }
+      src.push([bin, t, mine]);
+    }
+  }
+  const nt = src.length, tri = new Float64Array(nt * 9), nrm = new Float64Array(nt * 3), rank = new Float64Array(nt);
+  for (let t = 0; t < nt; t++) {
+    const [bin, f] = src[t], V = bin.v, T = bin.tris;
+    rank[t] = bin.rank * 2 ** 26 + f;
+    for (let k = 0; k < 3; k++) tri.set(V[T[f * 3 + k]].p, t * 9 + k * 3);
+    const q = t * 9;
+    const ux = tri[q + 3] - tri[q], uy = tri[q + 4] - tri[q + 1], uz = tri[q + 5] - tri[q + 2];
+    const wx = tri[q + 6] - tri[q], wy = tri[q + 7] - tri[q + 1], wz = tri[q + 8] - tri[q + 2];
+    let nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+    const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+    // facing: the side the model's own normals point to
+    let sx = 0, sy = 0, sz = 0; for (let k = 0; k < 3; k++) { const n = V[T[f * 3 + k]].n; sx += n[0]; sy += n[1]; sz += n[2]; }
+    if (nx * sx + ny * sy + nz * sz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    nrm[t * 3] = nx; nrm[t * 3 + 1] = ny; nrm[t * 3 + 2] = nz;
+  }
+  // uniform grid of 0.5 m cells over the faces' boxes
+  const G = 0.5, grid = new Map(), cellKey = (i, j, k) => (i * 73856093) ^ (j * 19349663) ^ (k * 83492791);
+  for (let t = 0; t < nt; t++) {
+    const q = t * 9; let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let k = 0; k < 9; k++) { lo[k % 3] = Math.min(lo[k % 3], tri[q + k]); hi[k % 3] = Math.max(hi[k % 3], tri[q + k]); }
+    const a = lo.map(x => Math.floor((x - STACK) / G)), b = hi.map(x => Math.floor((x + STACK) / G));
+    if ((b[0] - a[0] + 1) * (b[1] - a[1] + 1) * (b[2] - a[2] + 1) > 4096) continue;   // huge faces: never covered
+    for (let i = a[0]; i <= b[0]; i++) for (let j = a[1]; j <= b[1]; j++) for (let k = a[2]; k <= b[2]; k++) {
+      const key = cellKey(i, j, k); let l = grid.get(key); if (!l) grid.set(key, l = []); l.push(t);
+    }
+  }
+  // what lies in front of point o of face t along its normal: 2 hidden (a same-facing face in the window), 1 the same
+  // plane (same facing, earlier face; or an upward face for a downward t), 0 nothing
+  const probe = (t, ox, oy, oz) => {
+    const nx = nrm[t * 3], ny = nrm[t * 3 + 1], nz = nrm[t * 3 + 2];
+    const l = grid.get(cellKey(Math.floor(ox / G), Math.floor(oy / G), Math.floor(oz / G))); if (!l) return 0;
+    let best = 0;
+    for (const f of l) {
+      if (f === t) continue;
+      const mx = nrm[f * 3], my = nrm[f * 3 + 1], mz = nrm[f * 3 + 2], dn = nx * mx + ny * my + nz * mz;
+      if (Math.abs(dn) < 0.995) continue;
+      const q = f * 9;
+      // distance along t's normal to f's plane
+      const d = ((tri[q] - ox) * mx + (tri[q + 1] - oy) * my + (tri[q + 2] - oz) * mz) / dn;
+      if (d < -STACK_MIN || d > STACK) continue;
+      const coplanar = d <= STACK_MIN;
+      if (coplanar ? !(dn > 0 ? rank[f] < rank[t] : ny < -0.99) : dn < 0) continue;
+      // the point carried onto f's plane, inside f?
+      const px = ox + nx * d, py = oy + ny * d, pz = oz + nz * d;
+      const ax = tri[q], ay = tri[q + 1], az = tri[q + 2];
+      const v0x = tri[q + 6] - ax, v0y = tri[q + 7] - ay, v0z = tri[q + 8] - az, v1x = tri[q + 3] - ax, v1y = tri[q + 4] - ay, v1z = tri[q + 5] - az;
+      const v2x = px - ax, v2y = py - ay, v2z = pz - az;
+      const d00 = v0x * v0x + v0y * v0y + v0z * v0z, d01 = v0x * v1x + v0y * v1y + v0z * v1z, d11 = v1x * v1x + v1y * v1y + v1z * v1z;
+      const d20 = v2x * v0x + v2y * v0y + v2z * v0z, d21 = v2x * v1x + v2y * v1y + v2z * v1z, den = d00 * d11 - d01 * d01;
+      if (den < 1e-14) continue;
+      const u = (d11 * d20 - d01 * d21) / den, v = (d00 * d21 - d01 * d20) / den;
+      if (u < -1e-6 || v < -1e-6 || u + v > 1 + 1e-6) continue;
+      best = Math.max(best, coplanar ? 1 : 2);
+      if (best === 2) break;
+    }
+    return best;
+  };
+  const keep = new Map(own.map(b => [b, []])), sink = []; let hidden = 0, same = 0;
+  for (let t = 0; t < nt; t++) {
+    if (!src[t][2]) continue;
+    const [bin, fi] = src[t], T = bin.tris;
+    const q = t * 9, cx = (tri[q] + tri[q + 3] + tri[q + 6]) / 3, cy = (tri[q + 1] + tri[q + 4] + tri[q + 7]) / 3, cz = (tri[q + 2] + tri[q + 5] + tri[q + 8]) / 3;
+    // covered: at the centre and near each corner; partly in another's plane: at any of those or the edges' middles
+    let worst = 2, any = 0;
+    for (let s = 0; s < 4; s++) {
+      const k = s === 0 ? 0 : 0.85, w = s === 0 ? 0 : (s - 1) * 3;
+      const r = probe(t, cx + (tri[q + w] - cx) * k, cy + (tri[q + w + 1] - cy) * k, cz + (tri[q + w + 2] - cz) * k);
+      worst = Math.min(worst, r); any = Math.max(any, r);
+    }
+    for (let s = 0; s < 3 && worst < 1 && any < 1; s++) {
+      const a = s * 3, b = ((s + 1) % 3) * 3;
+      const mx = (tri[q + a] + tri[q + b]) / 2, my = (tri[q + a + 1] + tri[q + b + 1]) / 2, mz = (tri[q + a + 2] + tri[q + b + 2]) / 2;
+      any = Math.max(any, probe(t, cx + (mx - cx) * 0.9, cy + (my - cy) * 0.9, cz + (mz - cz) * 0.9));
+    }
+    if (worst === 2) hidden++; else if (worst === 1) same++;
+    else { keep.get(bin).push(T[fi * 3], T[fi * 3 + 1], T[fi * 3 + 2]); if (any >= 1) for (let k = 0; k < 3; k++) sink.push([bin.v[T[fi * 3 + k]], nrm[t * 3], nrm[t * 3 + 1], nrm[t * 3 + 2]]); }
+  }
+  return { keep, sink, hidden, same };
+}
 // ---- stacked layers: a roof and the painted soffit 20 cm under it (or a ceiling under a roof) cannot both survive a
 // simplification coarser than their gap: whichever moves comes through the other. A coarser level leaves out the
 // lower of such layers: a face lying within 60 degrees of level whose centre and four inner points all have another
@@ -217,6 +327,28 @@ function compact(bin, lists) {
 const pad4 = b => { const p = (4 - (b.length & 3)) & 3; return p ? Buffer.concat([b, Buffer.alloc(p)]) : b; };
 const chunks = [], farParts = [], nearSegs = [];
 let farLen = 0, outTris = [0, 0, 0], outVerts = [0, 0], hiddenTris = [0, 0]; const byGroup = {};
+let hiddenNear = [0, 0, 0];
+{
+  const cells = new Map(); let rank = 0;
+  for (const [key, bin] of bins) {
+    bin.rank = rank++;
+    const [, ix, iz] = key.split('|').map(Number), ck = `${ix}|${iz}`;
+    if (!cells.has(ck)) cells.set(ck, { ix, iz, bins: [] });
+    cells.get(ck).bins.push(bin);
+  }
+  const keeps = [], sinks = [];
+  for (const c of cells.values()) {
+    const around = [];
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) { const n = cells.get(`${c.ix + dx}|${c.iz + dz}`); if (n) around.push(...n.bins); }
+    const h = hiddenLayers(c.bins, around, [c.ix * CELL, c.iz * CELL], [(c.ix + 1) * CELL, (c.iz + 1) * CELL]);
+    keeps.push(h.keep); sinks.push(...h.sink); hiddenNear[0] += h.hidden; hiddenNear[1] += h.same;
+  }
+  for (const k of keeps) for (const [bin, tris] of k) bin.tris = tris;
+  // each vertex of a face to sink moves once, back along that face's normal
+  const moved = new Set();
+  for (const [v, nx, ny, nz] of sinks) { if (moved.has(v)) continue; moved.add(v); v.p = [v.p[0] - nx * SINK, v.p[1] - ny * SINK, v.p[2] - nz * SINK]; }
+  hiddenNear[2] = moved.size;
+}
 for (const [key, bin] of bins) {
   if (!bin.tris.length) continue;
   const R = RANGE[bin.cls];
@@ -251,6 +383,7 @@ for (const [key, bin] of bins) {
   outVerts[0] += nv.length;
   chunks.push(ch);
 }
+console.log('faces under a few cm of another / in the plane of another, left out; vertices of faces partly in the plane of another, sunk', hiddenNear);
 console.log('lower layers left out of the middle / far levels', hiddenTris);
 console.log('levels tris', outTris, 'verts near/far', outVerts, 'chunks', chunks.length);
 console.log('by group', JSON.stringify(byGroup));
