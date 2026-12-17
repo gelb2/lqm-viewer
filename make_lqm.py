@@ -467,7 +467,7 @@ def tile_decks(data):
                  if b.get("role") == "official_deck_outline")
     return decks
 
-def approach_edges(decks):
+def approach_edges(decks, terrain=None):
     ends = []
     for deck in decks:
         if deck.get("role") != "official_deck_outline" or deck.get("widthM", 0) < 8:
@@ -487,7 +487,7 @@ def approach_edges(decks):
             along = ((np.asarray(a) + b) * .5 - center) @ axis
             if min(along - low, high - along) > deck["widthM"]:
                 continue
-            ends.append((a, b, deck["deckY"]))
+            ends.append((a, b, float(deck_y_at(deck, (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, terrain))))
     return ends
 
 def grade_road(flat, tris, terrain, offset, ends):
@@ -536,7 +536,7 @@ def build_grounds(d, terrain, tx, tz):
     for deck in decks:
         if deck.get("sourceId") in DECK_HEIGHTS:
             deck["deckY"] = DECK_HEIGHTS[deck["sourceId"]]
-    ends = approach_edges(decks)
+    ends = approach_edges(decks, terrain)
     def poly(items, off, col, mat, grade=False):
         for it in items:
             r = it.get("ring")
@@ -644,6 +644,53 @@ def water_at(bodies, pts):
         lv[hit] = b.level
     return lv
 
+WATER_BED = 1.5      # how far under its level the ground under level water is cut
+WATER_BANK = 0.0     # the most the first ground nodes beside level water may stand above it
+
+def carve_water_beds(d, terrain):
+    """Level water lies at the low ground under it, so most of the surveyed ground under a river stood level with the
+    surface or above it (to 14 m on the Han), and came through it or flickered against it. Decide each body's level
+    from the ground as surveyed, then cut the ground grid inside level water to WATER_BED under it. Streams that keep
+    following a falling bed are left alone. Runs before anything reads the ground of the tile's grid."""
+    items = (d.get("surface") or {}).get("water") or []
+    if not items or terrain.h.size == 0: return
+    H = terrain.h.reshape(terrain.rows, terrain.cols)
+    gx, gz = np.meshgrid(terrain.ox + np.arange(terrain.cols) * terrain.pitch, terrain.oz + np.arange(terrain.rows) * terrain.pitch)
+    nodes = np.stack([gx.ravel(), gz.ravel()], axis=1)
+    plans = []
+    for it in items:
+        r = it.get("ring")
+        if not r: continue
+        ring = clean_ring(r)
+        if len(ring) < 3: continue
+        holes = [clean_ring(h) for h in (it.get("holes") or []) if h and len(h) >= 4]
+        body = WaterBody(ring, holes, 0.0)
+        x0, x1, z0, z1 = body.bb
+        step = max(6.0, min(x1 - x0, z1 - z0) / 12.0)
+        sx, sz = np.meshgrid(np.arange(x0, x1 + step, step), np.arange(z0, z1 + step, step))
+        g = np.stack([sx.ravel(), sz.ravel()], axis=1); g = g[body.contains(g)]
+        samples = np.concatenate([terrain.at(g[:, 0], g[:, 1]) if len(g) else np.zeros(0), terrain.at([p[0] for p in ring], [p[1] for p in ring])])
+        lo, hi = float(np.percentile(samples, 8)), float(np.percentile(samples, 60))
+        flat = hi - lo < 2.5
+        it["_bed"] = (flat, lo + 0.35 if flat else float(np.median(samples)) + 0.35)
+        if flat: plans.append((body, it["_bed"][1]))
+    for body, level in plans:
+        x0, x1, z0, z1 = body.bb
+        near = (nodes[:, 0] >= x0 - 1) & (nodes[:, 0] <= x1 + 1) & (nodes[:, 1] >= z0 - 1) & (nodes[:, 1] <= z1 + 1)
+        idx = np.nonzero(near)[0]
+        if not len(idx): continue
+        inside = idx[body.contains(nodes[idx])]
+        flat_h = H.reshape(-1)
+        flat_h[inside] = np.minimum(flat_h[inside], level - WATER_BED)
+        # the first ground nodes on the bank come down to the water's level, or the slope of a grid cell that holds
+        # both water and bank rises through the water before the shore
+        wet = np.zeros(H.shape, dtype=bool); wet.reshape(-1)[inside] = True
+        bank = np.zeros_like(wet)
+        bank[1:, :] |= wet[:-1, :]; bank[:-1, :] |= wet[1:, :]; bank[:, 1:] |= wet[:, :-1]; bank[:, :-1] |= wet[:, 1:]
+        bank &= ~wet
+        H[bank] = np.minimum(H[bank], level + WATER_BANK)
+    terrain.h = H.reshape(-1)
+
 def build_water(cm, items, terrain):
     """Water lies level, at the low ground under it: a river does not drape over the bed like a cloth. A stream whose
     bed falls more than a couple of metres along its course keeps following the ground. Every shore gets a strip of
@@ -664,6 +711,7 @@ def build_water(cm, items, terrain):
         lo, hi = float(np.percentile(samples, 8)), float(np.percentile(samples, 60))
         level_flat = hi - lo < 2.5
         body.level = lo + 0.35 if level_flat else float(np.median(samples)) + 0.35
+        if "_bed" in it: level_flat, body.level = it["_bed"]     # decided before the bed was cut (carve_water_beds)
         bodies.append(body)
         cr, cut = clip_square(ring)
         if len(cr) < 3: continue
@@ -717,17 +765,155 @@ ARCHES = {"서강대교": dict(span=150.0, rise=27.0, col=ARCH_RED)}
 ARCH_SITES = {}     # name -> (centre x, z, axis) in world metres, found once over the whole river
 CUR_ORIGIN = [0.0, 0.0]
 
+# Deck profiles. The records give one deck height per tile piece, taken where the bridge crosses the river; held level
+# to the edge of the outline the deck stood metres above the bank, and the slip roads that are part of the outline
+# ended in the air over the streets they lead to. A carriageway of the record that leaves the outline on dry land lands
+# there: from the landing, at the level of the street it meets, a ramp climbs back along that carriageway at DECK_GRADE
+# until it reaches the deck's height. The deck under a ramp's carriageway follows the ramp; beside it (the main line
+# next to a slip road) it keeps its height, blending over DECK_BLEND metres. Ramps are found once over all tiles, per
+# bridge (the outlines of one bridge share its name), and travel with DECK_HEIGHTS under "profile:" keys so every tile
+# agrees on them.
+DECK_GRADE = 0.06
+DECK_MAX_GRADE = 0.12   # where the carriageway is too short to climb at DECK_GRADE
+DECK_LANDING = 0.8      # the deck's height above the ground where it lands: the level of the streets leading on
+DECK_BLEND = 4.0
+_DECK_RAMPS = {}
+
+def deck_group(it):
+    return it.get("name") or it.get("sourceId") or ""
+
+def _ramp_arrays(name, prof):
+    got = _DECK_RAMPS.get(name)
+    if got is None:
+        got = []
+        for pts, ys, half in prof[1]:
+            P = np.asarray(pts, dtype=np.float64); Y = np.asarray(ys, dtype=np.float64)
+            if len(P) >= 2: got.append((P[:-1], P[1:] - P[:-1], Y[:-1], Y[1:] - Y[:-1], float(half)))
+        _DECK_RAMPS[name] = got
+    return got
+
+def deck_y_at(it, x, z, terrain=None):
+    """Height of the deck of record `it` at tile-local (x, z): its recorded height, or the height of a ramp whose
+    carriageway it lies on; never in the ground under it."""
+    top = float(it.get("deckY") or 0.0)
+    name = deck_group(it); prof = DECK_HEIGHTS.get("profile:" + name)
+    if not prof:
+        return top
+    top = float(prof[0])
+    X, Z = float(x) + CUR_ORIGIN[0], float(z) + CUR_ORIGIN[1]
+    h = top
+    for A, D, Y0, DY, half in _ramp_arrays(name, prof):
+        L2 = (D * D).sum(axis=1); L2[L2 == 0] = 1e-12
+        t = np.clip(((X - A[:, 0]) * D[:, 0] + (Z - A[:, 1]) * D[:, 1]) / L2, 0.0, 1.0)
+        dist = np.hypot(A[:, 0] + D[:, 0] * t - X, A[:, 1] + D[:, 1] * t - Z)
+        k = int(np.argmin(dist)); d = float(dist[k])
+        if d > half + DECK_BLEND: continue
+        y = float(Y0[k] + DY[k] * t[k])
+        w = 1.0 if d <= half else 1.0 - (d - half) / DECK_BLEND
+        h = min(h, top + (y - top) * w * w * (3.0 - 2.0 * w))
+    if terrain is not None:
+        h = max(h, min(top, float(terrain.at(x, z)) + DECK_LANDING))
+    return h
+
+def deck_profiles(groups, waters, grounds):
+    """groups: name -> (world rings, recorded heights, world carriageway paths with widths and tile cuts); grounds:
+    (tx, tz) -> Terrain. Fills DECK_HEIGHTS["profile:..."] with the bridge's height and its ramps."""
+    def ground(x, z):
+        tx, tz = int(math.floor(x / 960.0)), int(math.floor(z / 960.0)); t = grounds.get((tx, tz))
+        return float("nan") if t is None else float(t.at(x - (tx * 960 + 480), z - (tz * 960 + 480)))
+    def project(path, p):
+        """(distance, index of segment, fraction) of the point of `path` nearest to p."""
+        best = (1e18, 0, 0.0)
+        for i in range(len(path) - 1):
+            a, b = path[i], path[i + 1]; dx, dz = b[0] - a[0], b[1] - a[1]; L2 = dx * dx + dz * dz or 1e-12
+            t = min(1.0, max(0.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / L2))
+            d = math.hypot(a[0] + dx * t - p[0], a[1] + dz * t - p[1])
+            if d < best[0]: best = (d, i, t)
+        return best
+    count = 0; why = {"cut": 0, "junction": 0, "water": 0, "level": 0, "short": 0}
+    for name, (rings, ys, paths) in groups.items():
+        top = max(ys); outline = [MPath(np.asarray(r + [r[0]])) for r in rings]
+        ramps = []; seen = []
+        for path, w, cut in paths:
+            for rev in (False, True):
+                pts = path[::-1] if rev else path                    # pts[-1] is the end looked at
+                end, prev = pts[-1], pts[-2]
+                if cut(end): why["cut"] += 1; continue                 # the record stops at its tile's padded edge
+                d = math.hypot(end[0] - prev[0], end[1] - prev[1])
+                if d < 1e-6: continue
+                ux, uz = (end[0] - prev[0]) / d, (end[1] - prev[1]) / d
+                # where the carriageway, carried on straight, leaves the outline; still inside after 40 m it meets
+                # another carriageway of the deck, a junction rather than an end
+                exit_ = next(((end[0] + ux * t, end[1] + uz * t) for t in np.arange(2.0, 42.0, 2.0)
+                              if not any(pp.contains_point((end[0] + ux * t, end[1] + uz * t)) for pp in outline)), None)
+                if exit_ is None: why["junction"] += 1; continue
+                if waters and not np.isnan(water_at(waters, [exit_])[0]): why["water"] += 1; continue
+                g = ground(*exit_)
+                if math.isnan(g) or top - (g + DECK_LANDING) < 0.3: why["level"] += 1; continue
+                if any(math.hypot(exit_[0] - q[0], exit_[1] - q[1]) < 3.0 for q in seen): continue
+                seen.append(exit_)
+                # walk back from the landing along the carriageway until the ramp has climbed to the deck. The records
+                # break a carriageway into pieces at junctions and at the tile cuts: where one piece stops, the walk
+                # goes on along the piece that carries on ahead in the same direction within 30 m
+                y = g + DECK_LANDING; need = (top - y) / DECK_GRADE
+                line = [tuple(exit_), tuple(end)]; run = math.hypot(exit_[0] - end[0], exit_[1] - end[1])
+                cur = pts[::-1]; i = 0; hops = 0; used = {id(path)}; wet = False
+                while run < need:
+                    if i + 1 >= len(cur):
+                        here = cur[-1]; hx, hz = here[0] - cur[-2][0], here[1] - cur[-2][1]; hl = math.hypot(hx, hz) or 1.0
+                        hx, hz = hx / hl, hz / hl; best = None
+                        for p2, w2, c2 in paths:
+                            if id(p2) in used: continue
+                            dd, k, t = project(p2, here)
+                            if dd > 30.0: continue
+                            a2, b2 = p2[k], p2[k + 1]; sx, sz = b2[0] - a2[0], b2[1] - a2[1]; sl = math.hypot(sx, sz) or 1.0
+                            al = (sx * hx + sz * hz) / sl
+                            if abs(al) < 0.8: continue
+                            q = (a2[0] + sx * t, a2[1] + sz * t)
+                            if (q[0] - here[0]) * hx + (q[1] - here[1]) * hz < -2.0: continue   # behind
+                            if best is None or dd < best[0]:
+                                nxt = p2[k + 1:] if al > 0 else p2[:k + 1][::-1]
+                                best = (dd, p2, [q] + list(nxt))
+                        if best is None or hops >= 12: break
+                        used.add(id(best[1])); cur = [here] + best[2]; i = 0; hops += 1
+                        continue
+                    a, b = cur[i], cur[i + 1]; L = math.hypot(b[0] - a[0], b[1] - a[1])
+                    if waters and not np.isnan(water_at(waters, [b])[0]):
+                        # the river: a ramp does not dip over the water, it has to climb on the land
+                        wet = True; break
+                    if run + L >= need:
+                        f = (need - run) / max(L, 1e-9); line.append((a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)); run = need; break
+                    line.append(tuple(b)); run += L; i += 1
+                grade = DECK_GRADE if run >= need - 1e-6 else (top - y) / max(run, 1.0)
+                if grade > DECK_MAX_GRADE and wet: why["short"] += 1; continue   # the record stops at the bank
+                grade = min(grade, DECK_MAX_GRADE)
+                hs = [y]; acc = 0.0
+                for q in range(1, len(line)):
+                    acc += math.hypot(line[q][0] - line[q - 1][0], line[q][1] - line[q - 1][1]); hs.append(min(top, y + grade * acc))
+                ramps.append(([[float(a), float(b)] for a, b in line], [float(v) for v in hs], max(1.5, w / 2.0 + 2.0)))
+        if ramps:
+            DECK_HEIGHTS["profile:" + name] = [float(top), ramps]
+            count += len(ramps)
+    print("deck profiles", sum(1 for k in DECK_HEIGHTS if k.startswith("profile:")), "bridges,", count, "ramps; other carriageway ends:", why)
+
 def find_arch_sites(dirs):
     """An arch spans the middle of the widest stretch of water its bridge crosses. Each tile only holds a piece of
     the bridge and of the river, so the spot is found once from all of them, and every tile then agrees on it."""
-    pieces = {n: [] for n in ARCHES}; waters = []
+    pieces = {n: [] for n in ARCHES}; waters = []; groups = {}; grounds = {}
     for td in dirs:
         tx, tz = [int(x) for x in td.split("_")]; ox, oz = tx * 960 + 480, tz * 960 + 480
         p = os.path.join(SRC, td); layers = {}
         for f in os.listdir(p):
             k = f.split("-")[0]
-            if k in ("mobility", "surface", "edge") and f.endswith(".json.gz"): layers[k] = json.load(gzip.open(os.path.join(p, f)))["data"]
+            if k in ("mobility", "surface", "edge", "elevation") and f.endswith(".json.gz"): layers[k] = json.load(gzip.open(os.path.join(p, f)))["data"]
+        if layers.get("elevation"): grounds[(tx, tz)] = Terrain(layers["elevation"])
         for b in tile_decks(layers):
+            if b.get("role") == "official_deck_outline" and b.get("ring") and b.get("deckY") is not None:
+                g = groups.setdefault(deck_group(b), ([], [], []))
+                g[0].append([(x + ox, z + oz) for x, z in clean_ring(b["ring"])]); g[1].append(float(b["deckY"]))
+                cut = lambda p, ox=ox, oz=oz: max(abs(p[0] - ox), abs(p[1] - oz)) > 630.0
+                for mid in b.get("middles") or []:
+                    if len(mid.get("path") or []) >= 2: g[2].append(([(x + ox, z + oz) for x, z in mid["path"]], float(mid.get("widthM") or 0.0), cut))
             if b.get("sourceId") and b.get("role") == "official_deck_outline":
                 key = b["sourceId"]
                 DECK_HEIGHTS[key] = max(DECK_HEIGHTS.get(key, b["deckY"]), b["deckY"])
@@ -735,6 +921,7 @@ def find_arch_sites(dirs):
         for w in (layers.get("surface") or {}).get("water") or []:
             if w.get("ring"):
                 waters.append(WaterBody([(x + ox, z + oz) for x, z in clean_ring(w["ring"])], [[(x + ox, z + oz) for x, z in clean_ring(h)] for h in (w.get("holes") or []) if h and len(h) >= 4], 0.0))
+    deck_profiles(groups, waters, grounds)
     for name, rings in pieces.items():
         if not rings: continue
         c, ax, smin, smax = bridge_axis([p for r in rings for p in r])
@@ -780,48 +967,56 @@ def build_bridges(cm, items, terrain, bodies):
             if inside > 0.7: dup = True; break
         if not dup: kept.append(d)
     for d in kept:
-        it = d["it"]; ring = d["ring"]; y = d["y"]
+        it = d["it"]; ring = d["ring"]
+        Y = lambda x, z, it=it: float(deck_y_at(it, x, z, terrain))
         width = float(it.get("widthM") or 8.0)
         road = width >= (8.0 if it.get("source") == "bridges" else 6.0) or it.get("role") == "trunk"
         c, ax, smin, smax = bridge_axis(ring)
         length = smax - smin
         big = road and length > 250.0
         thick = 2.6 if big else (1.6 if road and length > 60.0 else 0.8)
-        under = y - thick
         cr, cut = clip_square(ring)
         if len(cr) >= 3:
-            cm.flat([cr], y, DECK_COL if road else (0.50, 0.49, 0.46), M_ASPHALT if road else M_PAVED)
-            cm.flat([cr], under, CONCRETE_DK, M_CONCRETE)
+            # deck and soffit in slabs across the axis, so each vertex can take the profile's height
+            for slab in deck_slabs(cr, c, ax, smin, smax):
+                cm.surface([slab], Y, DECK_COL if road else (0.50, 0.49, 0.46), M_ASPHALT if road else M_PAVED)
+                cm.surface([slab], lambda x, z: Y(x, z) - thick, CONCRETE_DK, M_CONCRETE)
             m = len(cr)
             for k in range(m):
                 if cut[k]: continue
-                (x0, z0), (x1, z1) = cr[k], cr[(k + 1) % m]
-                L = math.hypot(x1 - x0, z1 - z0)
+                (xa, za), (xb, zb) = cr[k], cr[(k + 1) % m]
+                L = math.hypot(xb - xa, zb - za)
                 if L < 0.05: continue
-                # girder face
-                cm.quad3((x0, under, z0), (x1, under, z1), (x1, y, z1), (x0, y, z0), CONCRETE if big else CONCRETE_DK, M_CONCRETE)
-                # barrier and rail only along the sides, not across the ends where the road runs on
-                along = abs(((x1 - x0) * ax[0] + (z1 - z0) * ax[1]) / L)
-                if along < 0.6 and L < width * 1.5: continue
-                if road:
-                    cm.quad3((x0, y, z0), (x1, y, z1), (x1, y + 0.95, z1), (x0, y + 0.95, z0), CONCRETE, M_CONCRETE)
-                    cm.beam((x0, y + 1.25, z0), (x1, y + 1.25, z1), 0.05, STEEL_GREY, 4, M_STEEL)
-                    if big and L > 25.0:
-                        nl = int(L // 32.0)
-                        # inward: towards the deck's middle
-                        inx, inz = -(z1 - z0) / L, (x1 - x0) / L
-                        if not d["path"].contains_point(((x0 + x1) / 2 + inx * 2.0, (z0 + z1) / 2 + inz * 2.0)): inx, inz = -inx, -inz
-                        for j in range(nl):
-                            t = (j + 0.5) / nl; lx, lz = x0 + (x1 - x0) * t - inx * 0.3, z0 + (z1 - z0) * t - inz * 0.3
-                            cm.beam((lx, y + 0.9, lz), (lx, y + 10.0, lz), 0.12, LAMP_GREY, 4, M_STEEL)
-                            cm.beam((lx, y + 10.0, lz), (lx + inx * 2.2, y + 10.4, lz + inz * 2.2), 0.07, LAMP_GREY, 4, M_STEEL)
-                            cm.box(lx + inx * 2.6, lz + inz * 2.6, inx, inz, 0.9, 0.35, y + 10.15, y + 10.45, LAMP_GREY, M_STEEL)
-                else:
-                    cm.beam((x0, y + 1.1, z0), (x1, y + 1.1, z1), 0.04, STEEL_GREY, 4, M_STEEL)
+                along = abs(((xb - xa) * ax[0] + (zb - za) * ax[1]) / L)
+                side = not (along < 0.6 and L < width * 1.5)      # barrier and rail only along the sides, not across the ends
+                n = max(1, int(math.ceil(L / 8.0)))
+                for q in range(n):
+                    x0, z0 = xa + (xb - xa) * q / n, za + (zb - za) * q / n
+                    x1, z1 = xa + (xb - xa) * (q + 1) / n, za + (zb - za) * (q + 1) / n
+                    y0, y1 = Y(x0, z0), Y(x1, z1)
+                    # girder face
+                    cm.quad3((x0, y0 - thick, z0), (x1, y1 - thick, z1), (x1, y1, z1), (x0, y0, z0), CONCRETE if big else CONCRETE_DK, M_CONCRETE)
+                    if not side: continue
+                    if road:
+                        cm.quad3((x0, y0, z0), (x1, y1, z1), (x1, y1 + 0.95, z1), (x0, y0 + 0.95, z0), CONCRETE, M_CONCRETE)
+                        cm.beam((x0, y0 + 1.25, z0), (x1, y1 + 1.25, z1), 0.05, STEEL_GREY, 4, M_STEEL)
+                    else:
+                        cm.beam((x0, y0 + 1.1, z0), (x1, y1 + 1.1, z1), 0.04, STEEL_GREY, 4, M_STEEL)
+                if road and side and big and L > 25.0:
+                    nl = int(L // 32.0)
+                    # inward: towards the deck's middle
+                    inx, inz = -(zb - za) / L, (xb - xa) / L
+                    if not d["path"].contains_point(((xa + xb) / 2 + inx * 2.0, (za + zb) / 2 + inz * 2.0)): inx, inz = -inx, -inz
+                    for j in range(nl):
+                        t = (j + 0.5) / nl; lx, lz = xa + (xb - xa) * t - inx * 0.3, za + (zb - za) * t - inz * 0.3
+                        y = Y(lx, lz)
+                        cm.beam((lx, y + 0.9, lz), (lx, y + 10.0, lz), 0.12, LAMP_GREY, 4, M_STEEL)
+                        cm.beam((lx, y + 10.0, lz), (lx + inx * 2.2, y + 10.4, lz + inz * 2.2), 0.07, LAMP_GREY, 4, M_STEEL)
+                        cm.box(lx + inx * 2.6, lz + inz * 2.6, inx, inz, 0.9, 0.35, y + 10.15, y + 10.45, LAMP_GREY, M_STEEL)
         # lane markings, by the original's rule (roads.js markStretch): yellow double line in the middle, dashed white
         # lanes, solid white edges. The records repeat a carriageway under each overlapping outline: a middle that runs
         # along one already painted is skipped.
-        if road: paint_middles(cm, it.get("middles") or [], y + 0.04)
+        if road: paint_middles(cm, it.get("middles") or [], lambda x, z: Y(x, z) + 0.04)
         # piers: rows across the deck at even spacing along it, wherever the deck stands clear of the ground
         arch = ARCHES.get(it.get("name") or "")
         arch_c = None
@@ -841,6 +1036,7 @@ def build_bridges(cm, items, terrain, bodies):
                 nx, nz = -ax[1], ax[0]
                 mx, mz = c[0] + ax[0] * s + nx * (t0 + t1) / 2, c[1] + ax[1] * s + nz * (t0 + t1) / 2
                 if max(abs(mx), abs(mz)) > TILE_HALF: continue
+                under = Y(mx, mz) - thick
                 cols = max(1, int(round(w / 13.0))) if road else 1
                 offs = [t0 + w * (j + 0.5) / cols for j in range(cols)]
                 pts = [(c[0] + ax[0] * s + nx * o, c[1] + ax[1] * s + nz * o) for o in offs]
@@ -857,7 +1053,28 @@ def build_bridges(cm, items, terrain, bodies):
                         # pile cap at the waterline: what makes a pier read as standing in the river
                         cm.column(px, pz, r * 1.9, l - 0.5, l + 0.9, CONCRETE_DK, M_CONCRETE, 8, 1.5 if big else 1.0, ax[0], ax[1])
         if arch_c is not None and max(abs(c[0] + ax[0] * arch_c), abs(c[1] + ax[1] * arch_c)) <= TILE_HALF:
-            build_arch(cm, ring, c, ax, arch_c, y, arch)
+            build_arch(cm, ring, c, ax, arch_c, Y(c[0] + ax[0] * arch_c, c[1] + ax[1] * arch_c), arch)
+
+def deck_slabs(ring, c, ax, smin, smax, step=8.0):
+    """The deck outline cut across its axis into slabs at most `step` long."""
+    n = max(1, int(math.ceil((smax - smin) / step)))
+    cuts = [smin + (smax - smin) * k / n for k in range(n + 1)]
+    cuts[0] -= 1.0; cuts[-1] += 1.0
+    out = []
+    for s0, s1 in zip(cuts, cuts[1:]):
+        poly = list(ring)
+        for s_cut, sign in ((s0, 1.0), (s1, -1.0)):
+            if not poly: break
+            f = lambda p: sign * ((p[0] - c[0]) * ax[0] + (p[1] - c[1]) * ax[1] - s_cut)
+            res = []
+            for i in range(len(poly)):
+                a, b = poly[i - 1], poly[i]; fa, fb = f(a), f(b)
+                if (fa >= 0) != (fb >= 0):
+                    t = fa / (fa - fb); res.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+                if fb >= 0: res.append(b)
+            poly = res
+        if len(poly) >= 3 and abs(ring_signed_area(poly)) > 0.01: out.append(poly)
+    return out
 
 def _poly_dist(pt, path):
     best = 1e9
@@ -868,6 +1085,8 @@ def _poly_dist(pt, path):
     return best
 
 def paint_line(cm, path, off, wid, y, col, dash=None):
+    """y: a height, or a function (x, z) -> height; then long marks are cut so they follow it."""
+    Y = y if callable(y) else (lambda x, z: y)
     run = 0.0
     for (a, b) in zip(path, path[1:]):
         L = math.hypot(b[0] - a[0], b[1] - a[1])
@@ -884,12 +1103,15 @@ def paint_line(cm, path, off, wid, y, col, dash=None):
                     t = min(L, t + period - ph)
         else:
             pieces.append((0.0, L))
+        if callable(y):
+            pieces = [(t0 + (t1 - t0) * k / n, t0 + (t1 - t0) * (k + 1) / n) for t0, t1 in pieces for n in [max(1, int(math.ceil((t1 - t0) / 8.0)))] for k in range(n)]
         for (t0, t1) in pieces:
             mx = (a[0] + ux * (t0 + t1) / 2, a[1] + uz * (t0 + t1) / 2)
             if max(abs(mx[0]), abs(mx[1])) > TILE_HALF: continue
             p0 = (a[0] + ux * t0 + nx * (off - wid / 2), a[1] + uz * t0 + nz * (off - wid / 2))
             p1 = (a[0] + ux * t1 + nx * (off - wid / 2), a[1] + uz * t1 + nz * (off - wid / 2))
-            cm.quad3((p0[0], y, p0[1]), (p1[0], y, p1[1]), (p1[0] + nx * wid, y, p1[1] + nz * wid), (p0[0] + nx * wid, y, p0[1] + nz * wid), col, M_PAINT)
+            y0, y1 = Y(p0[0], p0[1]), Y(p1[0], p1[1])
+            cm.quad3((p0[0], y0, p0[1]), (p1[0], y1, p1[1]), (p1[0] + nx * wid, y1, p1[1] + nz * wid), (p0[0] + nx * wid, y0, p0[1] + nz * wid), col, M_PAINT)
         run += L
 
 def paint_middles(cm, middles, y):
@@ -1196,6 +1418,13 @@ class ColoredMesh:
         col = self._col(col); base = self.n
         for v in (a, b, c, d): self._push(v, col, mat)
         self.idx += [base, base + 1, base + 2, base, base + 2, base + 3]; self.n += 4
+    def surface(self, rings, Y, col, mat=0):
+        """A polygon (with holes) whose vertices stand at Y(x, z)."""
+        flat, tris = triangulate(rings)
+        if len(tris) == 0: return
+        col = self._col(col); base = self.n
+        for (x, z) in flat: self._push((float(x), float(Y(x, z)), float(z)), col, mat)
+        self.idx.extend([int(v) for v in (tris + base).ravel()]); self.n += len(flat)
     def flat(self, rings, y, col, mat=0):
         """A level polygon (with holes) at height y."""
         flat, tris = triangulate(rings)
@@ -1431,6 +1660,7 @@ def build_horizon(dirs):
 def build_leaf_payload(d, terrain, boxes, tx, tz):
     parts = []
     parts.extend(grid_part(0, 0, 0, None) if False else [])
+    carve_water_beds(d, terrain)
     # level-0 grid sampled from its own terrain
     cols = 81; spacing = 12.0
     ix = np.arange(cols) * spacing - 480.0
