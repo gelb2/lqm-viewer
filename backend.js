@@ -5,7 +5,7 @@ import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
 import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, CLEAR, LIGHT, LIT, IMPOSTOR_GAIN } from './shading.js';
 // after dark: the light a lamp head gives off and the light the street lamps leave on the roads (radiance per albedo)
-const LAMP_HEAD = (6.0 * LIGHT.lamps).toFixed(3), LIT_K = (0.85 * LIGHT.lamps).toFixed(3),
+const LAMP_HEAD = (6.0 * LIGHT.lamps).toFixed(3), LIT_K = (0.6 * LIGHT.lamps).toFixed(3),
   FLOOD = `vec3(${[1.0, 0.76, 0.48].map(x => (x * 1.4 * LIGHT.lamps).toFixed(4)).join(', ')})`,
   STREET = [1.0, 0.80, 0.56].map(x => (x * 0.45 * LIGHT.lamps).toFixed(4));
 const PROPS = buildPropMeshes();
@@ -246,18 +246,30 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let V = -normalize(i.rel);
   let R = reflect(-V, n);
   let F = pow(1.0 - max(dot(n, V), 0.0), 5.0);
-  let glint = max(dot(R, SUN_DIR), 0.0);
+  let glint = max(dot(R, SUN_DIR), 0.0);${LIT ? `
+  let paneUV = vec2<f32>(select(wp.x, wp.z, abs(n.x) > abs(n.z)) / 3.2, wp.y / 3.8) + vec2<f32>(0.013);
+  let paneFW = max(fwidth(paneUV), vec2<f32>(1e-4));` : ''}
   var rad: vec3<f32>;
   if ((fl & 12u) != 0u) {
     // window glass: a dim room behind it, the sky mirrored more as the view grazes, a sharp glint of the sun
     rad = shade(alb, n) * 0.30 + skyRad(R) * (0.08 + 0.80 * F) + SUN_COL * 0.30 * pow(glint, 220.0);${LIT ? `
     // after dark: about half the windows lit, each its own (cells of a storey by a bay), warm or white; lamps always
-    let t = normalize(vec3<f32>(-n.z, 0.0, n.x) + vec3<f32>(1e-4, 0.0, 0.0));
-    let cell = select(floor(vec2<f32>(dot(wp.xz, t.xz) / 3.2, wp.y / 3.8)), floor(wp.xz / 4.0), abs(n.y) > 0.7);
-    let h = hash21(cell * 0.37 + vec2<f32>(5.1, 1.3));
+    // one window per storey and bay, fixed in the world so folded and faceted skins (두산타워) keep one grid across
+    // their kinks: a dark frame and spandrel round each pane, a quarter of the rooms lit, brighter towards the ceiling,
+    // some seen through blinds; once a window is under a few pixels, its mean
+    let q = floor(wp / vec3<f32>(3.2, 3.8, 3.2) + vec3<f32>(0.013));
+    let h = hash21(q.xz * 0.37 + vec2<f32>(q.y * 1.71 + 5.1, q.y * 0.53 + 1.3));
+    let fu = fract(paneUV.x); let fv = fract(paneUV.y);
+    let pane = smoothstep(0.07 - paneFW.x, 0.07 + paneFW.x, fu) * (1.0 - smoothstep(0.93 - paneFW.x, 0.93 + paneFW.x, fu))
+             * smoothstep(0.18 - paneFW.y, 0.18 + paneFW.y, fv) * (1.0 - smoothstep(0.86 - paneFW.y, 0.86 + paneFW.y, fv));
+    let far = smoothstep(0.12, 0.45, max(paneFW.x, paneFW.y));
+    let blind = step(0.62, fract(h * 13.0));
+    let slats = mix(0.72 + 0.28 * step(0.5, fract(fv * 18.0)), 0.86, far);
     let tone = select(vec3<f32>(1.0, 0.72, 0.42), vec3<f32>(0.82, 0.90, 1.0), fract(h * 41.0) < 0.5);
-    let on = step(0.45, h) * (0.4 + 0.7 * fract(h * 23.0));
-    rad = rad + select(tone * on * ${LIT_K}, vec3<f32>(1.0, 0.70, 0.36) * ${LIT_K} * 1.8, (fl & 8u) != 0u) * (1.0 - F);` : ''}
+    let room = tone * mix((0.35 + 0.65 * smoothstep(0.18, 0.86, fv)) * pane, 0.47, far) * mix(1.0, 0.45 * slats, blind);
+    let on = step(0.75, h) * (0.35 + 0.65 * fract(h * 23.0));
+    rad = rad * mix(1.0, 0.55, (1.0 - pane) * (1.0 - far));
+    rad = rad + select(room * on * ${LIT_K}, vec3<f32>(1.0, 0.70, 0.36) * ${LIT_K} * 1.8, (fl & 8u) != 0u) * (1.0 - F);` : ''}
   } else if ((fl & 1u) != 0u) {
     // metal: the sky and the sun mirrored in the metal's own colour, less light scattered
     rad = shade(alb, n) * 0.6 + alb * (skyRad(R) * (0.35 + 0.5 * F) + SUN_COL * 0.8 * pow(glint, 64.0));
@@ -990,16 +1002,25 @@ void main() {
   vec3 V = -normalize(vRel);
   vec3 R = reflect(-V, n);
   float F = pow(1.0 - max(dot(n, V), 0.0), 5.0);
-  float glint = max(dot(R, SUN_DIR), 0.0);
+  float glint = max(dot(R, SUN_DIR), 0.0);${LIT ? `
+  vec2 paneUV = vec2(abs(n.x) > abs(n.z) ? wp.z : wp.x, wp.y) / vec2(3.2, 3.8) + vec2(0.013);
+  vec2 paneFW = max(fwidth(paneUV), vec2(1e-4));` : ''}
   vec3 rad;
   if ((fl & 12u) != 0u) {
     rad = shade(alb, n) * 0.30 + skyRad(R) * (0.08 + 0.80 * F) + SUN_COL * 0.30 * pow(glint, 220.0);${LIT ? `
-    vec3 t = normalize(vec3(-n.z, 0.0, n.x) + vec3(1e-4, 0.0, 0.0));
-    vec2 cell = abs(n.y) > 0.7 ? floor(wp.xz / 4.0) : floor(vec2(dot(wp.xz, t.xz) / 3.2, wp.y / 3.8));
-    float h = hash21(cell * 0.37 + vec2(5.1, 1.3));
+    vec3 q = floor(wp / vec3(3.2, 3.8, 3.2) + vec3(0.013));
+    float h = hash21(q.xz * 0.37 + vec2(q.y * 1.71 + 5.1, q.y * 0.53 + 1.3));
+    float fu = fract(paneUV.x), fv = fract(paneUV.y);
+    float pane = smoothstep(0.07 - paneFW.x, 0.07 + paneFW.x, fu) * (1.0 - smoothstep(0.93 - paneFW.x, 0.93 + paneFW.x, fu))
+               * smoothstep(0.18 - paneFW.y, 0.18 + paneFW.y, fv) * (1.0 - smoothstep(0.86 - paneFW.y, 0.86 + paneFW.y, fv));
+    float far = smoothstep(0.12, 0.45, max(paneFW.x, paneFW.y));
+    float blind = step(0.62, fract(h * 13.0));
+    float slats = mix(0.72 + 0.28 * step(0.5, fract(fv * 18.0)), 0.86, far);
     vec3 tone = fract(h * 41.0) < 0.5 ? vec3(0.82, 0.90, 1.0) : vec3(1.0, 0.72, 0.42);
-    float on = step(0.45, h) * (0.4 + 0.7 * fract(h * 23.0));
-    rad += ((fl & 8u) != 0u ? vec3(1.0, 0.70, 0.36) * ${LIT_K} * 1.8 : tone * on * ${LIT_K}) * (1.0 - F);` : ''}
+    vec3 room = tone * mix(vec3((0.35 + 0.65 * smoothstep(0.18, 0.86, fv)) * pane), vec3(0.47), far) * mix(1.0, 0.45 * slats, blind);
+    float on = step(0.75, h) * (0.35 + 0.65 * fract(h * 23.0));
+    rad *= mix(1.0, 0.55, (1.0 - pane) * (1.0 - far));
+    rad += ((fl & 8u) != 0u ? vec3(1.0, 0.70, 0.36) * ${LIT_K} * 1.8 : room * on * ${LIT_K}) * (1.0 - F);` : ''}
   } else if ((fl & 1u) != 0u) {
     rad = shade(alb, n) * 0.6 + alb * (skyRad(R) * (0.35 + 0.5 * F) + SUN_COL * 0.8 * pow(glint, 64.0));
   } else if ((fl & 2u) != 0u) {

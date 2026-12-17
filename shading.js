@@ -237,13 +237,13 @@ fn faceCamRel(n0: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
 // after dark: whether rooms are lit at all, and the mean light of a wall of windows seen from afar (half the
 // rooms lit, half warm and half white, some behind curtains)
 export const LIT = LIGHT.lamps > 0;
-export const WIN_GLOW = [0.95, 0.80, 0.62].map(x => x * 0.5 * 0.85 * 0.8 * 0.85 * 0.3 * LIGHT.lamps);   // points of light, not a wash: a third of the mean
+export const WIN_GLOW = [0.95, 0.80, 0.62].map(x => x * 0.28 * 0.85 * 0.8 * 0.6 * 0.3 * LIGHT.lamps);   // points of light, not a wash: a third of the mean
 const FRAMES_W = `array<vec3<f32>, 13>(${FRAMES.map(w3).join(', ')})`;
 const SIGNS_W = `array<vec3<f32>, 8>(${SIGNS.map(w3).join(', ')})`;
 const COVER_W = `array<f32, 8>(${FAM_COVER.map(x => x.toFixed(3)).join(', ')})`;
 
 export const WGSL_FACADE = `
-const LIT_ROOM = ${LIGHT.lamps ? (0.85 * LIGHT.lamps).toFixed(3) : "0.0"};
+const LIT_ROOM = ${LIGHT.lamps ? (0.6 * LIGHT.lamps).toFixed(3) : "0.0"};
 const WIN_GLOW = ${w3(WIN_GLOW)};
 fn rectMask(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, fw: vec2<f32>) -> f32 {
   let a = smoothstep(lo - fw, lo + fw, p);
@@ -375,7 +375,7 @@ fn facade(uvw: vec2<f32>, fwIn: vec2<f32>, wallTex: vec3<f32>, matId: i32, seedU
 ${LIT ? `    if (w.typ <= 5 || w.typ == 8) {
       // after dark about half the rooms are lit, as many by white LEDs as by warm lamps, dimmer behind curtains;
       // nearly every shop is open
-      let on = step(select(0.50, 0.12, w.typ == 5), fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
+      let on = step(select(0.72, 0.20, w.typ == 5), fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
       let tone = select(vec3<f32>(1.0, 0.72, 0.42), vec3<f32>(0.82, 0.90, 1.0), fract(ph * 41.0) < 0.5);
       let room = mix(tone, tone * mix(cloth, vec3<f32>(1.0), 0.4), coverC) * (1.0 - 0.6 * coverC) * (0.75 + 0.25 * smoothstep(r.y, r.w, fv));
       glassRad = glassRad + room * on * select(LIT_ROOM, LIT_ROOM * 1.3, w.typ == 5) * (1.0 - F);
@@ -503,7 +503,7 @@ vec3 faceCamRel(vec3 n0, vec3 rel) { return dot(n0, rel) <= 0.0 ? n0 : -n0; }
 `;
 
 export const GLSL_FACADE = `
-const float LIT_ROOM = ${LIGHT.lamps ? (0.85 * LIGHT.lamps).toFixed(3) : "0.0"};
+const float LIT_ROOM = ${LIGHT.lamps ? (0.6 * LIGHT.lamps).toFixed(3) : "0.0"};
 const vec3 WIN_GLOW = ${g3(WIN_GLOW)};
 const vec3 FRAMES[13] = vec3[13](${FRAMES.map(g3).join(', ')});
 const vec3 SIGNS[8] = vec3[8](${SIGNS.map(g3).join(', ')});
@@ -608,7 +608,7 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, 
     if (typ == 7) glassRad = shade(vec3(0.10, 0.075, 0.055), n);
     rad = mix(rad, shade(frameAlb, n), frameM);
 ${LIT ? `    if (typ <= 5 || typ == 8) {
-      float on = step(typ == 5 ? 0.12 : 0.50, fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
+      float on = step(typ == 5 ? 0.20 : 0.72, fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
       vec3 tone = fract(ph * 41.0) < 0.5 ? vec3(0.82, 0.90, 1.0) : vec3(1.0, 0.72, 0.42);
       vec3 room = mix(tone, tone * mix(cloth, vec3(1.0), 0.4), coverC) * (1.0 - 0.6 * coverC) * (0.75 + 0.25 * smoothstep(r.y, r.w, fv));
       glassRad += room * on * (typ == 5 ? LIT_ROOM * 1.3 : LIT_ROOM) * (1.0 - F);
