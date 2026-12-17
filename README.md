@@ -30,9 +30,13 @@ node server.mjs            # http://127.0.0.1:43970/  (최신 Chrome/Edge 또는
   - `5` 지면 컬러 메시(지형 제외 도로·녹지·물·횡단보도 등): `4`와 동일, alpha = 재질 ID(0 없음, 1 잔디, 2 물, 3 아스팔트, 4 포장, 5 페인트)
 - 좌표 양자화: 타일 로컬 x,z를 `±(타일반폭+160m)` 범위에서 u16(unorm16x4로 0~1), y는 0~1024m에서 u16.
 
-## 렌더러 (`viewer.js`, WebGPU/WGSL)
+## 렌더러 (`viewer.js`, WebGPU/WGSL + WebGL2 폴백)
 
-- 의존성 없는 WebGPU 렌더러: `navigator.gpu` → device/context, 명시적 `GPUBindGroupLayout`(global UBO + 타일 UBO), 렌더 패스 1개(4x MSAA + depth24plus).
+- 의존성 없는 렌더러. 부팅 시 `navigator.gpu.requestAdapter()`를 시도해 어댑터가 있으면 **WebGPU + WGSL** 백엔드를,
+  없거나 초기화가 실패하면(가상머신·GPU 차단·구형 브라우저 등) 자동으로 **WebGL2 + GLSL ES 3.00** 폴백 백엔드를 사용한다.
+  두 백엔드는 같은 팩·같은 파이프라인 5종·같은 컨트롤/스트리밍 로직을 공유하며 HUD 메시지에 현재 백엔드가 표시된다.
+- WebGPU 경로: `navigator.gpu` → device/context, 명시적 `GPUBindGroupLayout`(global UBO + 타일 UBO), 렌더 패스 1개(4x MSAA + depth24plus).
+- WebGL2 폴백 경로: VAO + 인터리브 정점(unorm16x4/unorm8x4), 인스턴스는 `vertexAttribDivisor`, MSAA는 컨텍스트 antialias, 깊이는 24비트 기본 깊이 버퍼.
 - 파이프라인 5개: `building`(unorm16x4 위치, 높이 그라디언트·디더), `colored`(unorm16x4 + unorm8x4, 재질별 절차 텍스처: 잔디 노이즈/물결·글린트/아스팔트 그레인/페인트), `terrain`(float32 pos+normal, 높이·노이즈 색), `tree`·`point`(인스턴스 float32x4).
 - 셰이더: WGSL. 조명식 통일(`0.58 + 0.24·max(n.y,0) + 0.52·max(N·L,0)`), 평면 법선은 `dpdx/dpdy` 크로스, 2면 처리(`front_facing`), 거리 안개, 디더 크로스페이드(`discard`).
 - **스케일 인덱스(밉체인)**: 타일은 960m 고정. 화면 픽셀 크기 `px = 960·H/(2·tan(fov/2)·d)`로 스케일 결정(`px≥720→S0, ≥330→S1, ≥160→S2, 그 외 S3`), 히스테리시스 ±15%, 이웃 스케일 프리페치.
@@ -51,4 +55,4 @@ node server.mjs            # http://127.0.0.1:43970/  (최신 Chrome/Edge 또는
 
 - 원경 전체 도시(약 59타일, 약 1.95M tris)는 데스크톱 기준이며 모바일 60fps 예산에는 아직 무겁다(먼 거리 백드롭/병합 필요).
 - 텍스처는 셰이더 절차 텍스처뿐(사진 KTX2 없음).
-- WebGPU 미지원 브라우저는 안내 메시지만 표시(WebGL2 폴백 없음).
+- WebGPU가 없으면 WebGL2로 폴백한다(WebGL2도 없는 환경에서만 안내 메시지).
