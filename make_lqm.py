@@ -1,4 +1,4 @@
-﻿import sys, os, gzip, json, struct, math, time, zlib, hashlib
+import sys, os, gzip, json, struct, math, time, zlib, hashlib, re
 sys.stdout.reconfigure(encoding="utf-8")
 import numpy as np
 import mapbox_earcut as earcut
@@ -70,7 +70,7 @@ class MeshBuilder:
         x = np.concatenate(self.x); y = np.concatenate(self.y); z = np.concatenate(self.z); idx = np.concatenate(self.idx)
         n = len(x)
         pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
-        fac = np.stack([np.zeros(n, dtype=np.uint16), np.zeros(n, dtype=np.uint16), np.zeros(n, dtype=np.uint16), np.full(n, 65535, dtype=np.uint16)], axis=1).astype("<u2")
+        fac = np.stack([np.zeros(n, dtype=np.uint16), np.zeros(n, dtype=np.uint16), np.full(n, 63, dtype=np.uint16), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
         data = np.concatenate([pos, fac], axis=1).astype("<u2").tobytes() + idx.astype("<u2").tobytes()
         self.chunks.append((1, self.pal, len(x), len(idx), data, self.scale))
         self._new()
@@ -109,12 +109,94 @@ def box_mesh(boxes, half, scale=0):
 def quant_lin(v):
     return np.clip(np.rint(np.asarray(v, dtype=np.float64) / 0.05), 0, 65535).astype(np.uint16)
 
+# Material ids shared with materials.js (WALL 0..10, ROOF 16..21, BOX 63).
+WALL_CONCRETE_TILE, WALL_BRICK_RED, WALL_BRICK_BROWN, WALL_STONE, WALL_STUCCO = 0, 1, 2, 3, 4
+WALL_GLASS, WALL_TOWER, WALL_PANEL, WALL_HANOK, WALL_BRICK_DARK, WALL_CONCRETE_BOARD = 5, 6, 7, 8, 9, 10
+ROOF_FLAT, ROOF_GREEN, ROOF_SLATE, ROOF_GIWA, ROOF_METAL, ROOF_TERRACOTTA = 16, 17, 18, 19, 20, 21
+BOX_MAT = 63
+
+def h32(*parts):
+    return int.from_bytes(hashlib.md5("|".join(str(p) for p in parts).encode()).digest()[:4], "little")
+
+def pick_materials(it):
+    """Choose (wall material, roof material, seed, roof shape) from source attributes."""
+    key = str(it.get("id") or it.get("sourceId") or it.get("name") or "")
+    seed = h32(key, "seed") % 1024
+    def pick(tag, arr): return arr[h32(key, tag) % len(arr)]
+    role = it.get("role") or ""
+    use = it.get("use") or ""
+    st = it.get("structure") or ""
+    roof = it.get("roof") or "flat"
+    h = float(it.get("heightM") or 0) or 6.0
+    floors = int(it.get("floors") or 0)
+    if floors <= 0: floors = max(1, int(round(h / 3.2)))
+    year = int(it.get("year") or 0)
+
+    if roof == "hanok":
+        wall = WALL_HANOK
+    elif role == "apartments" and floors >= 10:
+        wall = WALL_TOWER
+    elif role == "parking" or re.search("\uc8fc\ucc28|\uc790\ub3d9\ucc28|\ucc3d\uace0|\uacf5\uc7a5", use):
+        wall = WALL_PANEL
+    elif role == "hospital":
+        wall = WALL_STONE
+    elif re.search("\ucca0\uace8|\ud310\ub12c", st) and floors <= 2 and not re.search("\ucca0\uadfc", st):
+        wall = WALL_PANEL
+    elif "\ub2e8\ub3c5\uc8fc\ud0dd" in use:
+        if year >= 2003: wall = pick("w1", [WALL_STUCCO, WALL_STONE, WALL_STUCCO, WALL_BRICK_BROWN])
+        elif re.search("\ube14[\ub7ed\ub85d]|\ubaa9", st) or (year and year < 1982): wall = pick("w2", [WALL_STUCCO, WALL_STUCCO, WALL_BRICK_RED])
+        else: wall = pick("w3", [WALL_BRICK_RED, WALL_BRICK_BROWN, WALL_BRICK_RED, WALL_CONCRETE_TILE])
+    elif "\uacf5\ub3d9\uc8fc\ud0dd" in use:
+        wall = pick("w4", [WALL_STUCCO, WALL_STONE, WALL_STUCCO]) if year >= 2005 else pick("w5", [WALL_BRICK_RED, WALL_BRICK_BROWN, WALL_CONCRETE_TILE])
+    elif re.search("\uadfc\ub9b0|\uc5c5\ubb34|\ud310\ub9e4|\uc758\ub8cc|\uc219\ubc15|\uad50\uc721|\uc885\uad50|\ubb38\ud654", use):
+        if year >= 2010 and floors >= 4: wall = pick("w6", [WALL_GLASS, WALL_PANEL, WALL_STONE])
+        elif year >= 1998: wall = pick("w7", [WALL_STONE, WALL_CONCRETE_TILE, WALL_PANEL, WALL_STUCCO])
+        else: wall = pick("w8", [WALL_CONCRETE_TILE, WALL_BRICK_BROWN, WALL_CONCRETE_TILE, WALL_BRICK_RED, WALL_STONE])
+    elif "\ubcbd\ub3cc" in st:
+        wall = pick("w9", [WALL_BRICK_RED, WALL_BRICK_BROWN, WALL_BRICK_DARK])
+    elif "\ubaa9" in st:
+        wall = pick("w10", [WALL_STUCCO, WALL_BRICK_BROWN])
+    elif "\uc11d" in st:
+        wall = WALL_STONE
+    elif re.search("\ucca0\uace8|\uac15\uad6c\uc870|\uacbd\ub7c9", st):
+        wall = WALL_PANEL if floors >= 3 else pick("w11", [WALL_PANEL, WALL_CONCRETE_BOARD])
+    elif re.search("\ube14\ub85d|\uc870\uc801", st):
+        wall = pick("w12", [WALL_STUCCO, WALL_CONCRETE_TILE, WALL_BRICK_BROWN])
+    elif "\ucca0\uadfc" in st or "\ucf58\ud06c\ub9ac\ud2b8" in st:
+        if role == "house" or (h <= 12 and floors <= 3):
+            wall = pick("w13", [WALL_BRICK_RED, WALL_STUCCO, WALL_BRICK_BROWN, WALL_BRICK_DARK, WALL_CONCRETE_TILE])
+        elif floors >= 8:
+            wall = pick("w14", [WALL_CONCRETE_TILE, WALL_STUCCO, WALL_GLASS, WALL_PANEL, WALL_STONE])
+        elif role in ("retail", "commercial") or floors >= 5:
+            wall = pick("w15", [WALL_CONCRETE_TILE, WALL_STONE, WALL_STUCCO, WALL_BRICK_BROWN])
+        else:
+            wall = pick("w16", [WALL_CONCRETE_TILE, WALL_STUCCO, WALL_CONCRETE_BOARD, WALL_BRICK_BROWN])
+    else:
+        if role == "house" or h <= 9:
+            wall = pick("w17", [WALL_BRICK_RED, WALL_STUCCO, WALL_BRICK_BROWN, WALL_CONCRETE_TILE, WALL_BRICK_DARK])
+        else:
+            wall = pick("w18", [WALL_CONCRETE_TILE, WALL_STUCCO, WALL_CONCRETE_BOARD, WALL_BRICK_BROWN, WALL_STONE])
+
+    if roof == "hanok":
+        shape = "hip"; roof_mat = ROOF_GIWA
+    elif roof == "pitched":
+        shape = "gable"; roof_mat = pick("rf1", [ROOF_SLATE, ROOF_TERRACOTTA, ROOF_SLATE, ROOF_GIWA])
+    else:
+        shape = "flat"
+        if wall == WALL_TOWER or (role == "apartments" and floors >= 8):
+            roof_mat = ROOF_GREEN if h32(key, "rf2") % 4 == 0 else ROOF_FLAT
+        else:
+            roof_mat = ROOF_FLAT
+    return wall, roof_mat, seed, shape
+
 class FacadeBuilder:
+    """Near-building mesh: 16B interleaved vertex (pos unorm16x4 + facade unorm16x4).
+    facade = (u m / 0.05, v m / 0.05, matId | seed<<6, kind: 0 wall / 1 roof)."""
     def __init__(self, half=480.0):
         self.half = half; self.chunks = []; self._new()
     def _new(self):
-        self.x = []; self.y = []; self.z = []; self.u = []; self.v = []; self.st = []; self.idx = []; self.n = 0
-    def add(self, xs, ys, zs, us, vs, tris, style_q):
+        self.x = []; self.y = []; self.z = []; self.u = []; self.v = []; self.attr = []; self.kind = []; self.idx = []; self.n = 0
+    def add(self, xs, ys, zs, us, vs, tris, mat_id, seed, kind):
         xs = np.asarray(xs); ys = np.asarray(ys); zs = np.asarray(zs); us = np.asarray(us); vs = np.asarray(vs)
         tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
         if len(xs) == 0 or len(tris) == 0: return
@@ -122,21 +204,100 @@ class FacadeBuilder:
             self.flush(); base = 0
         else: base = self.n
         self.x.append(xs); self.y.append(ys); self.z.append(zs); self.u.append(us); self.v.append(vs)
-        self.st.append(np.full(len(xs), style_q, dtype=np.uint16))
+        m16 = int(mat_id) | ((int(seed) & 1023) << 6)
+        self.attr.append(np.full(len(xs), m16, dtype=np.uint16))
+        self.kind.append(np.full(len(xs), int(kind), dtype=np.uint16))
         self.idx.append((tris + base).astype(np.uint16).ravel())
         self.n += len(xs)
     def flush(self):
         if not self.x: self._new(); return
         x = np.concatenate(self.x); y = np.concatenate(self.y); z = np.concatenate(self.z)
-        u = np.concatenate(self.u); v = np.concatenate(self.v); st = np.concatenate(self.st); idx = np.concatenate(self.idx)
-        n = len(x); zero = np.zeros(n, dtype=np.uint16)
-        pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), zero], axis=1).astype("<u2")
-        fac = np.stack([quant_lin(u), quant_lin(v), st, zero], axis=1).astype("<u2")
+        u = np.concatenate(self.u); v = np.concatenate(self.v); attr = np.concatenate(self.attr); kind = np.concatenate(self.kind)
+        idx = np.concatenate(self.idx); n = len(x)
+        pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
+        fac = np.stack([quant_lin(u), quant_lin(v), attr, kind], axis=1).astype("<u2")
         data = np.concatenate([pos, fac], axis=1).astype("<u2").tobytes() + idx.astype("<u2").tobytes()
         self.chunks.append((1, 0, n, len(idx), data, 0))
         self._new()
     def finish(self):
         self.flush(); return self.chunks
+
+def _roof_frame(outer):
+    pts = outer; n = len(pts)
+    best = 0.0; bi = 0
+    for i in range(n):
+        x0, z0 = pts[i]; x1, z1 = pts[(i + 1) % n]
+        d = math.hypot(x1 - x0, z1 - z0)
+        if d > best: best = d; bi = i
+    if best < 1e-6: return None
+    x0, z0 = pts[bi]; x1, z1 = pts[(bi + 1) % n]
+    tx = (x1 - x0) / best; tz = (z1 - z0) / best
+    nx = -tz; nz = tx
+    ts = [p[0] * tx + p[1] * tz for p in pts]
+    ns = [p[0] * nx + p[1] * nz for p in pts]
+    return tx, tz, nx, nz, min(ts), max(ts), min(ns), max(ns)
+
+def add_roof(fb, outer, h, top, shape, wall_mat, roof_mat, seed):
+    fr = _roof_frame(outer)
+    if not fr: return False
+    tx, tz, nx, nz, t0, t1, n0, n1 = fr
+    w = t1 - t0; d = n1 - n0
+    if w < 1.2 or d < 1.2: return False
+    nc = (n0 + n1) * 0.5
+    def world(t, n):
+        return (t * tx + n * nx, t * tz + n * nz)
+    xs = []; ys = []; zs = []; us = []; vs = []; tris = []
+    def emit(verts, itris):
+        o = len(xs)
+        for (t, n, y, uu, vv) in verts:
+            x, z = world(t, n)
+            xs.append(x); zs.append(z); ys.append(y); us.append(uu); vs.append(vv)
+        for tr in itris:
+            tris.append((o + tr[0], o + tr[1], o + tr[2]))
+
+    if shape == "gable":
+        ov = min(0.42, 0.12 * d + 0.18); ot = 0.16
+        rise = min(2.8, d * 0.235 + 0.12)
+        te0, te1 = t0 - ot, t1 + ot
+        nlo, nhi = n0 - ov, n1 + ov
+        uL = w + 2 * ot
+        vL = math.hypot(nc - nlo, rise)
+        emit([(te0, nlo, top, 0.0, 0.0), (te1, nlo, top, uL, 0.0), (te1, nc, top + rise, uL, vL), (te0, nc, top + rise, 0.0, vL)],
+             [(0, 1, 2), (0, 2, 3)])
+        emit([(te1, nhi, top, 0.0, 0.0), (te0, nhi, top, uL, 0.0), (te0, nc, top + rise, uL, vL), (te1, nc, top + rise, 0.0, vL)],
+             [(0, 1, 2), (0, 2, 3)])
+        fb.add(xs, ys, zs, us, vs, np.array(tris, dtype=np.int64), roof_mat, seed, 1)
+        # gable end walls (wall material, continued above the wall top)
+        gx = []; gy = []; gz = []; gu = []; gv = []
+        for t_end in (t0, t1):
+            o = len(gx)
+            for (t, n, y, uu, vv) in ((t_end, n0, top, 0.0, h), (t_end, n1, top, d, h), (t_end, nc, top + rise, d * 0.5, h + rise)):
+                x, z = world(t, n)
+                gx.append(x); gz.append(z); gy.append(y); gu.append(uu); gv.append(vv)
+            emit_tris = [(o, o + 1, o + 2)]
+            fb.add(gx[o:], gy[o:], gz[o:], gu[o:], gv[o:], np.array(emit_tris, dtype=np.int64), wall_mat, seed, 0)
+            gx = gx[:o]; gy = gy[:o]; gz = gz[:o]; gu = gu[:o]; gv = gv[:o]
+        return True
+
+    # hip roof (hanok giwa): four slopes to a short ridge
+    ov = min(0.65, 0.16 * d + 0.30)
+    rise = min(2.6, d * 0.42 + 0.25)
+    inset = min(w * 0.30, d * 0.85)
+    te0, te1 = t0 - ov, t1 + ov
+    nlo, nhi = n0 - ov, n1 + ov
+    r0 = (t0 + inset, nc); r1 = (t1 - inset, nc)
+    uL = w + 2 * ov
+    nL = d + 2 * ov
+    vL = math.hypot(nc - nlo, rise)
+    vH = math.hypot(inset, rise)
+    emit([(te0, nlo, top, 0.0, 0.0), (te1, nlo, top, uL, 0.0), (r1[0], r1[1], top + rise, uL, vL), (r0[0], r0[1], top + rise, 0.0, vL)],
+         [(0, 1, 2), (0, 2, 3)])
+    emit([(te1, nhi, top, 0.0, 0.0), (te0, nhi, top, uL, 0.0), (r0[0], r0[1], top + rise, uL, vL), (r1[0], r1[1], top + rise, 0.0, vL)],
+         [(0, 1, 2), (0, 2, 3)])
+    emit([(te0, nlo, top, 0.0, 0.0), (te0, nhi, top, nL, 0.0), (r0[0], r0[1], top + rise, nL * 0.5, vH)], [(0, 1, 2)])
+    emit([(te1, nlo, top, 0.0, 0.0), (te1, nhi, top, nL, 0.0), (r1[0], r1[1], top + rise, nL * 0.5, vH)], [(0, 1, 2)])
+    fb.add(xs, ys, zs, us, vs, np.array(tris, dtype=np.int64), roof_mat, seed, 1)
+    return True
 
 def building_mesh_near(items, terrain):
     fb = FacadeBuilder(480.0)
@@ -151,10 +312,11 @@ def building_mesh_near(items, terrain):
         h = float(it.get("heightM") or 0)
         if not (h > 0): h = 6.0
         h = min(h, 300.0); top = base + h
+        wall_mat, roof_mat, seed, shape = pick_materials(it)
         rings = [outer] + holes
         offs = []; n_tot = 0
         for rg in rings: offs.append(n_tot); n_tot += len(rg)
-        if n_tot * 2 > CHUNK_V - 8: fb.flush()
+        if n_tot * 2 + 8 > CHUNK_V: fb.flush()
         vx = []; vy = []; vz = []; vu = []; vv = []
         for rg in rings:
             acc = 0.0
@@ -168,12 +330,17 @@ def building_mesh_near(items, terrain):
             for i in range(n):
                 a = off + i; b = off + (i + 1) % n
                 tris.append((2 * a, 2 * b, 2 * b + 1)); tris.append((2 * a, 2 * b + 1, 2 * a + 1))
-        _, cap = triangulate(rings)
-        for t in cap.reshape(-1, 3):
-            tris.append((2 * int(t[0]) + 1, 2 * int(t[1]) + 1, 2 * int(t[2]) + 1))
-        key = str(it.get("id") or it.get("sourceId") or it.get("name") or "")
-        style_q = (int(hashlib.md5(key.encode()).hexdigest()[:8], 16) % 60000) + 500
-        fb.add(vx, vy, vz, vu, vv, np.array(tris, dtype=np.int32), style_q)
+        flat, cap = triangulate(rings)
+        roof_done = False
+        if shape != "flat":
+            roof_done = add_roof(fb, outer, h, top, shape, wall_mat, roof_mat, seed)
+        fb.add(vx, vy, vz, vu, vv, np.array(tris, dtype=np.int64), wall_mat, seed, 0)
+        if not roof_done and len(cap):
+            cx = []; cy = []; cz = []; cu = []; cv = []
+            for (qx, qz) in flat:
+                cx.append(qx); cy.append(top); cz.append(qz); cu.append(qx); cv.append(qz)
+            ct = [(int(t[0]), int(t[1]), int(t[2])) for t in cap.reshape(-1, 3)]
+            fb.add(cx, cy, cz, cu, cv, np.array(ct, dtype=np.int64), roof_mat, seed, 1)
     return fb.finish()
 
 def build_grounds(d, terrain):
