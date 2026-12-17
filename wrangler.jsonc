@@ -2,8 +2,12 @@
   "name": "lqm-viewer",
   "main": "worker.mjs",
   "compatibility_date": "2026-12-17",
+  "workers_dev": true,
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS"
-  }
+  },
+  "routes": [
+    { "pattern": "lqm.magpielabs.co.kr", "custom_domain": true }
+  ]
 }

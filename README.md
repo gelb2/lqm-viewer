@@ -1,7 +1,11 @@
+![Magpie Labs — LQM 3D Viewer](docs/assets/magpie-banner.svg)
+
 # LQM 뷰어 — 불변 상태 기계 + 순수 리듀서 + WebGPU/WGSL(폴백 WebGL2) + 스케일 인덱스 부분 로딩
 
 LocationQuest(서울 156타일 레이어 JSON)에서 3D 지오메트리를 빌드 타임에 구워 전용 메시 팩(`seoul.lqm`)으로 저장하고,
 브라우저가 HTTP Range 요청으로 필요한 블록만 읽어 렌더링하는 3D 지도 뷰어입니다. 3D 라이브러리 의존성 없음(Three.js 제거).
+
+라이브: <https://lqm.magpielabs.co.kr/>
 
 ## 데이터 출처
 
@@ -149,18 +153,12 @@ Python 의존성은 `pyproject.toml`과 `uv.lock`으로 관리합니다(Python 3
 - 다리는 서강대교 아치 외에는 일반형(거더교)이다. 성수대교 트러스, 동호대교, 반포대교 분수·잠수교 같은 개별 형태는 없다.
 - 원본은 `roof=hanok` 건물을 별도 한옥 전용 모델로 대체하지만, 여기서는 지붕만 기와 우진각으로 근사하고 벽은 한옥 텍스처를 사용.
 
-## Cloudflare Workers and R2
+## 배포
 
-- `worker.mjs`는 정적 자산(`ASSETS` 바인딩, `dist/`)만 서빙하는 Worker입니다. GET/HEAD 외에는 405를 반환하고, `dist/_headers`의 CSP는 앱 번들과 공개 R2 오리진만 허용합니다.
-- 지도 바이너리 5종(`seoul.<hash>.lqm`, `landmarks.lqb`, `basemap.bin.gz`, `tree_atlas.lqa`, `leaf_atlas.lqa`)은 전용 공개 R2 버킷에 두고 브라우저가 R2에서 직접 GET/Range 요청합니다. Worker를 프록시하지 않습니다.
-- `mapfiles.js`는 각 파일 URL에 내용 해시 `?v=`를 붙입니다. 팩·아틀라스를 다시 구운 뒤 `node tools/stamp_mapfiles.mjs`로 갱신하고, R2 객체는 `Cache-Control: public, max-age=31536000, immutable`로 올립니다.
-- 배포:
-  ```sh
-  npm run build:web
-  npx wrangler deploy
-  ```
-  `wrangler.jsonc`에는 `name`, `main`, `compatibility_date`, `assets.directory=./dist`만 있습니다(계정 ID·토큰 없음). R2 공개 접근과 CORS(`GET`, `HEAD`, `Range`)는 버킷 설정입니다. `r2.dev`는 개발·간단한 공유용이며 운영에서는 커스텀 도메인 사용을 권장합니다.
-- 로컬 확인은 `node server.mjs`(기본 43970, `LQM_REMOTE=1`이면 R2 주소를 그대로 사용)를 쓰고, `node verify-worker.mjs`로 Worker 동작을 검사합니다.
+- `npm run build:web` → `dist/` 정적 번들(`index.html`, 단일 해시 JS, `_headers`)
+- `wrangler deploy` → Cloudflare Worker static assets
+- 지도 바이너리 5종(`seoul.<hash>.lqm`, `landmarks.lqb`, `basemap.bin.gz`, `tree_atlas.lqa`, `leaf_atlas.lqa`)은 공개 R2 버킷에 두고 브라우저가 Range 요청으로 직접 읽습니다. 버전은 `mapfiles.js`의 `?v=` 해시로 관리합니다.
+- 로컬 확인은 `node server.mjs`(기본 43970, `LQM_REMOTE=1`이면 R2 주소 사용), Worker 점검은 `node verify-worker.mjs`.
 
 ## 라이선스
 
