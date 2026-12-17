@@ -142,7 +142,7 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
 ## Cloudflare Workers and R2
 
 Use worker.mjs as the entry point. Bind MAPS to an R2 bucket containing seoul.lqm,
-landmarks.lqb and basemap.bin.gz at its root. Bind ASSETS to a separate static
+landmarks.lqb, basemap.bin.gz, tree_atlas.lqa and leaf_atlas.lqa at its root. Bind ASSETS to a separate static
 directory containing index.html, the browser JS modules and
 node_modules/solid-js/dist/solid.js at the path used by the import map.
 Keep map binaries and build tools out of that directory.
@@ -150,5 +150,5 @@ Keep map binaries and build tools out of that directory.
 The viewer uses explicit, single, closed byte ranges. Preserve 206 and Content-Range.
 Serve gzip members as raw bytes without Content-Encoding. Map responses allow
 five minutes of browser caching. Publish each bake under a fresh release hostname
-or version all three URLs together to avoid mixing offsets across releases.
+or version all five URLs together to avoid mixing offsets across releases.
 No edge cache is assumed. Run node verify-worker.mjs for local mock tests.

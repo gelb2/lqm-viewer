@@ -2,121 +2,48 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LQM 3D 뷰어 — 스케일 인덱스 부분 로딩</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LQM 3D 지도</title>
+<link rel="icon" href="data:,">
 <style>
-  html, body { margin: 0; height: 100%; background: #0b0e13; color: #d7dde5; font: 13px/1.45 "Segoe UI", system-ui, sans-serif; overflow: hidden; }
-  #app { display: flex; height: 100%; }
-  #stage { position: relative; flex: 1; min-width: 0; }
-  #stage canvas { display: block; width: 100%; height: 100%; }
-  #panel { width: 372px; flex: none; border-left: 1px solid #232a35; background: #12161d; display: flex; flex-direction: column; overflow: hidden; }
-  #panel h1 { font-size: 15px; margin: 0; padding: 12px 14px 8px; }
-  .sec { padding: 8px 14px; border-top: 1px solid #1e2530; }
-  .sec h2 { font-size: 11px; letter-spacing: .06em; color: #7f8ea3; margin: 0 0 6px; font-weight: 600; }
-  .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-variant-numeric: tabular-nums; }
-  .kv b { color: #fff; font-weight: 600; }
-  label.chk { display: flex; align-items: center; gap: 6px; padding: 1px 0; cursor: pointer; }
-  .btns { display: flex; gap: 6px; flex-wrap: wrap; }
-  button { background: #1d2633; color: #dbe3ee; border: 1px solid #2c394b; border-radius: 5px; padding: 5px 9px; cursor: pointer; font: inherit; }
-  button:hover { background: #263345; }
-  #log { flex: 1; overflow: auto; padding: 6px 14px 12px; font: 11px/1.4 Consolas, monospace; color: #9fb0c4; white-space: pre; }
-  #msg { padding: 6px 14px; color: #ffd166; min-height: 18px; font-size: 12px; }
-  .bar { height: 6px; background: #1d2633; border-radius: 3px; overflow: hidden; margin-top: 4px; }
-  .bar > i { display: block; height: 100%; background: #4ea1ff; width: 0%; }
-  .hint { color: #7f8ea3; font-size: 11px; }
-  .tag { display: inline-block; background: #1d2633; border-radius: 3px; padding: 0 5px; color: #7ee0a3; font-size: 11px; margin-left: 4px; }
-
-  /* map viewer overlay controls */
+  html, body { margin: 0; height: 100%; background: #0b0e13; color: #d7dde5; font: 13px/1.4 "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+  #stage { position: fixed; inset: 0; }
+  #stage canvas { display: block; width: 100%; height: 100%; touch-action: none; }
   .mapctl { position: absolute; top: 14px; right: 14px; display: flex; flex-direction: column; gap: 6px; z-index: 5; }
-  .mapctl button { width: 40px; height: 38px; border-radius: 9px; background: rgba(18,24,33,.86); border: 1px solid #2c394b; color: #dbe6f3; font-size: 17px; line-height: 1; cursor: pointer; backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; padding: 0; }
+  .mapctl button { width: 42px; height: 40px; border-radius: 9px; background: rgba(18,24,33,.82); border: 1px solid #2c394b; color: #dbe6f3; font-size: 17px; line-height: 1; cursor: pointer; backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; padding: 0; }
   .mapctl button:hover { background: #263345; }
   .mapctl button.smalltxt { font-size: 12px; font-weight: 700; }
-  #compass { position: absolute; top: 14px; left: 14px; width: 54px; height: 54px; border-radius: 50%; background: rgba(18,24,33,.86); border: 1px solid #2c394b; z-index: 5; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+  #compass { position: absolute; top: 14px; left: 14px; width: 54px; height: 54px; border-radius: 50%; background: rgba(18,24,33,.82); border: 1px solid #2c394b; z-index: 5; cursor: pointer; display: flex; align-items: center; justify-content: center; }
   #compass .needle { width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-bottom: 15px solid #ff6b6b; position: absolute; top: 12px; }
   #compass .needle.s { border-bottom: none; border-top: 11px solid #8ea0b5; top: auto; bottom: 10px; }
   #compass .n { position: absolute; top: 1px; font-size: 9px; font-weight: 700; color: #ff8c8c; }
   #compassRot { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; position: relative; }
-  #compassTxt { position: absolute; bottom: -19px; left: 50%; transform: translateX(-50%); color: #9fb0c4; font-size: 11px; white-space: nowrap; }
-  #scalebar { position: absolute; left: 16px; bottom: 16px; z-index: 5; color: #aebdd0; font-size: 11px; text-shadow: 0 1px 2px #000; }
+  #compassTxt { position: absolute; bottom: -19px; left: 50%; transform: translateX(-50%); color: #c3d2e2; font-size: 11px; white-space: nowrap; text-shadow: 0 1px 2px #000; }
+  #scalebar { position: absolute; left: 16px; bottom: 16px; z-index: 5; color: #c3d2e2; font-size: 11px; text-shadow: 0 1px 2px #000; }
   #scalebar i { display: block; height: 2px; background: #dbe6f3; margin-top: 2px; box-shadow: 0 0 2px #000; }
-  #coord { position: absolute; left: 16px; bottom: 50px; z-index: 5; color: #8ea3bb; font: 11px Consolas, monospace; text-shadow: 0 1px 2px #000; }
-  #hintbar { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 5; color: #8ea3bb; font-size: 11px; background: rgba(14,18,25,.72); padding: 4px 10px; border-radius: 6px; border: 1px solid #1e2836; white-space: nowrap; }
-  #stage canvas { touch-action:none; }
-  #panel { overflow-y:auto; }
-  #panel-toggle, #credit { display:none; }
-  @media (max-width: 900px), (max-height: 540px) {
-    #hintbar, #coord { display:none; }
-    #panel { display:none; position:absolute; inset:0 0 0 auto; width:min(84vw,360px); z-index:8; box-sizing:border-box; padding-top:52px; }
-    #panel.open { display:flex; }
-    #panel-toggle { display:block; position:absolute; top:12px; right:12px; z-index:9; min-height:44px; }
-    .mapctl { top:66px; right:12px; }
-    .mapctl button { width:44px; height:44px; }
-    #credit { display:block; position:absolute; right:8px; bottom:8px; color:white; font-size:10px; background:#101621ac; padding:2px 5px; }
-    #panel label { min-height:34px; }
-    #log { flex:none; }
+  #credit { position: absolute; right: 8px; bottom: 8px; z-index: 5; color: #fff; font-size: 10px; background: rgba(16,22,33,.65); padding: 2px 5px; border-radius: 3px; text-decoration: none; }
+  #msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 6; padding: 8px 12px; border-radius: 8px; background: rgba(14,18,25,.78); color: #dbe6f3; font-size: 12px; pointer-events: none; }
+  #msg:empty { display: none; }
+  @media (max-width: 700px) {
+    .mapctl { top: 66px; right: 12px; }
+    .mapctl button { width: 46px; height: 44px; }
   }
 </style>
 </head>
 <body>
-<div id="app">
-  <div id="stage">
-    <a id="credit" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">&copy; OpenStreetMap</a>
-    <div class="mapctl">
-      <button id="c-in" title="확대 (+)">+</button>
-      <button id="c-out" title="축소 (-)">−</button>
-      <button id="c-home" class="smalltxt" title="초기 시점: 남산타워 (Home)">홈</button>
-      <button id="c-tilt" class="smalltxt" title="2D / 3D 전환">2D</button>
-      <button id="c-full" class="smalltxt" title="전체 화면">전체</button>
-    </div>
-    <div id="compass" title="클릭: 북쪽 고정"><div id="compassRot"><span class="n">N</span><span class="needle"></span><span class="needle s"></span></div><span id="compassTxt">0°</span></div>
-    <div id="scalebar"><span id="sb-label">–</span><i id="sb-line" style="width:80px"></i></div>
-    <div id="coord">–</div>
-    <div id="hintbar">좌드래그 이동 · 우드래그 회전 · 휠 확대(커서 기준) · 더블클릭 확대 · WASD 이동 · Q/E 회전 · R/F 기울기</div>
+<div id="stage">
+  <a id="credit" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">&copy; OpenStreetMap</a>
+  <div class="mapctl">
+    <button id="c-in" title="확대" aria-label="확대">+</button>
+    <button id="c-out" title="축소" aria-label="축소">−</button>
+    <button id="c-home" class="smalltxt" title="남산타워로 이동">홈</button>
+    <button id="c-tilt" class="smalltxt" title="2D / 3D 전환">2D</button>
+    <button id="c-full" class="smalltxt" title="전체 화면">전체</button>
   </div>
-  <button id="panel-toggle" aria-controls="panel" aria-expanded="false">설정</button>
-  <aside id="panel">
-    <h1>LQM 3D 뷰어 <span class="tag">스케일 인덱스 부분 로딩</span></h1>
-    <div class="sec">
-      <div class="kv">
-        <span>팩</span><b>seoul.lqm · 구운 메시 타일 156개</b>
-        <span>팩 전체 크기</span><b id="s-total">–</b>
-        <span>요청한 바이트</span><b id="s-fetched">0 B</b>
-        <span>비율</span><b id="s-ratio">0%</b>
-        <span>Range 요청</span><b id="s-req">0회</b>
-        <span>로드한 타일</span><b id="s-tiles">0 / 156</b>
-        <span>표시 스케일</span><b id="s-lod">–</b>
-        <span>그리기</span><b id="s-draw">–</b>
-      </div>
-      <div class="bar"><i id="s-bar"></i></div>
-    </div>
-    <div class="sec">
-      <h2>타일 파트 (필요한 것만 Range로 읽음)</h2>
-      <label class="chk"><input type="checkbox" id="l-terrain" checked>표고 지형 격자 (13KB/타일)</label>
-      <label class="chk"><input type="checkbox" id="l-far" checked>건물 원경 상자 (스케일 1~3)</label>
-      <label class="chk"><input type="checkbox" id="l-near" checked>건물 근접 메시 (스케일 0)</label>
-      <label class="chk"><input type="checkbox" id="l-ground" checked>지면 (도로·녹지·물·영역, 색상·절차 텍스처)</label>
-      <label class="chk"><input type="checkbox" id="l-trees" checked>수목 인스턴스</label>
-      <label class="chk"><input type="checkbox" id="l-points" checked>시설점 인스턴스</label>
-    </div>
-    <div class="sec">
-      <h2>조작</h2>
-      <div class="btns">
-        <button id="b-center">남산타워로</button>
-        <button id="b-reset">통계 초기화</button>
-      </div>
-      <div class="hint" style="margin-top:6px">타일은 960m 고정, 디테일은 <b>스케일 인덱스(밉체인)</b>: 타일의 화면 픽셀 크기로 scale 0~3을 정해 그 스케일 블록만 Range 요청. 전환 시 이전 메시 유지 → 크로스페이드. 랜드마크는 항상 유지.<br><br>
-        좌드래그 <b>이동</b> · 우드래그 <b>회전/기울기</b> · 휠 <b>커서 기준 확대</b> · 더블클릭 확대 · WASD/화살표 이동 · Q/E 회전 · R/F 기울기 · +/- 확대 · C 북쪽 · Home 초기 시점</div>
-    </div>
-    <div class="hint">외곽 건물은 토지 용도와 층수에 따른 추정 모델입니다. · <a style="color:inherit" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a></div>
-    <div id="msg"></div>
-    <div class="sec" style="padding-bottom:0"><h2>Range 요청 로그 (서버)</h2></div>
-    <div id="log"></div>
-  </aside>
+  <div id="compass" title="북쪽 고정"><div id="compassRot"><span class="n">N</span><span class="needle"></span><span class="needle s"></span></div><span id="compassTxt">0°</span></div>
+  <div id="scalebar"><span id="sb-label">–</span><i id="sb-line" style="width:80px"></i></div>
+  <div id="msg" role="status">지도 불러오는 중…</div>
 </div>
-
-<script type="importmap">
-{ "imports": { "solid-js": "/node_modules/solid-js/dist/solid.js" } }
-</script>
 <script type="module" src="/viewer.js"></script>
 </body>
 </html>

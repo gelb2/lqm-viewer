@@ -1,8 +1,7 @@
-// LQM viewer shell: Solid reactive state + pure immutable world reducer + command executor + GPU backends.
-import { createSignal, createMemo, createEffect, createRoot } from 'solid-js';
+// LQM viewer shell: immutable world state + command executor + GPU backends.
 import { v3, perspective, lookAt, matMul } from './math.js';
-import { loadOverview, loadPackInfo, loadAtlas, makeBlockReader, parseParts, setStatsListener, fetchRaw, PACK, TILE } from './pack.js';
-import { inFrustum, overviewOnly, FOV, INIT, HOME_T, HOME_O, makeInitialState, reduce, advance, camPos, camDist, scaleCounts } from './state.js';
+import { loadOverview, loadPackInfo, loadAtlas, makeBlockReader, parseParts, fetchRaw, PACK, TILE } from './pack.js';
+import { inFrustum, overviewOnly, FOV, INIT, makeInitialState, reduce, advance, camPos, camDist } from './state.js';
 import { coverage } from './coverage.js';
 import { buildSkyline, skylineVisible } from './skyline.js';
 import { pickBackend } from './backend.js';
@@ -37,9 +36,6 @@ function sweep(s) {
 }
 
 (async function main() {
-  // telemetry listener first so the atlas fetch is counted in the HUD byte total
-  const [telemetry, setTelemetry] = createSignal({ bytes: 0, requests: 0 });
-  setStatsListener(delta => setTelemetry(t => ({ bytes: t.bytes + delta, requests: t.requests + 1 })));
   const basemapReady = fetchRaw('/basemap.bin.gz').catch(() => null);
   const packInfo = await loadPackInfo();
   const cityReady = loadOverview(packInfo).catch(error => {
@@ -48,8 +44,8 @@ function sweep(s) {
   });
   const [atlas, treeAtlas, leafAtlas] = await Promise.all([
     loadAtlas(packInfo.header),
-    loadTreeAtlas(n => setTelemetry(t => ({ bytes: t.bytes + n, requests: t.requests + 1 }))).catch(err => { console.warn('tree_atlas', err); return null; }),
-    loadLeafAtlas(n => setTelemetry(t => ({ bytes: t.bytes + n, requests: t.requests + 1 }))).catch(err => { console.warn('leaf_atlas', err); return null; }),
+    loadTreeAtlas().catch(err => { console.warn('tree_atlas', err); return null; }),
+    loadLeafAtlas().catch(err => { console.warn('leaf_atlas', err); return null; }),
   ]);
   const reader = makeBlockReader(packInfo.header, packInfo.table);
   const area = coverage(packInfo.leaves);
@@ -63,7 +59,6 @@ function sweep(s) {
     const res = await basemapReady;
     if (res?.ok) {
       const gz = new Uint8Array(await res.arrayBuffer());
-      setTelemetry(t => ({ bytes: t.bytes + gz.length, requests: t.requests + 1 }));
       const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
       const raw = new Uint8Array(await new Response(stream).arrayBuffer());
       const dv = new DataView(raw.buffer, raw.byteOffset);
@@ -103,10 +98,8 @@ function sweep(s) {
     overview.set(entry.key, tile);
   }
 
-  const [visibleOverview, setVisibleOverview] = createSignal(0);
-  const [state, setState] = createSignal(makeInitialState(packInfo));
-  const [drawTris, setDrawTris] = createSignal(0);
-  const [logText, setLogText] = createSignal('');
+  let current = makeInitialState(packInfo);
+  const state = () => current, setState = s => { current = s; };
 
   let queued = false;
   function invalidate() {
@@ -123,7 +116,7 @@ function sweep(s) {
       (async () => {
         try {
           // the landmarks ported from LocationQuest replace the pack's own tower model when present
-          const file = await openLandmarks('landmarks.lqb', n => setTelemetry(t => ({ bytes: t.bytes + n, requests: t.requests + 1 }))).catch(err => { console.warn('landmarks.lqb', err); return null; });
+          const file = await openLandmarks('landmarks.lqb').catch(err => { console.warn('landmarks.lqb', err); return null; });
           if (file) {
             const res = R.buildLandmarkSet(file);
             landmarkStream = landmarkStreamer(file, res, { onChange: invalidate, onError: err => console.warn('landmarks', err) });
@@ -254,7 +247,6 @@ function sweep(s) {
         }
       }
     }
-    setVisibleOverview(coarseCount);
     const landmarks = s.landmarks.map(l => ({ e: l.e, res: resources.get(l.resId), ubo: resources.get(l.uboId) }));
     return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo });
   }
@@ -301,14 +293,7 @@ function sweep(s) {
         invalidate();
       }
     }
-    if (e.pointerType === 'touch' || !$('panel').offsetWidth) return;
-    const s = state(), pt = groundAt(s, e.clientX, e.clientY);
-    if (pt) {
-      const tx = Math.floor(pt[0] / TILE), tz = Math.floor(pt[2] / TILE);
-      const id = packInfo.dir.has(`0_${tx}_${tz}`) ? `${tx}_${tz}` : null;
-      const lon = 127.115856032 + pt[0] * 1.131498262144e-05, lat = 37.558879749 - pt[2] * 9.010523463290e-06;
-      dispatch({ type: 'hover', tile: id, coord: `${lat.toFixed(5)}, ${lon.toFixed(5)}  |  tile ${id ?? '–'}` });
-    }
+    return;
   });
   const endDrag = e => pointers.delete(e.pointerId);
   canvas.addEventListener('lostpointercapture', endDrag);
@@ -335,52 +320,20 @@ function sweep(s) {
   window.addEventListener('keyup', e => keys.delete(e.code));
   window.addEventListener('blur', () => keys.clear());
 
-  // ---------------- UI (Solid effects over derived memos) ----------------
+  // ---------------- UI ----------------
   function updateViewport() {
     R.resize();
     dispatch({ type: 'viewport', w: canvas.clientWidth || 1280, h: canvas.clientHeight || 720 });
   }
   new ResizeObserver(updateViewport).observe(stage);
-  $('panel-toggle').onclick = () => {
-    const open = $('panel').classList.toggle('open');
-    $('panel-toggle').setAttribute('aria-expanded', String(open));
-    $('panel-toggle').textContent = open ? '\uB2EB\uAE30' : '\uC124\uC815';
-  };
-
   $('c-in').onclick = () => dispatch({ type: 'camera.zoomBy', f: 0.7, now: performance.now() });
   $('c-out').onclick = () => dispatch({ type: 'camera.zoomBy', f: 1.4, now: performance.now() });
   $('c-home').onclick = () => dispatch({ type: 'camera.home', now: performance.now() });
   $('c-tilt').onclick = () => dispatch({ type: 'camera.toggle2d', now: performance.now() });
   $('c-full').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else stage.requestFullscreen?.(); };
   $('compass').onclick = () => dispatch({ type: 'camera.north', now: performance.now() });
-  $('b-center').onclick = () => dispatch({ type: 'camera.home', now: performance.now() });
-  $('b-reset').onclick = async () => {
-    setTelemetry({ bytes: 0, requests: 0 });
-    setLogText('');
-    performance.clearResourceTimings();
-    dispatch({ type: 'reset' });
-  };
-  for (const id of ['l-terrain', 'l-near', 'l-far', 'l-ground', 'l-trees', 'l-points']) {
-    const key = { 'l-terrain': 'terrain', 'l-near': 'near', 'l-far': 'far', 'l-ground': 'ground', 'l-trees': 'trees', 'l-points': 'points' }[id];
-    $(id).addEventListener('change', e => dispatch({ type: 'layer.set', name: key, value: e.target.checked }));
-  }
-
-  const fmt = b => b >= 1e6 ? (b / 1e6).toFixed(2) + ' MB' : (b / 1e3).toFixed(1) + ' KB';
-  const storedBlocks = packInfo.table.reduce((a, m) => a + m.storedLen, 0);
-
-  const hud = createMemo(() => {
-    const s = state(), tel = telemetry(), by = scaleCounts(s);
-    let loaded = 0; for (const k in s.tiles) if (s.tiles[k].baseLoaded) loaded++;
-    const r = tel.bytes / packInfo.header.fileBytes;
-    return {
-      total: (packInfo.header.fileBytes / 1e6).toFixed(2) + ' MB (저장 블록 ' + (storedBlocks / 1e6).toFixed(2) + ' MB)',
-      fetched: fmt(tel.bytes), ratio: (r * 100).toFixed(2) + '%', bar: Math.min(100, r * 100) + '%',
-      req: tel.requests + '회', tiles: overview.size ? `광역 ${overview.size} · 상세 ${loaded}` : `${loaded} / ${packInfo.dir.size}`,
-      lod: `S0 ${by[0]} · S1 ${by[1]} · S2 ${by[2]} · S3 ${by[3] + visibleOverview()} | 큐 ${Object.keys(s.jobs).length}`,
-      draw: `${drawTris().toLocaleString()} tris · ${s.landmarks.length ? '랜드마크 ' + s.landmarks.length + ' · ' : ''}${s.epoch ? 'epoch ' + s.epoch : 'epoch 0'}`,
-    };
-  });
-  const camUi = createMemo(() => {
+  const msgEl = $('msg');
+  function updateUi() {
     const c = state().camera, o = c.offset, r = camDist(c);
     const yaw = Math.atan2(-o[0], o[2]);
     const phi = Math.acos(Math.max(-1, Math.min(1, o[1] / r)));
@@ -389,29 +342,13 @@ function sweep(s) {
     const H = canvas.clientHeight || 900, mpp = 2 * r * Math.tan(FOV / 2) / H;
     const raw = mpp * 90, pow = Math.pow(10, Math.floor(Math.log10(raw)));
     const nice = [1, 2, 5, 10].map(k => k * pow).find(v => v >= raw) || 10 * pow;
-    return { rot: `rotate(${-yaw}rad)`, deg: Math.round(deg) + '°', tilt: mode2D ? '3D' : '2D', sb: nice >= 1000 ? (nice / 1000) + ' km' : nice + ' m', sbw: Math.round(nice / mpp) + 'px', dist: Math.round(r) };
-  });
-  const status = createMemo(() => {
-    const s = state(), h = hud(), c = camUi(), tel = telemetry();
-    const by = scaleCounts(s), loaded = [...Object.values(s.tiles)].filter(t => t.baseLoaded).length;
-    return `${R.kind === 'webgpu' ? 'WebGPU/WGSL' : 'WebGL2 폴백/GLSL'} · 불변 상태 리듀서 · 광역 ${overview.size} · 상세 ${loaded} (S0 ${by[0]} · S1 ${by[1]} · S2 ${by[2]} · S3 ${by[3] + visibleOverview()}) · 작업 ${Object.keys(s.jobs).length} · 랜드마크 ${s.landmarks.length} · ${c.dist}m`;
-  });
-
-  createRoot(() => {
-    createEffect(() => { const h = hud(); $('s-total').textContent = h.total; $('s-fetched').textContent = h.fetched; $('s-ratio').textContent = h.ratio; $('s-bar').style.width = h.bar; $('s-req').textContent = h.req; $('s-tiles').textContent = h.tiles; $('s-lod').textContent = h.lod; $('s-draw').textContent = h.draw; });
-    createEffect(() => { const c = camUi(); $('compassRot').style.transform = c.rot; $('compassTxt').textContent = c.deg; $('c-tilt').textContent = c.tilt; $('sb-label').textContent = c.sb; $('sb-line').style.width = c.sbw; });
-    createEffect(() => { $('coord').textContent = state().selection.coord; });
-    createEffect(() => { $('msg').textContent = status(); });
-    createEffect(() => { $('log').textContent = logText(); });
-  });
-
-  // Diagnostics use local timing entries; production never polls the server.
-  const observer = new PerformanceObserver(list => {
-    const rows = list.getEntries().filter(e => /[.](lqm|lqb)(\?|$)/.test(e.name))
-      .map(e => new URL(e.name).pathname + '  ' + fmt(e.encodedBodySize) + '  ' + Math.round(e.duration) + ' ms');
-    if (rows.length) setLogText(old => [...rows.reverse(), ...old.split('\n')].slice(0, 14).join('\n'));
-  });
-  observer.observe({ type: 'resource', buffered: true });
+    $('compassRot').style.transform = `rotate(${-yaw}rad)`;
+    $('compassTxt').textContent = Math.round(deg) + '?';
+    $('c-tilt').textContent = mode2D ? '3D' : '2D';
+    $('sb-label').textContent = nice >= 1000 ? (nice / 1000) + ' km' : nice + ' m';
+    $('sb-line').style.width = Math.round(nice / mpp) + 'px';
+  }
+  let firstFrame = true;
 
   let lastFrame = performance.now(), lastSched = -Infinity, settleTimer, evictionTimer;
   let lastCamera = null, lastLayers = null, lastViewport = null;
@@ -443,15 +380,17 @@ function sweep(s) {
       else settleTimer = setTimeout(() => { schedule(); invalidate(); }, 140);
       evictionTimer = setTimeout(schedule, 2800);
     }
-    setDrawTris(Math.round(renderState(state(), now)));
+    renderState(state(), now);
+    if (firstFrame) { firstFrame = false; msgEl.textContent = ''; }
+    updateUi();
   }
   updateViewport();
   runCommand({ type: 'loadLandmarks' });
   invalidate();
 
   window.__v = {
-    overviewCount: overview.size, get state() { return state(); }, get backend() { return R.kind; }, dispatch, advance, resources, packInfo, get telemetry() { return telemetry(); }, fileBytes: packInfo.header.fileBytes, dirSize: packInfo.dir.size,
-    get cam() { return state().camera; }, camDist: () => camDist(state().camera), INIT, HOME_T, HOME_O,
+    overviewCount: overview.size, get state() { return state(); }, get backend() { return R.kind; }, dispatch, advance, resources, packInfo, fileBytes: packInfo.header.fileBytes, dirSize: packInfo.dir.size,
+    get cam() { return state().camera; }, camDist: () => camDist(state().camera), INIT,
     get tileCount() { return Object.keys(state().tiles).length; }, get landmarks() { return state().landmarks; },
   };
-})().catch(err => { console.error(err); $('msg').textContent = '오류: ' + (err?.message || err); });
+})().catch(err => { console.error(err); $('msg').textContent = '???? ?????: ' + (err?.message || err); });
