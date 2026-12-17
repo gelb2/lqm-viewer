@@ -2,15 +2,31 @@
 
 Builds one low-resolution world-space terrain mesh from the surveyed elevation tiles (12 m source grid sampled at
 120 m) plus a widening skirt beyond the tiles whose heights rise into a far mountain ring (the same azimuth profile the
-horizon band used). Written as gzip('LQB1', vertexCount, indexCount, float32 xyz+nor vertices, uint16 indices) to
-basemap.bin.gz, which the viewer loads once at boot and draws with the normal terrain shader/fog. So unloaded or
-out-of-range tiles show real ground, hills and mountains at their world positions instead of sky colour.
+horizon band used). Also bakes the surveyed surface water (Han River, streams; surface.water polygons from every tile,
+at the same level rule the tile grounds use) as a second small world-space mesh.
+
+Written as gzip('LQB2', nv, ni, wv, wi, float32 xyz+nor vertices, uint16 indices, float32 xyz water vertices,
+uint16 water indices) to basemap.bin.gz, which the viewer loads once at boot and draws with the terrain/water shaders
+as a colour-only underlay. So unloaded or out-of-range tiles show real ground, river, hills and mountains at their
+world positions instead of sky colour.
 """
 import os, sys, gzip, json, math
 import numpy as np
+import mapbox_earcut as earcut
 
 SRC = os.environ.get("LQM_SRC") or r"C:/workspace\LocationQuest\game-map\public\cities\seoul\tiles"
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "basemap.bin.gz")
+
+
+def pts_in_ring(ring, xs, zs):
+    hit = np.zeros(xs.shape, dtype=bool)
+    n = len(ring); j = n - 1
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for i in range(n):
+            xi, zi = ring[i]; xj, zj = ring[j]
+            hit ^= ((zi > zs) != (zj > zs)) & (xs < (xj - xi) * (zs - zi) / (zj - zi) + xi)
+            j = i
+    return hit
 
 
 def main():
@@ -95,11 +111,63 @@ def main():
             a = row + i; b = a + 1; c = a + NX; d = c + 1
             itri[o] = a; itri[o + 1] = c; itri[o + 2] = b
             itri[o + 3] = b; itri[o + 4] = c; itri[o + 5] = d; o += 6
-    raw = b"LQB1" + int(nv).to_bytes(4, "little") + int(len(itri)).to_bytes(4, "little") + verts.tobytes() + itri.tobytes()
+
+    # ---- surface water (Han River, streams) at surveyed polygons, same level rule as tile grounds ----
+    def sample_h(wx, wz):
+        fx = np.clip((np.asarray(wx) - X0) / 12.0, 0.0, nx - 1.001)
+        fz = np.clip((np.asarray(wz) - Z0) / 12.0, 0.0, nz - 1.001)
+        ix = np.floor(fx).astype(int); iz = np.floor(fz).astype(int)
+        tx_ = fx - ix; tz_ = fz - iz
+        return (H[iz, ix] * (1 - tx_) + H[iz, ix + 1] * tx_) * (1 - tz_) + (H[iz + 1, ix] * (1 - tx_) + H[iz + 1, ix + 1] * tx_) * tz_
+    wverts = []; widx = []; wpoly = 0
+    for dd in sorted(os.listdir(SRC)):
+        p = os.path.join(SRC, dd)
+        if not os.path.isdir(p) or "_" not in dd: continue
+        try: tx, tz = [int(x) for x in dd.split("_")]
+        except ValueError: continue
+        f = next((x for x in os.listdir(p) if x.startswith("surface")), None)
+        if not f: continue
+        for it in (json.load(gzip.open(os.path.join(p, f)))["data"].get("water") or []):
+            r = it.get("ring") or []
+            pts = [(float(q[0]), float(q[1])) for q in r]
+            if len(pts) > 1 and abs(pts[0][0] - pts[-1][0]) < 1e-6 and abs(pts[0][1] - pts[-1][1]) < 1e-6: pts = pts[:-1]
+            if len(pts) < 3: continue
+            holes = []
+            for h in it.get("holes") or []:
+                hp = [(float(q[0]), float(q[1])) for q in h]
+                if len(hp) > 1 and abs(hp[0][0] - hp[-1][0]) < 1e-6 and abs(hp[0][1] - hp[-1][1]) < 1e-6: hp = hp[:-1]
+                if len(hp) >= 3: holes.append(hp)
+            cx = tx * 960 + 480.0; cz = tz * 960 + 480.0
+            wxr = np.asarray([q[0] + cx for q in pts]); wzr = np.asarray([q[1] + cz for q in pts])
+            x0, x1 = float(wxr.min()), float(wxr.max()); z0, z1 = float(wzr.min()), float(wzr.max())
+            step = max(6.0, min(x1 - x0, z1 - z0) / 12.0)
+            gxs, gzs = np.meshgrid(np.arange(x0, x1 + step, step), np.arange(z0, z1 + step, step))
+            inside = pts_in_ring(pts, gxs - cx, gzs - cz)
+            for h in holes: inside &= ~pts_in_ring(h, gxs - cx, gzs - cz)
+            gwx = gxs[inside]; gwz = gzs[inside]
+            samp = np.concatenate([sample_h(gwx, gwz) if len(gwx) else np.zeros(0), sample_h(wxr, wzr)])
+            lo, hi = float(np.percentile(samp, 8)), float(np.percentile(samp, 60))
+            level = lo + 0.35 if hi - lo < 2.5 else float(np.median(samp)) + 0.35
+            flat = []; ends = []
+            for rg in [pts] + holes:
+                for q in rg: flat.append((q[0] + cx, q[1] + cz))
+                ends.append(len(flat))
+            if len(flat) < 3: continue
+            tris = earcut.triangulate_float64(np.asarray(flat, dtype=np.float64), np.asarray(ends, dtype=np.uint32))
+            if len(tris) == 0: continue
+            base = len(wverts) // 3
+            for wx_, wz_ in flat: wverts += [wx_, level, wz_]
+            widx += [int(t) + base for t in tris]
+            wpoly += 1
+    wv = np.asarray(wverts, dtype="<f4"); wi = np.asarray(widx, dtype="<u2")
+    raw = (b"LQB2" + int(nv).to_bytes(4, "little") + int(len(itri)).to_bytes(4, "little")
+           + int(len(wv) // 3).to_bytes(4, "little") + int(len(wi)).to_bytes(4, "little")
+           + verts.tobytes() + itri.tobytes() + wv.tobytes() + wi.tobytes())
     stored = gzip.compress(raw, 9)
     with open(OUT, "wb") as f: f.write(stored)
-    print("basemap %dx%d verts=%d tris=%d x %.0f..%.0f z %.0f..%.0f raw %.2fMB stored %.2fMB -> %s" % (
-        NX, NZ, nv, len(itri) // 3, gx_[0], gx_[-1], gz_[0], gz_[-1], len(raw) / 1e6, len(stored) / 1e6, OUT))
+    print("basemap %dx%d verts=%d tris=%d x %.0f..%.0f z %.0f..%.0f | water polys=%d verts=%d tris=%d | raw %.2fMB stored %.2fMB -> %s" % (
+        NX, NZ, nv, len(itri) // 3, gx_[0], gx_[-1], gz_[0], gz_[-1], wpoly, len(wv) // 3, len(wi) // 3,
+        len(raw) / 1e6, len(stored) / 1e6, OUT))
 
 
 if __name__ == "__main__":

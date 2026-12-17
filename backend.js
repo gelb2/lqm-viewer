@@ -292,6 +292,19 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
   return vec4<f32>(c + vec3<f32>(n / 255.0), 1.0);
 }`;
 
+const WGSL_BASEWATER = WGSL_GLOBAL + WGSL_WATER + `
+struct VW { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) rel: vec3<f32> };
+@vertex fn vs(@location(0) p: vec3<f32>) -> VW {
+  var o: VW;
+  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.rel = p - G.camPos.xyz;
+  return o;
+}
+@fragment fn fs(i: VW) -> @location(0) vec4<f32> {
+  let fw = max(fwidth(i.wpos.x), fwidth(i.wpos.z));
+  let alb = srgb2lin(vec3<f32>(0.42, 0.50, 0.44));
+  return finish(waterRad(alb, i.wpos.xz, i.rel, fw, G.sun.w), i.wpos, i.pos.xy);
+}`;
+
 async function makeWGPU(device, stage, atlas) {
   const canvas = document.createElement('canvas');
   stage.appendChild(canvas);
@@ -377,6 +390,14 @@ async function makeWGPU(device, stage, atlas) {
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
     multisample: { count: 4 },
   });
+  const pBasemapWater = device.createRenderPipeline({
+    layout,
+    vertex: { module: device.createShaderModule({ code: WGSL_BASEWATER }), entryPoint: 'vs', buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }] },
+    fragment: { module: device.createShaderModule({ code: WGSL_BASEWATER }), entryPoint: 'fs', targets: [{ format: fmt }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+    multisample: { count: 4 },
+  });
   const wbuf = (data, usage) => {
     const len = data.byteLength, size = Math.max(4, (len + 3) & ~3);
     const b = device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
@@ -414,7 +435,9 @@ async function makeWGPU(device, stage, atlas) {
     },
     buildBasemap(bytes) {
       const vb = wbuf(bytes.vertices, GPUBufferUsage.VERTEX), ib = wbuf(bytes.indices, GPUBufferUsage.INDEX);
-      return { type: 'basemap', vb, ib, indexCount: bytes.indexCount, destroy() { vb.destroy(); ib.destroy(); } };
+      const wvb = bytes.waterVertexCount ? wbuf(bytes.waterVertices, GPUBufferUsage.VERTEX) : null;
+      const wib = bytes.waterIndexCount ? wbuf(bytes.waterIndices, GPUBufferUsage.INDEX) : null;
+      return { type: 'basemap', vb, ib, indexCount: bytes.indexCount, waterVB: wvb, waterIB: wib, waterIndexCount: bytes.waterIndexCount || 0, destroy() { vb.destroy(); ib.destroy(); wvb?.destroy(); wib?.destroy(); } };
     },
     buildColored(e, bytes, part) {
       const n = part.count, m = part.indexCount;
@@ -483,6 +506,10 @@ async function makeWGPU(device, stage, atlas) {
         pass.setPipeline(pBasemap); pass.setBindGroup(1, basemapUbo.bg);
         pass.setVertexBuffer(0, basemap.vb); pass.setIndexBuffer(basemap.ib, 'uint16');
         pass.drawIndexed(basemap.indexCount); tris += basemap.indexCount / 3;
+        if (basemap.waterIndexCount) {
+          pass.setPipeline(pBasemapWater); pass.setVertexBuffer(0, basemap.waterVB); pass.setIndexBuffer(basemap.waterIB, 'uint16');
+          pass.drawIndexed(basemap.waterIndexCount); tris += basemap.waterIndexCount / 3;
+        }
       }
       for (const td of tiles) {
         const bg = td.baseUbo.bg;
@@ -703,6 +730,20 @@ void main() {
   }
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
+const GL_BW_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+uniform mat4 uVP; uniform vec4 uCam;
+out vec3 vW; out vec3 vRel;
+void main() { vW = aPos; vRel = aPos - uCam.xyz; gl_Position = uVP * vec4(aPos, 1.0); }`;
+const GL_BW_FS = GLS_PRE + GLSL_WATER + `
+in vec3 vW; in vec3 vRel; out vec4 oC;
+void main() {
+  float fw = max(fwidth(vW.x), fwidth(vW.z));
+  vec3 alb = srgb2lin(vec3(0.42, 0.50, 0.44));
+  oC = finish(waterRad(alb, vW.xz, vRel, fw, uSun.w), vW, gl_FragCoord.xy);
+}`;
+
 function makeWGL(stage, atlas) {
   const canvas = document.createElement('canvas');
   stage.appendChild(canvas);
@@ -716,7 +757,7 @@ function makeWGL(stage, atlas) {
     for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name] = gl.getUniformLocation(p, info.name); }
     return { p, u };
   }
-  const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTRN = prog(GL_PROP_VS(true, true), GL_PROP_FS(true)), PTRF = prog(GL_PROP_VS(true, false), GL_PROP_FS(true)), PP = prog(GL_PROP_VS(false), GL_PROP_FS(false)), PBG = prog(GL_BG_VS, GL_BG_FS), PLM = prog(GL_LM_VS, GL_LM_FS);
+  const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTRN = prog(GL_PROP_VS(true, true), GL_PROP_FS(true)), PTRF = prog(GL_PROP_VS(true, false), GL_PROP_FS(true)), PP = prog(GL_PROP_VS(false), GL_PROP_FS(false)), PBG = prog(GL_BG_VS, GL_BG_FS), PBW = prog(GL_BW_VS, GL_BW_FS), PLM = prog(GL_LM_VS, GL_LM_FS);
   function texArray(arr, size, layers, levels) {
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
@@ -829,7 +870,15 @@ function makeWGL(stage, atlas) {
       gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
       gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
       gl.bindVertexArray(null); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
-      return { type: 'basemap', vao, vb, ib, indexCount: bytes.indexCount, destroy() { gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } };
+      let waterVao = null, waterVB = null, waterIB = null;
+      if (bytes.waterVertexCount) {
+        waterVao = gl.createVertexArray(); gl.bindVertexArray(waterVao);
+        waterVB = buf(gl.ARRAY_BUFFER, bytes.waterVertices); waterIB = buf(gl.ELEMENT_ARRAY_BUFFER, bytes.waterIndices);
+        gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
+        gl.bindVertexArray(null); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+      }
+      return { type: 'basemap', vao, vb, ib, indexCount: bytes.indexCount, waterVao, waterVB, waterIB, waterIndexCount: bytes.waterIndexCount || 0,
+        destroy() { gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); if (waterVao) { gl.deleteBuffer(waterVB); gl.deleteBuffer(waterIB); gl.deleteVertexArray(waterVao); } } };
     },
     buildColored(e, bytes, part) {
       const n = part.count, m = part.indexCount;
@@ -878,9 +927,14 @@ function makeWGL(stage, atlas) {
         gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
         setGlobals(PT, vp, eye, now); gl.uniform4f(PT.u.uMisc, 0, 0, 1, 0);
         gl.bindVertexArray(st.basemap.vao); gl.drawElements(gl.TRIANGLES, st.basemap.indexCount, gl.UNSIGNED_SHORT, 0);
+        tris += st.basemap.indexCount / 3;
+        if (st.basemap.waterIndexCount) {
+          setGlobals(PBW, vp, eye, now);
+          gl.bindVertexArray(st.basemap.waterVao); gl.drawElements(gl.TRIANGLES, st.basemap.waterIndexCount, gl.UNSIGNED_SHORT, 0);
+          tris += st.basemap.waterIndexCount / 3;
+        }
         gl.bindVertexArray(null);
         gl.depthMask(true); gl.enable(gl.DEPTH_TEST);
-        tris += st.basemap.indexCount / 3;
       }
       for (const td of tiles) {
         const e = td.entry, ox = e.originX - MARGIN, oz = e.originZ - MARGIN, qr = e.qRange;
