@@ -330,7 +330,7 @@ function powerBoxMesh() {
 
 // kind -> how far away it is still drawn (m). The shader fades the last 15 % with a dither.
 export const POINT_FAR = [600, 400, 500, 260, 150, 300, 150, 180];
-export const TREE_NEAR = 200, TREE_FAR = 1800;
+export const TREE_NEAR = 200, TREE_FAR = 1800, TREE_FADE = 24;
 // one summer green: the kinds differ only a little in shade, pines and other needles darker and bluer (the original's
 // summer palette is likewise one green, each kind between two close tones)
 export const TREE_TINTS = [

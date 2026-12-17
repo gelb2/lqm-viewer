@@ -1,7 +1,7 @@
 // Rendering backends: WebGPU/WGSL (primary) and WebGL2/GLSL ES 3.00 (automatic fallback).
 import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
-import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_TINTS, SIGN_COLS } from './props.js';
+import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_FADE, TREE_TINTS, SIGN_COLS } from './props.js';
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
 import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, CLEAR } from './shading.js';
 const PROPS = buildPropMeshes();
@@ -87,7 +87,7 @@ function propDraws(td, eye, draw, vp, impostor = false) {
       }
       // near 3D meshes: fine 60 m cells, so only the trees actually around the eye submit their leaf cards
       for (const g of td.trees.fineGroups) {
-        if (distG(g) >= TREE_NEAR || !visibleCell(g, vp)) continue;
+        if (distG(g) >= TREE_NEAR + TREE_FADE || !visibleCell(g, vp)) continue;
         const r = PROPS.ranges.treeNear[g.kind]; draw('tree', true, r, g, td.trees); tris += r[1] / 3 * g.count;
       }
     } else for (const g of td.trees.groups) {
@@ -318,10 +318,10 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let c = cos(a); let sn = sin(a);
   let wp = inst.xyz + vec3<f32>(p.x * c + p.z * sn, p.y, -p.x * sn + p.z * c) * s;
   let d = distance(inst.xz, G.camPos.xz);
-  let keep = ${near ? 'd <= ' + fl(TREE_NEAR) : 'd > ' + fl(TREE_NEAR)};
+  let keep = ${near ? 'd <= ' + fl(TREE_NEAR + TREE_FADE) : 'd > ' + fl(TREE_NEAR)};
   o.pos = select(vec4<f32>(2.0, 2.0, 2.0, 1.0), G.viewProj * vec4<f32>(wp, 1.0), keep);
   o.wpos = wp; o.nrm = vec3<f32>(nrm.x * c + nrm.z * sn, nrm.y, -nrm.x * sn + nrm.z * c); o.col = vc; o.ly = p.y;
-  o.info = vec2<f32>(f32((code >> 8u) & 15u) + hash21(inst.xz * 1.7) * 0.9, 1.0 - smoothstep(${fl(TREE_FAR * 0.85)}, ${fl(TREE_FAR)}, d));
+  o.info = vec2<f32>(f32((code >> 8u) & 15u) + hash21(inst.xz * 1.7) * 0.9, ${near ? '1.0 - smoothstep(' + fl(TREE_NEAR - TREE_FADE) + ', ' + fl(TREE_NEAR + TREE_FADE) + ', d)' : '1.0 - smoothstep(' + fl(TREE_FAR * 0.85) + ', ' + fl(TREE_FAR) + ', d)'});
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
@@ -349,7 +349,7 @@ struct VSOut {
   @location(0) wpos: vec3<f32>,
   @location(1) uv: vec2<f32>,
   @location(2) @interpolate(flat) tile: vec2<f32>,
-  @location(3) @interpolate(flat) info: vec3<f32>,
+  @location(3) @interpolate(flat) info: vec4<f32>,
 };
 @vertex fn vs(@builtin(vertex_index) vi: u32, @location(2) inst: vec4<f32>) -> VSOut {
   var o: VSOut;
@@ -372,13 +372,14 @@ struct VSOut {
   let half = ${c.half.toFixed(4)} * s;
   let wp = center + right * (q.x * half) + up * (q.y * half);
   let dist = distance(inst.xz, G.camPos.xz);
+  let t = smoothstep(${fl(TREE_NEAR - TREE_FADE)}, ${fl(TREE_NEAR + TREE_FADE)}, dist);
   let fade = 1.0 - smoothstep(${fl(TREE_FAR * 0.85)}, ${fl(TREE_FAR)}, dist);
-  let keep = dist > ${fl(TREE_NEAR)} && shape < ${c.shapes}u;
+  let keep = dist > ${fl(TREE_NEAR - TREE_FADE)} && shape < ${c.shapes}u;
   o.pos = select(vec4<f32>(2.0, 2.0, 2.0, 1.0), G.viewProj * vec4<f32>(wp, 1.0), keep);
   o.wpos = wp;
   o.uv = vec2<f32>((q.x + 1.0) * 0.5, (1.0 - q.y) * 0.5);
   o.tile = vec2<f32>(f32(shape) * ${c.az.toFixed(1)} + f32(col), f32(row));
-  o.info = vec3<f32>(f32(tint), 0.80 + 0.16 * fract(f32(tint) + hash21(inst.xz * 1.7) * 0.9), fade);
+  o.info = vec4<f32>(f32(tint), 0.80 + 0.16 * fract(f32(tint) + hash21(inst.xz * 1.7) * 0.9), t, fade);
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
@@ -387,7 +388,9 @@ struct VSOut {
   let auv = vec2<f32>((i.tile.x + u) / ${(c.shapes * c.az).toFixed(1)}, (i.tile.y + v) / ${c.el.toFixed(1)});
   let tex = textureSample(tTreeAtlas, treeSamp, auv);
   if (tex.a < 0.34) { discard; }
-  ditherDiscard(i.pos.xy, i.info.z);
+  let dth = fract(sin(dot(floor(i.pos.xy), vec2<f32>(12.9898, 78.233))) * 43758.5453);
+  if (i.info.z < 0.999) { if (dth <= 1.0 - i.info.z) { discard; } }
+  else if (dth > i.info.w) { discard; }
   ${arrW('TINT', TREE_TINTS)}
   let alb = tex.rgb * 5.0 * TINT[min(u32(i.info.x), ${TREE_TINTS.length - 1}u)] * i.info.y;
   return finish(alb, i.wpos, i.pos.xy);
@@ -873,8 +876,8 @@ void main() {
   float c = cos(a), sn = sin(a);
   vec3 wp = aInst.xyz + vec3(aPos.x * c + aPos.z * sn, aPos.y, -aPos.x * sn + aPos.z * c) * s;
   vW = wp; vN = vec3(aNrm.x * c + aNrm.z * sn, aNrm.y, -aNrm.x * sn + aNrm.z * c); vCol = aCol; vLy = aPos.y;
-  ${tree ? `vInfo = vec2(float((code >> 8u) & 15u) + hash21(aInst.xz * 1.7) * 0.9, 1.0 - smoothstep(${fl(TREE_FAR * 0.85)}, ${fl(TREE_FAR)}, d));
-  bool keep = ${near ? 'd <= ' + fl(TREE_NEAR) : 'd > ' + fl(TREE_NEAR)};` : `float far[${POINT_FAR.length}] = float[${POINT_FAR.length}](${POINT_FAR.map(fl).join(', ')});
+  ${tree ? `vInfo = vec2(float((code >> 8u) & 15u) + hash21(aInst.xz * 1.7) * 0.9, ${near ? '1.0 - smoothstep(' + fl(TREE_NEAR - TREE_FADE) + ', ' + fl(TREE_NEAR + TREE_FADE) + ', d)' : '1.0 - smoothstep(' + fl(TREE_FAR * 0.85) + ', ' + fl(TREE_FAR) + ', d)'});
+  bool keep = ${near ? 'd <= ' + fl(TREE_NEAR + TREE_FADE) : 'd > ' + fl(TREE_NEAR)};` : `float far[${POINT_FAR.length}] = float[${POINT_FAR.length}](${POINT_FAR.map(fl).join(', ')});
   float fd = far[min(code >> 8u, ${POINT_FAR.length - 1}u)];
   vInfo = vec2(hash21(aInst.xz * 0.71), 1.0 - smoothstep(fd * 0.85, fd, d));
   bool keep = true;`}
@@ -999,7 +1002,7 @@ const glTreeImpostorVS = c => `#version 300 es
 precision highp float;
 layout(location=2) in vec4 aInst;
 uniform mat4 uVP; uniform vec4 uCam;
-out vec3 vW; out vec2 vUv; flat out vec2 vTile; flat out vec3 vInfo;
+out vec3 vW; out vec2 vUv; flat out vec2 vTile; flat out vec4 vInfo;
 float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 void main() {
   uint code = uint(aInst.w + 0.5);
@@ -1020,21 +1023,24 @@ void main() {
   float hh = ${c.half.toFixed(4)} * s;
   vec3 wp = center + right * (q.x * hh) + up * (q.y * hh);
   float dist = distance(aInst.xz, uCam.xz);
+  float t = smoothstep(${fl(TREE_NEAR - TREE_FADE)}, ${fl(TREE_NEAR + TREE_FADE)}, dist);
   float fade = 1.0 - smoothstep(${fl(TREE_FAR * 0.85)}, ${fl(TREE_FAR)}, dist);
-  bool keep = dist > ${fl(TREE_NEAR)} && shape < ${c.shapes}u;
+  bool keep = dist > ${fl(TREE_NEAR - TREE_FADE)} && shape < ${c.shapes}u;
   gl_Position = keep ? uVP * vec4(wp, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
   vW = wp; vUv = vec2((q.x + 1.0) * 0.5, (1.0 - q.y) * 0.5);
   vTile = vec2(float(shape) * ${c.az.toFixed(1)} + float(col), float(row));
-  vInfo = vec3(float(tint), 0.80 + 0.16 * fract(float(tint) + hash21(aInst.xz * 1.7) * 0.9), fade);
+  vInfo = vec4(float(tint), 0.80 + 0.16 * fract(float(tint) + hash21(aInst.xz * 1.7) * 0.9), t, fade);
 }`;
 const glTreeImpostorFS = c => GLS_PRE + `
 uniform highp sampler2D uTreeAtlas;
-in vec3 vW; in vec2 vUv; flat in vec2 vTile; flat in vec3 vInfo; out vec4 oC;
+in vec3 vW; in vec2 vUv; flat in vec2 vTile; flat in vec4 vInfo; out vec4 oC;
 void main() {
   vec2 uv = clamp(vUv, 0.03, 0.97);
   vec4 tex = texture(uTreeAtlas, vec2((vTile.x + uv.x) / ${(c.shapes * c.az).toFixed(1)}, (vTile.y + uv.y) / ${c.el.toFixed(1)}));
   if (tex.a < 0.34) discard;
-  if (fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) > vInfo.z) discard;
+  float dth = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453);
+  if (vInfo.z < 0.999) { if (dth <= 1.0 - vInfo.z) discard; }
+  else if (dth > vInfo.w) discard;
   ${arrG('TINT', TREE_TINTS)}
   vec3 alb = tex.rgb * 5.0 * TINT[min(uint(vInfo.x), ${TREE_TINTS.length - 1}u)] * vInfo.y;
   oC = finish(alb, vW, gl_FragCoord.xy);
