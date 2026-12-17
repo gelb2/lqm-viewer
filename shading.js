@@ -46,14 +46,16 @@ const PROFILES = {
     mist: 0.0003, mistY0: 25, mistH: 45, glow: 0.30,
     skyZen: '#2d55a0', skyHor: '#f2b07e', halo: '#ff9c57', cloudDark: '#6f6a88', cloud: [0.56, 0.84],
     lamps: 0.6, cityGlow: '#000000', glare: 1.0,
+    mirror: ['#2d55a0', '#c89a88', '#9a8080', '#3a3438'],   // what water and glass mirror: zenith, horizon, low, ground
   },
   night: {
     el: 34, az: [-0.30, 0.95],               // the moon, high in the south
-    sun: ['#a9c2ff', 1.6], hemiSky: ['#6384cc', 0.75], hemiGround: ['#4a5270', 0.55], env: 0.12, fill: 0,
+    sun: ['#a9c2ff', 0.9], hemiSky: ['#6384cc', 0.45], hemiGround: ['#4a5270', 0.30], env: 0.08, fill: 0,
     haze: '#2b4069', air: '#22335a', hazeDensity: 0.00009, exposure: 1.25,
     mist: 0.0003, mistY0: 20, mistH: 40, glow: 0.04,
     skyZen: '#0a1634', skyHor: '#2c4270', halo: '#a9c2ff', cloudDark: '#141c2e', cloud: [0.58, 0.86],
     lamps: 1, cityGlow: '#5a3a2a', glare: 0.25,
+    mirror: ['#0a1634', '#2c4270', '#1e2a40', '#0c1018'],
   },
 };
 export const TIME = (/[?&]time=(day|dusk|night)\b/.exec(globalThis.location?.search || '') || [0, 'dawn'])[1];
@@ -73,7 +75,7 @@ export const LIGHT = {
   hemiSky: mul(lin(P.hemiSky[0]), P.hemiSky[1] / Math.PI), hemiGround: mul(lin(P.hemiGround[0]), P.hemiGround[1] / Math.PI),
   envSky: mul([0.22, 0.36, 0.58], P.env), envGround: mul([0.30, 0.30, 0.26], P.env),
   fill: mul(lin(P.sun[0]), P.sun[1] / Math.PI * P.fill),   // sunlight the mist scatters from every side
-  zenith: lin('#2f70b8'), horizon: lin('#b9d3e4'), low: lin('#d9dccf'), ground: lin('#6a6a5e'),
+  ...Object.fromEntries(['zenith', 'horizon', 'low', 'ground'].map((k, i) => [k, lin((P.mirror ?? ['#2f70b8', '#b9d3e4', '#d9dccf', '#6a6a5e'])[i])])),
   haze: lin(P.haze), air: lin(P.air), hazeDensity: P.hazeDensity, exposure: P.exposure,
   mist: P.mist, mistY0: P.mistY0, mistH: P.mistH, glow: P.glow,
   // sky dome: zenith, the pale band at the horizon, the warm light scattered round the sun, cloud shadow side
@@ -235,13 +237,13 @@ fn faceCamRel(n0: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
 // after dark: whether rooms are lit at all, and the mean light of a wall of windows seen from afar (half the
 // rooms lit, half warm and half white, some behind curtains)
 export const LIT = LIGHT.lamps > 0;
-export const WIN_GLOW = [0.91, 0.81, 0.71].map(x => x * 0.5 * 0.85 * 0.8 * 1.3 * LIGHT.lamps);
+export const WIN_GLOW = [0.95, 0.80, 0.62].map(x => x * 0.5 * 0.85 * 0.8 * 0.85 * 0.3 * LIGHT.lamps);   // points of light, not a wash: a third of the mean
 const FRAMES_W = `array<vec3<f32>, 13>(${FRAMES.map(w3).join(', ')})`;
 const SIGNS_W = `array<vec3<f32>, 8>(${SIGNS.map(w3).join(', ')})`;
 const COVER_W = `array<f32, 8>(${FAM_COVER.map(x => x.toFixed(3)).join(', ')})`;
 
 export const WGSL_FACADE = `
-const LIT_ROOM = ${LIGHT.lamps ? (1.3 * LIGHT.lamps).toFixed(3) : "0.0"};
+const LIT_ROOM = ${LIGHT.lamps ? (0.85 * LIGHT.lamps).toFixed(3) : "0.0"};
 const WIN_GLOW = ${w3(WIN_GLOW)};
 fn rectMask(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, fw: vec2<f32>) -> f32 {
   let a = smoothstep(lo - fw, lo + fw, p);
@@ -335,7 +337,7 @@ fn facade(uvw: vec2<f32>, fwIn: vec2<f32>, wallTex: vec3<f32>, matId: i32, seedU
       let sk = u32(hash21(vec2<f32>(bay + sd * 0.13, 3.3)) * 8.0) % 8u;
       let letters = step(0.5, hash21(floor(vec2<f32>(fu * 26.0, fv * 30.0)) + vec2<f32>(bay, sd))) * rectMask(p, vec2<f32>(0.16, 0.80), vec2<f32>(0.70, 0.89), fw);
       let signAlb = mix(signs[sk], vec3<f32>(0.85, 0.84, 0.80), letters * 0.85);
-      rad = mix(rad, shade(signAlb, n) + signAlb * ${(0.10 + 1.6 * LIGHT.lamps).toFixed(3)}, band);
+      rad = mix(rad, shade(signAlb, n) + signAlb * ${(0.10 + 0.9 * LIGHT.lamps).toFixed(3)}, band);
     }
     // glass: a room behind it, curtains or blinds per pane, the sky and the street mirrored on top
     let ph = hash21(vec2<f32>(bay + sd * 0.37, fl * 1.7 + sd * 0.11));
@@ -373,16 +375,10 @@ fn facade(uvw: vec2<f32>, fwIn: vec2<f32>, wallTex: vec3<f32>, matId: i32, seedU
 ${LIT ? `    if (w.typ <= 5 || w.typ == 8) {
       // after dark about half the rooms are lit, as many by white LEDs as by warm lamps, dimmer behind curtains;
       // nearly every shop is open
-      let on = step(select(0.50, 0.12, w.typ == 5), fract(ph * 7.3)) * (0.35 + 0.75 * fract(ph * 23.0));
+      let on = step(select(0.50, 0.12, w.typ == 5), fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
       let tone = select(vec3<f32>(1.0, 0.72, 0.42), vec3<f32>(0.82, 0.90, 1.0), fract(ph * 41.0) < 0.5);
-      let room = mix(tone, tone * mix(cloth, vec3<f32>(1.0), 0.4), coverC) * (1.0 - 0.45 * coverC) * (0.75 + 0.25 * smoothstep(r.y, r.w, fv));
-      glassRad = glassRad + room * on * select(LIT_ROOM, LIT_ROOM * 1.6, w.typ == 5) * (1.0 - F);
-    }
-` : ''}${LIT ? `    if (typ <= 5 || typ == 8) {
-      float on = step(typ == 5 ? 0.12 : 0.50, fract(ph * 7.3)) * (0.35 + 0.75 * fract(ph * 23.0));
-      vec3 tone = fract(ph * 41.0) < 0.5 ? vec3(0.82, 0.90, 1.0) : vec3(1.0, 0.72, 0.42);
-      vec3 room = mix(tone, tone * mix(cloth, vec3(1.0), 0.4), coverC) * (1.0 - 0.45 * coverC) * (0.75 + 0.25 * smoothstep(r.y, r.w, fv));
-      glassRad += room * on * (typ == 5 ? LIT_ROOM * 1.6 : LIT_ROOM) * (1.0 - F);
+      let room = mix(tone, tone * mix(cloth, vec3<f32>(1.0), 0.4), coverC) * (1.0 - 0.6 * coverC) * (0.75 + 0.25 * smoothstep(r.y, r.w, fv));
+      glassRad = glassRad + room * on * select(LIT_ROOM, LIT_ROOM * 1.3, w.typ == 5) * (1.0 - F);
     }
 ` : ''}    rad = mix(rad, glassRad, glassM);
   }
@@ -507,7 +503,7 @@ vec3 faceCamRel(vec3 n0, vec3 rel) { return dot(n0, rel) <= 0.0 ? n0 : -n0; }
 `;
 
 export const GLSL_FACADE = `
-const float LIT_ROOM = ${LIGHT.lamps ? (1.3 * LIGHT.lamps).toFixed(3) : "0.0"};
+const float LIT_ROOM = ${LIGHT.lamps ? (0.85 * LIGHT.lamps).toFixed(3) : "0.0"};
 const vec3 WIN_GLOW = ${g3(WIN_GLOW)};
 const vec3 FRAMES[13] = vec3[13](${FRAMES.map(g3).join(', ')});
 const vec3 SIGNS[8] = vec3[8](${SIGNS.map(g3).join(', ')});
@@ -557,7 +553,7 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, 
     wallAlb *= 1.0 + (fam == 1u ? 0.22 : 0.10) * slab;
   }
   vec3 farAlb = mix(wallAlb, ${g3(GLASS_ALB)}, COVER[fam]);
-  vec3 farRad = shade(farAlb, n) * ao${LIT ? ' + WIN_GLOW * cover[fam]' : ''};
+  vec3 farRad = shade(farAlb, n) * ao${LIT ? ' + WIN_GLOW * COVER[fam]' : ''};
   float fade = smoothstep(0.20, 0.45, max(fw.x, fw.y));
   if (fade >= 0.999) return farRad;
   vec4 r; int typ;
@@ -585,7 +581,7 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, 
       uint sk = uint(hash21(vec2(bay + sd * 0.13, 3.3)) * 8.0) % 8u;
       float letters = step(0.5, hash21(floor(vec2(fu * 26.0, fv * 30.0)) + vec2(bay, sd))) * rectMask(p, vec2(0.16, 0.80), vec2(0.70, 0.89), fw);
       vec3 signAlb = mix(SIGNS[sk], vec3(0.85, 0.84, 0.80), letters * 0.85);
-      rad = mix(rad, shade(signAlb, n) + signAlb * ${(0.10 + 1.6 * LIGHT.lamps).toFixed(3)}, band);
+      rad = mix(rad, shade(signAlb, n) + signAlb * ${(0.10 + 0.9 * LIGHT.lamps).toFixed(3)}, band);
     }
     float ph = hash21(vec2(bay + sd * 0.37, fl * 1.7 + sd * 0.11));
     float k = fract(ph * 5.7);
@@ -611,7 +607,13 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, 
     if (typ == 6) glassRad = ambient(n) * mix(vec3(0.05), vec3(0.16), smoothstep(0.72, 0.86, fv));
     if (typ == 7) glassRad = shade(vec3(0.10, 0.075, 0.055), n);
     rad = mix(rad, shade(frameAlb, n), frameM);
-    rad = mix(rad, glassRad, glassM);
+${LIT ? `    if (typ <= 5 || typ == 8) {
+      float on = step(typ == 5 ? 0.12 : 0.50, fract(ph * 7.3)) * (0.25 + 0.55 * fract(ph * 23.0));
+      vec3 tone = fract(ph * 41.0) < 0.5 ? vec3(0.82, 0.90, 1.0) : vec3(1.0, 0.72, 0.42);
+      vec3 room = mix(tone, tone * mix(cloth, vec3(1.0), 0.4), coverC) * (1.0 - 0.6 * coverC) * (0.75 + 0.25 * smoothstep(r.y, r.w, fv));
+      glassRad += room * on * (typ == 5 ? LIT_ROOM * 1.3 : LIT_ROOM) * (1.0 - F);
+    }
+` : ''}    rad = mix(rad, glassRad, glassM);
   }
   return mix(rad * ao, farRad, fade);
 }

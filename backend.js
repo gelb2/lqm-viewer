@@ -5,7 +5,9 @@ import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
 import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, CLEAR, LIGHT, LIT, IMPOSTOR_GAIN } from './shading.js';
 // after dark: the light a lamp head gives off and the light the street lamps leave on the roads (radiance per albedo)
-const LAMP_HEAD = (6.0 * LIGHT.lamps).toFixed(3), LIT_K = (1.3 * LIGHT.lamps).toFixed(3), STREET = [1.0, 0.80, 0.56].map(x => (x * 0.9 * LIGHT.lamps).toFixed(4));
+const LAMP_HEAD = (6.0 * LIGHT.lamps).toFixed(3), LIT_K = (0.85 * LIGHT.lamps).toFixed(3),
+  FLOOD = `vec3(${[1.0, 0.76, 0.48].map(x => (x * 1.4 * LIGHT.lamps).toFixed(4)).join(', ')})`,
+  STREET = [1.0, 0.80, 0.56].map(x => (x * 0.45 * LIGHT.lamps).toFixed(4));
 const PROPS = buildPropMeshes();
 const PROP_VCOUNT = PROPS.data.length / 9;
 const f3 = (v, t) => `vec3${t}(${v.map(x => x.toFixed(4)).join(', ')})`;
@@ -178,7 +180,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   ditherDiscard(i.pos.xy, T.origin.w);
   let V = normalize(-i.rel);
   var rad: vec3<f32>;
-  if (kind == 2u) { rad = shade(i.fac.xyz, n)${LIT ? ' + WIN_GLOW * 0.35 * (1.0 - abs(n.y))' : ''}; }
+  if (kind == 2u) { rad = shade(i.fac.xyz, n)${LIT ? ' + WIN_GLOW * 0.5 * (1.0 - abs(n.y))' : ''}; }
   else if (kind == 1u) { rad = shade(cRoof, n); }
   else { rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V); }
   return finish(rad, i.wpos, i.pos.xy);
@@ -223,7 +225,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let R = reflect(normalize(i.rel), n);
     return finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
   }
-  return finish(shade(alb, n)${LIT ? ' + alb * vec3<f32>(${STREET.join(', ')}) * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 2.5 && mat < 4.5)' : ''}, i.wpos, i.pos.xy);
+  return finish(shade(alb, n)${LIT ? ' + alb * vec3<f32>(' + STREET.join(', ') + ') * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 2.5 && mat < 4.5)' : ''}, i.wpos, i.pos.xy);
 }`;
 // Landmarks: positions relative to the chunk centre (T.origin.xyz) in units of its half-extent (T.misc.xyz), smooth
 // normals from the original models, two-sided (the originals draw both sides), a sun glint on metal and glass.
@@ -266,7 +268,11 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     // paint and stone weather: broad stains, streaks running down, each patch a shade apart
     let worn = vnoise(vec2<f32>(wp.x + wp.z, wp.y * 0.3) * 0.7) * 0.6 + vnoise(wp.xz * 0.15 + vec2<f32>(wp.y * 0.05)) * 0.4;
     rad = shade(alb * (0.90 + 0.20 * worn), n);
-  }
+  }${LIT ? `
+  // after dark the landmarks are floodlit from the ground: warm on the walls, fading up their first storeys
+  if ((fl & 12u) == 0u) {
+    rad = rad + alb * ${FLOOD} * exp(-max(wp.y - (T.origin.y - T.misc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));
+  }` : ''}
   return finish(rad, i.wpos, i.pos.xy);
 }`;
 const WGSL_TERRAIN = WGSL_GLOBAL + `
@@ -823,7 +829,7 @@ void main() {
   if (dth > uOrigin.w) discard;
   vec3 V = normalize(-vRel);
   vec3 rad;
-  if (kind == 2u) rad = shade(vFac.xyz, n)${LIT ? ' + WIN_GLOW * 0.35 * (1.0 - abs(n.y))' : ''};
+  if (kind == 2u) rad = shade(vFac.xyz, n)${LIT ? ' + WIN_GLOW * 0.5 * (1.0 - abs(n.y))' : ''};
   else if (kind == 1u) rad = shade(cRoof, n);
   else rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V);
   oC = finish(rad, vW, gl_FragCoord.xy);
@@ -863,7 +869,7 @@ void main() {
     vec3 R = reflect(normalize(vRel), n);
     oC = finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), vW, gl_FragCoord.xy); return;
   }
-  oC = finish(shade(alb, n)${LIT ? ' + alb * vec3(${STREET.join(', ')}) * ((mat > 2.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0)' : ''}, vW, gl_FragCoord.xy);
+  oC = finish(shade(alb, n)${LIT ? ' + alb * vec3(' + STREET.join(', ') + ') * ((mat > 2.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0)' : ''}, vW, gl_FragCoord.xy);
 }`;
 const GL_T_VS = `#version 300 es
 precision highp float;
@@ -1001,7 +1007,8 @@ void main() {
   } else {
     float worn = vnoise(vec2(wp.x + wp.z, wp.y * 0.3) * 0.7) * 0.6 + vnoise(wp.xz * 0.15 + vec2(wp.y * 0.05)) * 0.4;
     rad = shade(alb * (0.90 + 0.20 * worn), n);
-  }
+  }${LIT ? `
+  if ((fl & 12u) == 0u) rad += alb * ${FLOOD} * exp(-max(wp.y - (uOrigin.y - uMisc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));` : ''}
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
 const GL_BW_VS = `#version 300 es
