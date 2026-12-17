@@ -8,7 +8,7 @@ const PORT = Number(process.env.PORT) || 43970;
 const PACK_FILE = process.env.LQM_PACK ? resolve(process.env.LQM_PACK) : null;   // serve another pack as /seoul.lqm
 const log = [];
 let logSeq = 0;
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.lqm': 'application/octet-stream' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.lqm': 'application/octet-stream', '.lqb': 'application/octet-stream' };
 
 const server = createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -24,7 +24,7 @@ const server = createServer((req, res) => {
   if (!(file === PACK_FILE || file.startsWith(ROOT)) || !statSync(file, { throwIfNoEntry: false })?.isFile()) { res.writeHead(404); return res.end('not found'); }
   const size = statSync(file).size;
   const type = MIME[extname(file)] || 'application/octet-stream';
-  if (pathname.endsWith('.lqm')) {
+  if (pathname.endsWith('.lqm') || pathname.endsWith('.lqb')) {
     const range = req.headers.range;
     let start = 0, end = size - 1, status = 200;
     if (range) {

@@ -1,0 +1,10 @@
+{
+  "name": "lqm-landmarks-tools",
+  "private": true,
+  "type": "module",
+  "description": "Exports the landmark models of LocationQuest and packs them into landmarks.lqb for lqm-viewer",
+  "dependencies": {
+    "meshoptimizer": "1.3.0",
+    "playwright-core": "^1.66.0"
+  }
+}

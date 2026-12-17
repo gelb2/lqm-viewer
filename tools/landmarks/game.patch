@@ -1,0 +1,138 @@
+--- a/game-map/src/world-real/tile-world.js
++++ b/game-map/src/world-real/tile-world.js
+@@ -1,6 +1,7 @@
+ import { namsanExhibit } from './namsan-exhibits.js';
+ // 정본: [이어진 지도](../../../design/RENDERING-STRATEGY-CANON.md#이어진-지도)
+ import * as THREE from 'three';
++const lqSub = (group, name) => { const g = new THREE.Group(); g.name = 'LQ:' + name; group.add(g); return g; };
+ import { regionLight } from '../lighting.js';
+ import { areaIndex } from '../mapped/area-index.js';
+ import { shoreDetails } from '../mapped/shore-details.js';
+@@ -215,7 +216,7 @@
+   const landmarks = [];
+ 
+   /** The page lets go of a pooled array once the GPU has the written part. */
+-  function dropArray() { this.array = null; }
++  function dropArray() { }
+   /** Puts a tile's ground, made by the worker, into its slot's own mesh. The slot keeps the GPU buffers, so a new tile reuses them unless it needs more.
+    * The page's copy goes once it is sent and comes back, as large as the buffer, for the next tile. */
+   function groundIn(slot, arrays) {
+@@ -394,6 +395,7 @@
+     }
+     if (oldTown) halls = oldTown.hanokPlans(data, terrainAt);
+     for (const { id } of halls) if (id) replaced.add(id);
++    (globalThis.__lqReplaced ??= []).push(...data.structures.buildings.filter(b => replaced.has(b.id)).map(b => ({ sourceId: b.sourceId, id: b.id, roof: b.roof, role: b.role })));
+     // The worker draws the plan and makes the ground and the building walls from the tile's bytes.
+     let shapes;
+     const applyRelief = arrays => {
+@@ -457,7 +459,7 @@
+         assembleGreenhouses(group, data.structures.buildings);
+         if (civicLandmarks.length) {
+           const material = partsMaterial('Seoul civic buildings', mats.detail, [0, -1000, 0]);
+-          yield* seoul.seoulBuildingSteps(group, civicLandmarks, data.manifest, terrainAt, material);
++          yield* seoul.seoulBuildingSteps(lqSub(group, 'civic'), civicLandmarks, data.manifest, terrainAt, material);
+           tile.light.push(() => { material.userData.dusk.value = lampsOn ? 1 : profile.lit < .5 ? .55 : 0; });
+         }
+       },
+@@ -466,11 +468,11 @@
+           const own = new Set(halls.map(item => item.id));
+           if (village) {
+             own.add(village.id);
+-            const material = oldTown.drawVillage(group, village, mats.detail);
++            const material = oldTown.drawVillage(lqSub(group, 'village'), village, mats.detail);
+             tile.light.push(() => { material.userData.dusk.value = lampsOn ? 1 : profile.lit < .5 ? .55 : 0; });
+             yield;
+           }
+-          yield* oldTown.oldTownSteps(group, data, terrainAt, mats, own, oldTown.inGate(halls));
++          yield* oldTown.oldTownSteps(lqSub(group, 'oldtown'), data, terrainAt, mats, own, oldTown.inGate(halls));
+         }
+         if (gonjiam) rocks = gonjiam.rockPlans(data, terrainAt);
+         yield;
+@@ -481,7 +483,7 @@
+         yield;
+         if (gaTower) gaTowerMeshes(group, gaTower, gaTowerMaterials(mats.street));
+         if (namsanTower) {
+-          const { material } = namsanTowerMeshes(group, namsanTower, terrainAt, mats.detail);
++          const { material } = namsanTowerMeshes(lqSub(group, 'tower'), namsanTower, terrainAt, mats.detail);
+           // The drum's windows and the mast's lamp show from dusk; the tower is floodlit at night.
+           tile.light.push(() => { material.userData.dusk.value = lampsOn ? 1 : profile.lit < .5 ? .45 : 0; });
+         }
+@@ -560,11 +562,11 @@
+         assembleBusStops(group, stops, roadAt, near);
+         assembleCivicFronts(group, fronts, roadAt, { ...near, time });
+         yield;
+-        if (oldTown) oldTown.assembleHanok(group, halls, terrainAt, near);
++        if (oldTown) oldTown.assembleHanok(lqSub(group, 'hanok'), halls, terrainAt, near);
+         assembleGrounds(group, grounds, terrainAt, near);
+         if (gonjiam) gonjiam.assembleGonjiam(group, rocks, fronts.filter(({ kind }) => kind === '역'), terrainAt, near);
+         assemblePocketParks(group, pockets, terrainAt, near);
+-        if (seoul) seoul.assembleSeoul(group, landmarksHere, terrainAt, near);
++        if (seoul) seoul.assembleSeoul(lqSub(group, 'seoul'), landmarksHere, terrainAt, near);
+         assembleCrossings(group, data, near);
+         assembleFootbridges(group, data.street.footbridges, terrainAt, mats.detail);
+         tile.light.push(() => {
+@@ -739,7 +741,7 @@
+   const order = task => task.klass * 4000;
+   // What shows only within 320 m of a close camera (building trims, shop fronts, fixtures, stops, cars and people) is made
+   // only for tiles that come this near the eye: a close camera, or where an enlarged view from above looks.
+-  const nearDetail = 330;
++  const nearDetail = 3000;
+   let eye = new THREE.Vector3(Infinity, 0, Infinity);
+   const pieceSize = 240;
+   const pieceNear = (tile, [x0, z0, x1, z1]) => Math.hypot(Math.max(0, x0 - (eye.x - tile.offset[0]), (eye.x - tile.offset[0]) - x1), Math.max(0, z0 - (eye.z - tile.offset[1]), (eye.z - tile.offset[1]) - z1)) < nearDetail;
+@@ -756,8 +758,7 @@
+     sightFrustum.setFromProjectionMatrix(sightMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+   }
+   function inView(tile, [x0, z0, x1, z1] = [-half, -half, half, half]) {
+-    if (!sightFrustum) return true;
+-    if (performance.now() - movedAt < stillFor) return false;
++    return true;
+     const [ox, oz] = tile.offset;
+     return sightFrustum.intersectsBox(sightBox.set(new THREE.Vector3(ox + x0 - 30, -100, oz + z0 - 30), new THREE.Vector3(ox + x1 + 30, 900, oz + z1 + 30)));
+   }
+@@ -1066,8 +1067,7 @@
+       cameraTarget.copy(target);
+       arrive();
+       if (camera.isPerspectiveCamera) eye.copy(camera.position);
+-      else if (camera.zoom > 2) eye.copy(target);
+-      else eye.set(Infinity, 0, Infinity);
++      else eye.copy(target);
+       watch(camera);
+       const above = !camera.isPerspectiveCamera;
+       if (!board) stream(target, seconds);
+--- a/game-map/src/world-real/old-town.js
++++ b/game-map/src/world-real/old-town.js
+@@ -47,7 +47,7 @@
+ /** Tiled timber buildings and the fortress wall. Their plans are recorded. Heights and parts are display estimates. The photographed ones are built on their own. */
+ export function* oldTownSteps(group, { structures, street, manifest }, ground, mats, own, inGate) {
+   const items = structures.buildings.filter(item => item.roof === 'hanok'), walls = street.fences.filter(row => row.role === 'city_wall');
+-  const roof = new GeometryBatch(), ridges = new GeometryBatch(), paint = new PaintedBatch(), masonry = new GeometryBatch();
++  const roof = new GeometryBatch(), ridges = new GeometryBatch(), paint = new PaintedBatch(), masonry = new GeometryBatch(), caps = new GeometryBatch();
+   let built = 0;
+   for (const item of items) {
+     if (own.has(item.id)) continue;
+@@ -79,11 +79,11 @@
+       const around = [-4, 0, 4].map(reach => wall.at(wall.length / 2, 0, reach)).map(([px, , pz]) => ground(px, pz)), top = ground(x, z) + 2.3;
+       relief(masonry, wall, -.1, wall.length + .1, Math.min(...around) - 1, top, -.85, .85);
+       relief(masonry, wall, .16, wall.length - .16, top, top + 1, -.45, .45);
+-      relief(ridges, wall, .06, wall.length - .06, top + 1, top + 1.2, -.62, .62);
++      relief(caps, wall, .06, wall.length - .06, top + 1, top + 1.2, -.62, .62);
+     }
+   }
+   const tile = mats.hallRoof, painted = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .88, side: THREE.DoubleSide });
+-  for (const [batch, material, name] of [[roof, tile, 'Tiled roofs'], [ridges, tile, 'Tiled roofs'], [paint, painted, 'Timber halls'], [masonry, mats.fortress, 'Fortress wall']]) {
++  for (const [batch, material, name] of [[roof, tile, 'Tiled roofs'], [ridges, tile, 'Tiled roofs'], [paint, painted, 'Timber halls'], [masonry, mats.fortress, 'Fortress wall'], [caps, tile, 'Fortress wall cap']]) {
+     yield;
+     const mesh = addBatch(group, batch, material, { cast: true });
+     if (mesh) mesh.name = name;
+--- a/game-map/src/webgl-resources.js
++++ b/game-map/src/webgl-resources.js
+@@ -57,7 +57,7 @@
+ }
+ 
+ // 정본: [메모리와 끊김](../../design/RENDERING-STRATEGY-CANON.md#메모리와-끊김)
+-function dropArray() { this.array = null; }
++function dropArray() { }
+ 
+ function dropPicture(texture) {
+   const { image } = texture;

@@ -4,6 +4,7 @@ import { v3, perspective, lookAt, matMul } from './math.js';
 import { loadPackInfo, loadAtlas, makeBlockReader, parseParts, setStatsListener, fetchRaw, PACK, TILE } from './pack.js';
 import { FOV, INIT, HOME_T, HOME_O, makeInitialState, reduce, advance, camPos, camDist, scaleCounts } from './state.js';
 import { pickBackend } from './backend.js';
+import { openLandmarks, landmarkStreamer } from './landmarks.js';
 
 const $ = id => document.getElementById(id);
 const stage = $('stage');
@@ -66,10 +67,19 @@ function sweep(s) {
   const [drawTris, setDrawTris] = createSignal(0);
   const [logText, setLogText] = createSignal('');
 
+  let landmarkStream = null;   // keeps the near levels of the ported landmarks around the eye
   function runCommand(cmd) {
     if (cmd.type === 'loadLandmarks') {
       (async () => {
         try {
+          // the landmarks ported from LocationQuest replace the pack's own tower model when present
+          const file = await openLandmarks('landmarks.lqb', n => setTelemetry(t => ({ bytes: t.bytes + n, requests: t.requests + 1 }))).catch(err => { console.warn('landmarks.lqb', err); return null; });
+          if (file) {
+            const res = R.buildLandmarkSet(file);
+            landmarkStream = landmarkStreamer(file, res, { onError: err => console.warn('landmarks', err) });
+            dispatch({ type: 'landmarksReady', items: [{ key: 'ported', e: null, resId: register(res), uboId: null }] });
+            return;
+          }
           const made = [];
           for (const e of packInfo.dir.values()) {
             if (!(e.flags & 1)) continue;
@@ -320,6 +330,7 @@ function sweep(s) {
     const tris = renderState(state(), now);
     if (now - lastSched > 140) {
       lastSched = now; setDrawTris(Math.round(tris));
+      if (landmarkStream) landmarkStream(camPos(state().camera));
       dispatch({ type: 'schedule', now });
     }
     if (now - lastLog > 700) { lastLog = now; pollLog(); }

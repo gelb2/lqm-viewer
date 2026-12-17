@@ -4,3 +4,4 @@ seoul.lqm
 *.log
 __pycache__/
 basemap.bin.gz
+landmarks.lqb

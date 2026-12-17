@@ -1020,6 +1020,17 @@ def filter_sensitive_items(items, tx, tz):
             if isinstance(q[0], (int, float)) and in_sensitive(tx, tz, q): drop = True; break
         if not drop: out.append(it)
     return out
+# ---------------------------------------------------------------- landmark footprints
+# The landmarks ported from LocationQuest (landmarks.lqb, tools/landmarks) stand where a building is recorded; the
+# list of those buildings comes with them, and the bake leaves them out so the model is not drawn inside a box.
+LANDMARK_REPLACED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "landmarks_replaced.json")
+LANDMARK_REPLACED = set(json.load(open(LANDMARK_REPLACED_FILE, encoding="utf-8"))) if os.path.exists(LANDMARK_REPLACED_FILE) else set()
+def drop_landmark_buildings(d):
+    st = d.get("structures")
+    if LANDMARK_REPLACED and st is not None and st.get("buildings") is not None:
+        st["buildings"] = [b for b in st["buildings"] if b.get("sourceId") not in LANDMARK_REPLACED]
+    return d
+
 def filter_sensitive_layers(d, tx, tz):
     if not SENSITIVE_POLYS: return d
     st = d.get("structures")
@@ -1459,7 +1470,7 @@ for ti, td in enumerate(dirs):
         if f.endswith(".json.gz"): layers[f.split("-")[0]] = json.load(gzip.open(os.path.join(p, f)))["data"]
     terrain = Terrain(layers["elevation"])
     tx, tz = [int(x) for x in td.split("_")]
-    layers = filter_sensitive_layers(layers, tx, tz)
+    layers = drop_landmark_buildings(filter_sensitive_layers(layers, tx, tz))
     CUR_ORIGIN[0], CUR_ORIGIN[1] = tx * 960 + 480.0, tz * 960 + 480.0
     boxes = building_boxes((layers.get("structures") or {}).get("buildings") or [], terrain, WALL_AVG, ROOF_AVG)
     leaf_terrain[(tx, tz)] = terrain

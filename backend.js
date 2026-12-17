@@ -40,6 +40,23 @@ function propDraws(td, eye, draw, vp) {
   PROP_STATS.acc += tris;
   return tris;
 }
+/** Issues the draws of the ported landmarks: each chunk in view at the level its distance calls for. The full and
+ * middle levels are drawn once they have arrived; until then, and past them, the far level. Returns the triangles. */
+export const LANDMARK_STATS = { tris: 0, chunks: 0 };
+function landmarkDraws(set, eye, vp, draw) {
+  let tris = 0, chunks = 0;
+  for (const ch of set.chunks) {
+    const d = Math.max(0, Math.hypot(eye[0] - ch.c[0], eye[1] - ch.c[1], eye[2] - ch.c[2]) - ch.r);
+    let lv = null, vb = null;
+    if (ch.near && d < ch.near.levels[1].until) { lv = d < ch.near.levels[0].until ? ch.near.levels[0] : ch.near.levels[1]; vb = ch.near; }
+    else if (ch.far && d < ch.far.until) { lv = ch.far; vb = ch.far; }
+    if (!lv || !lv.ni || !visibleCell({ x: ch.c[0], y: ch.c[1], z: ch.c[2], r: ch.r }, vp)) continue;
+    chunks++;
+    draw(ch, vb, lv); tris += lv.ni / 3;
+  }
+  LANDMARK_STATS.tris = tris; LANDMARK_STATS.chunks = chunks;
+  return tris;
+}
 // ======================================================================
 // WebGPU / WGSL backend
 // ======================================================================
@@ -129,6 +146,29 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     return finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
   }
   return finish(shade(alb, n), i.wpos, i.pos.xy);
+}`;
+// Landmarks: positions relative to the chunk centre (T.origin.xyz) in units of its half-extent (T.misc.xyz), smooth
+// normals from the original models, two-sided (the originals draw both sides), a sun glint on metal and glass.
+const WGSL_LANDMARK = WGSL_GLOBAL + `
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec4<f32>, @location(3) rel: vec3<f32> };
+@vertex fn vs(@location(0) q: vec4<f32>, @location(1) n: vec4<f32>, @location(2) col: vec4<f32>) -> VSOut {
+  var o: VSOut;
+  let p = T.origin.xyz + q.xyz * T.misc.xyz;
+  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.nrm = n.xyz; o.col = col; o.rel = p - G.camPos.xyz;
+  return o;
+}
+@fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
+  var n = normalize(i.nrm);
+  if (dot(n, i.rel) > 0.0) { n = -n; }
+  let fl = u32(i.col.a * 255.0 + 0.5);
+  let alb = srgb2lin(i.col.rgb);
+  var rad = shade(alb, n);
+  if ((fl & 3u) != 0u) {
+    let R = reflect(normalize(i.rel), n);
+    let k = select(0.10, 0.22, (fl & 1u) != 0u);
+    rad = rad * (1.0 - k * 0.5) + skyRad(R) * k * 0.35 + SUN_COL * k * pow(max(dot(R, SUN_DIR), 0.0), 48.0);
+  }
+  return finish(rad, i.wpos, i.pos.xy);
 }`;
 const WGSL_TERRAIN = WGSL_GLOBAL + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) h: f32 };
@@ -317,6 +357,7 @@ async function makeWGPU(device, stage, atlas) {
   const pColored = mk(WGSL_COLORED, [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }] }, { arrayStride: 4, attributes: [{ shaderLocation: 1, offset: 0, format: 'unorm8x4' }] }]);
   const pTerrain = mk(WGSL_TERRAIN, [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }]);
   const vblInst = [{ arrayStride: PROPS.stride, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 3, offset: 24, format: 'float32x3' }] }, { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }];
+  const pLandmark = mk(WGSL_LANDMARK, [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'snorm16x4' }, { shaderLocation: 1, offset: 8, format: 'snorm8x4' }, { shaderLocation: 2, offset: 12, format: 'unorm8x4' }] }]);
   const pTreeNear = mk(WGSL_TREE(true), vblInst), pTreeFar = mk(WGSL_TREE(false), vblInst), pPoint = mk(WGSL_POINT, vblInst);
   const pBg = device.createRenderPipeline({
     layout,
@@ -385,6 +426,34 @@ async function makeWGPU(device, stage, atlas) {
       const vb = wbuf(bytes.subarray(0, n * 16), GPUBufferUsage.VERTEX), ib = wbuf(bytes.subarray(n * 16, n * 16 + m * 2), GPUBufferUsage.INDEX);
       return { type: 'building', vb, ib, indexCount: m, destroy() { vb.destroy(); ib.destroy(); } };
     },
+    buildLandmarkSet(file) {
+      let gone = false;
+      const own = [];
+      const levelBufs = (vdata, levels, i32) => {
+        const vb = wbuf(vdata, GPUBufferUsage.VERTEX);
+        return { vb, fmt: i32 ? 'uint32' : 'uint16', levels: levels.map(l => ({ until: l.until, ni: l.ni, ib: wbuf(l.idata, GPUBufferUsage.INDEX) })) };
+      };
+      const free = r => { r.vb.destroy(); for (const l of r.levels) l.ib.destroy(); };
+      const chunks = file.chunks.map(ch => {
+        const buf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(buf, 0, new Float32Array([ch.c[0], ch.c[1], ch.c[2], 1, ch.h[0], ch.h[1], ch.h[2], 0]));
+        own.push(buf);
+        const bg = device.createBindGroup({ layout: tileBGL, entries: [{ binding: 0, resource: { buffer: buf } }] });
+        let far = null;
+        if (ch.far) { const r = levelBufs(ch.far.vdata, [{ until: ch.far.until, ni: ch.far.ni, idata: ch.far.idata }], ch.far.i32); far = { vb: r.vb, fmt: r.fmt, ib: r.levels[0].ib, ni: ch.far.ni, until: ch.far.until, all: r }; }
+        return { c: ch.c, r: ch.r, i32: ch.near.i32, bg, far, near: null };
+      });
+      return {
+        type: 'lmset', chunks,
+        setNear(i, data) {
+          if (gone) return;
+          const ch = chunks[i]; if (ch.near) free(ch.near);
+          ch.near = levelBufs(data.vdata, data.levels, ch.i32);
+        },
+        dropNear(i) { const ch = chunks[i]; if (ch.near) { free(ch.near); ch.near = null; } },
+        destroy() { gone = true; for (const b of own) b.destroy(); for (const ch of chunks) { if (ch.far) free(ch.far.all); if (ch.near) free(ch.near); } },
+      };
+    },
     buildTrees(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, true); const vb = wbuf(inst, GPUBufferUsage.VERTEX); return { type: 'tree', vb, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { vb.destroy(); } }; },
     buildPoints(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, false); const vb = wbuf(inst, GPUBufferUsage.VERTEX); return { type: 'point', vb, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { vb.destroy(); } }; },
     render(st) {
@@ -430,6 +499,13 @@ async function makeWGPU(device, stage, atlas) {
         }
       }
       for (const lm of landmarks) {
+        if (lm.res?.type === 'lmset') {
+          pass.setPipeline(pLandmark);
+          tris += landmarkDraws(lm.res, eye, vp, (ch, vb, lv) => {
+            pass.setBindGroup(1, ch.bg); pass.setVertexBuffer(0, vb.vb); pass.setIndexBuffer(lv.ib, vb.fmt); pass.drawIndexed(lv.ni);
+          });
+          continue;
+        }
         pass.setPipeline(pColored); pass.setBindGroup(1, lm.ubo.bg); pass.setVertexBuffer(0, lm.res.posVB); pass.setVertexBuffer(1, lm.res.colVB); pass.setIndexBuffer(lm.res.ib, 'uint16');
         pass.drawIndexed(lm.res.indexCount); tris += lm.res.indexCount / 3;
       }
@@ -603,6 +679,30 @@ void main() {
   float n = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
   oC = vec4(c + n / 255.0, 1.0);
 }`;
+const GL_LM_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec4 aPos; layout(location=1) in vec4 aNrm; layout(location=2) in vec4 aCol;
+uniform mat4 uVP; uniform vec4 uOrigin; uniform vec4 uMisc; uniform vec4 uCam;
+out vec3 vW; out vec3 vN; out vec4 vCol; out vec3 vRel;
+void main() {
+  vec3 p = uOrigin.xyz + aPos.xyz * uMisc.xyz; vW = p; vN = aNrm.xyz; vCol = aCol; vRel = p - uCam.xyz;
+  gl_Position = uVP * vec4(p, 1.0);
+}`;
+const GL_LM_FS = GLS_PRE + `
+in vec3 vW; in vec3 vN; in vec4 vCol; in vec3 vRel; out vec4 oC;
+void main() {
+  vec3 n = normalize(vN);
+  if (dot(n, vRel) > 0.0) n = -n;
+  uint fl = uint(vCol.a * 255.0 + 0.5);
+  vec3 alb = srgb2lin(vCol.rgb);
+  vec3 rad = shade(alb, n);
+  if ((fl & 3u) != 0u) {
+    vec3 R = reflect(normalize(vRel), n);
+    float k = (fl & 1u) != 0u ? 0.22 : 0.10;
+    rad = rad * (1.0 - k * 0.5) + skyRad(R) * k * 0.35 + SUN_COL * k * pow(max(dot(R, SUN_DIR), 0.0), 48.0);
+  }
+  oC = finish(rad, vW, gl_FragCoord.xy);
+}`;
 function makeWGL(stage, atlas) {
   const canvas = document.createElement('canvas');
   stage.appendChild(canvas);
@@ -616,7 +716,7 @@ function makeWGL(stage, atlas) {
     for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name] = gl.getUniformLocation(p, info.name); }
     return { p, u };
   }
-  const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTRN = prog(GL_PROP_VS(true, true), GL_PROP_FS(true)), PTRF = prog(GL_PROP_VS(true, false), GL_PROP_FS(true)), PP = prog(GL_PROP_VS(false), GL_PROP_FS(false)), PBG = prog(GL_BG_VS, GL_BG_FS);
+  const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTRN = prog(GL_PROP_VS(true, true), GL_PROP_FS(true)), PTRF = prog(GL_PROP_VS(true, false), GL_PROP_FS(true)), PP = prog(GL_PROP_VS(false), GL_PROP_FS(false)), PBG = prog(GL_BG_VS, GL_BG_FS), PLM = prog(GL_LM_VS, GL_LM_FS);
   function texArray(arr, size, layers, levels) {
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
@@ -684,6 +784,36 @@ function makeWGL(stage, atlas) {
   return {
     kind: 'webgl2', canvas, resize,
     makeUbo(e, alpha = 1) { return { alpha, e, setAlpha(a) { this.alpha = a; }, destroy() {} }; },
+    buildLandmarkSet(file) {
+      let gone = false;
+      // one vertex array per level: the vertex buffer is shared, the index buffer is the level's own
+      const levelBufs = (vdata, levels, i32) => {
+        const vb = buf(gl.ARRAY_BUFFER, vdata);
+        const out = { vb, type: i32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, levels: levels.map(l => {
+          const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+          gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.SHORT, true, 16, 0);
+          gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.BYTE, true, 16, 8);
+          gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 16, 12);
+          const ib = buf(gl.ELEMENT_ARRAY_BUFFER, l.idata);
+          gl.bindVertexArray(null); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+          return { vao, ib, ni: l.ni, until: l.until };
+        }) };
+        return out;
+      };
+      const free = r => { gl.deleteBuffer(r.vb); for (const l of r.levels) { gl.deleteBuffer(l.ib); gl.deleteVertexArray(l.vao); } };
+      const chunks = file.chunks.map(ch => {
+        let far = null;
+        if (ch.far) { const r = levelBufs(ch.far.vdata, [{ until: ch.far.until, ni: ch.far.ni, idata: ch.far.idata }], ch.far.i32); far = { ...r.levels[0], type: r.type, all: r }; }
+        return { c: ch.c, h: ch.h, r: ch.r, i32: ch.near.i32, far, near: null };
+      });
+      return {
+        type: 'lmset', chunks,
+        setNear(i, data) { if (gone) return; const ch = chunks[i]; if (ch.near) free(ch.near); ch.near = levelBufs(data.vdata, data.levels, ch.i32); },
+        dropNear(i) { const ch = chunks[i]; if (ch.near) { free(ch.near); ch.near = null; } },
+        destroy() { gone = true; for (const ch of chunks) { if (ch.far) free(ch.far.all); if (ch.near) free(ch.near); } },
+      };
+    },
     buildTerrain(e, bytes) {
       const { vdata, idx } = decodeTerrain(e, bytes);
       const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
@@ -775,6 +905,14 @@ function makeWGL(stage, atlas) {
         }
       }
       for (const lm of landmarks) {
+        if (lm.res?.type === 'lmset') {
+          setGlobals(PLM, vp, eye, now);
+          tris += landmarkDraws(lm.res, eye, vp, (ch, vb, lv) => {
+            gl.uniform4f(PLM.u.uOrigin, ch.c[0], ch.c[1], ch.c[2], 1); gl.uniform4f(PLM.u.uMisc, ch.h[0], ch.h[1], ch.h[2], 0);
+            gl.bindVertexArray(lv.vao); gl.drawElements(gl.TRIANGLES, lv.ni, vb.type, 0);
+          });
+          continue;
+        }
         const e = lm.e, r = lm.res;
         setGlobals(PC, vp, eye, now); gl.uniform4f(PC.u.uOrigin, e.originX - MARGIN, e.originZ - MARGIN, e.qRange, 1);
         gl.bindVertexArray(r.vao); gl.drawElements(gl.TRIANGLES, r.indexCount, gl.UNSIGNED_SHORT, 0); tris += r.indexCount / 3;
