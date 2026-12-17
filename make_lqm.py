@@ -1339,6 +1339,80 @@ def drop_landmark_buildings(d):
         st["buildings"] = [b for b in st["buildings"] if b.get("sourceId") not in LANDMARK_REPLACED]
     return d
 
+# The landmark models themselves (not only the buildings they replace: gates, walls, plazas and towers reach past
+# those) keep trees off: the far level of every model is laid onto a LANDMARK_CELL grid wherever it stands more than
+# LANDMARK_LIFT over the ground, and a tree goes when its crown would reach a covered cell.
+LANDMARK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "landmarks.lqb")
+LANDMARK_CELL = 1.5
+LANDMARK_LIFT = 1.0
+_LANDMARK_TRIS = None
+
+def landmark_file_digest():
+    if not os.path.exists(LANDMARK_FILE): return None
+    with open(LANDMARK_FILE, "rb") as f: return hashlib.file_digest(f, "sha256").hexdigest()
+
+def _landmark_tris():
+    """World-space triangles of every landmark's far level: array (n, 3, 3)."""
+    global _LANDMARK_TRIS
+    if _LANDMARK_TRIS is not None: return _LANDMARK_TRIS
+    tris = []
+    if os.path.exists(LANDMARK_FILE):
+        raw = open(LANDMARK_FILE, "rb").read()
+        if raw[:4] == b"LQLM":
+            dir_b, far_b = struct.unpack_from("<II", raw, 8)
+            far_at = 16 + dir_b + ((4 - ((16 + dir_b) & 3)) & 3)
+            chunks = json.loads(raw[16:16 + dir_b])["chunks"]
+            far = gzip.decompress(raw[far_at:far_at + far_b])
+            for ch in chunks:
+                f = ch.get("far")
+                if not f or not f.get("ni"): continue
+                q = np.frombuffer(far, dtype=np.int16, count=f["nv"] * 8, offset=f["v"]).reshape(-1, 8)[:, :3]
+                pos = np.asarray(ch["c"]) + q.astype(np.float64) / 32767.0 * np.asarray(ch["h"])
+                idx = np.frombuffer(far, dtype=np.uint32 if f["i32"] else np.uint16, count=f["ni"], offset=f["i"]).astype(np.int64)
+                tris.append(pos[idx.reshape(-1, 3)])
+    _LANDMARK_TRIS = np.concatenate(tris) if tris else np.zeros((0, 3, 3))
+    return _LANDMARK_TRIS
+
+def landmark_cover(tx, tz, terrain):
+    """Set of (i, j) LANDMARK_CELL cells of this tile (tile-local, cell = floor(x / LANDMARK_CELL)) a landmark stands on."""
+    T = _landmark_tris()
+    if not len(T): return set()
+    ox, oz = tx * 960 + 480, tz * 960 + 480
+    lo = T[:, :, [0, 2]].min(axis=1); hi = T[:, :, [0, 2]].max(axis=1)
+    near = (hi[:, 0] > ox - 650) & (lo[:, 0] < ox + 650) & (hi[:, 1] > oz - 650) & (lo[:, 1] < oz + 650)
+    C = LANDMARK_CELL; L = T[near].copy(); L[:, :, 0] -= ox; L[:, :, 2] -= oz
+    if not len(L): return set()
+    # points over each triangle and along its edges (a wall seen from above is only its edges), triangles of a size
+    # sampled together
+    ext = np.maximum(np.ptp(L[:, :, 0], axis=1), np.ptp(L[:, :, 2], axis=1))
+    steps = np.clip(np.ceil(ext / (C * 0.5)), 2, 80).astype(int)
+    found = []
+    for n in np.unique(steps):
+        G = L[steps == n]
+        a, b = np.meshgrid(np.arange(n + 1), np.arange(n + 1)); keep = (a + b) <= n
+        u = (a[keep] / n)[None, :, None]; v = (b[keep] / n)[None, :, None]
+        P = (G[:, None, 0] + (G[:, None, 1] - G[:, None, 0]) * u + (G[:, None, 2] - G[:, None, 0]) * v).reshape(-1, 3)
+        P = P[(np.abs(P[:, 0]) < 650) & (np.abs(P[:, 2]) < 650)]
+        if not len(P): continue
+        up = P[:, 1] > terrain.at(P[:, 0], P[:, 2]) + LANDMARK_LIFT
+        found.append(np.unique(np.floor(P[up][:, [0, 2]] / C).astype(np.int64), axis=0))
+    if not found: return set()
+    return set(map(tuple, np.unique(np.concatenate(found), axis=0).tolist()))
+
+def landmark_clear(cells, xs, zs, reach):
+    """Mask of the points (tile-local) with no covered cell within `reach` metres (per point)."""
+    xs = np.asarray(xs, dtype=np.float64); zs = np.asarray(zs, dtype=np.float64); reach = np.broadcast_to(np.asarray(reach, dtype=np.float64), xs.shape)
+    ok = np.ones(len(xs), dtype=bool)
+    if not cells or not len(xs): return ok
+    C = LANDMARK_CELL; R = int(math.ceil(float(reach.max()) / C)) + 1
+    ci = np.floor(xs / C).astype(int); cj = np.floor(zs / C).astype(int)
+    for di in range(-R, R + 1):
+        for dj in range(-R, R + 1):
+            gap = max(0.0, math.hypot(di, dj) - 1.0) * C
+            hit = np.fromiter(((i + di, j + dj) in cells for i, j in zip(ci.tolist(), cj.tolist())), dtype=bool, count=len(xs))
+            ok &= ~(hit & (gap <= reach))
+    return ok
+
 def filter_sensitive_layers(d, tx, tz):
     if not SENSITIVE_POLYS: return d
     st = d.get("structures")
@@ -1560,6 +1634,12 @@ def build_trees(d, terrain, tx, tz):
                 h = h * (0.78 + 0.44 * (hsh[5] / 255.0))
                 rows.append((shape, x, z, float(terrain.at(x, z)), shape * 16 + tint, min(255, int(round(h * 10)))))
     rows.extend(build_woodland(d, terrain, tx, tz))
+    if rows:
+        cover = landmark_cover(tx, tz, terrain)
+        if cover:
+            # crown reach: about a third of the tree's height
+            ok = landmark_clear(cover, [r[1] for r in rows], [r[2] for r in rows], [r[5] / 10.0 * 0.34 for r in rows])
+            rows = [r for r, k in zip(rows, ok) if k]
     if not rows: return []
     rows.sort(key=lambda r: (r[0], _cell(r[1], r[2])))
     xs, zs, ys = [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]
@@ -2144,7 +2224,7 @@ def main():
     code = Path(__file__).read_text(encoding="utf8")
     output = Path(OUT).resolve()
     stamp = CACHE / ("output-" + digest(str(output)))
-    signature = digest([version, code, texture_code, inputs, dirs, SENSITIVE_POLYS, sorted(LANDMARK_REPLACED)])
+    signature = digest([version, code, texture_code, inputs, dirs, SENSITIVE_POLYS, sorted(LANDMARK_REPLACED), landmark_file_digest()])
     previous = load_cache(stamp)
     if previous and previous[0][0] == signature and output.is_file():
         if pack_hash(output) == previous[0][1]:
@@ -2157,7 +2237,7 @@ def main():
         atlas = pool.submit(build_textures, dirs, atlas_key)
         sites, heights = bridge_data(all_dirs, bridge_key)
         (atlas_size, meta), atlas_stored = atlas.result()
-    shared = digest([version, geometry, texture_code, meta, sites, heights, SENSITIVE_POLYS, sorted(LANDMARK_REPLACED)])
+    shared = digest([version, geometry, texture_code, meta, sites, heights, SENSITIVE_POLYS, sorted(LANDMARK_REPLACED), landmark_file_digest()])
     jobs = [(td, CACHE / ("tile-" + digest([shared, td, inputs[td]]))) for td in dirs]
     missing = [job for job in jobs if not job[1].exists()]
     workers = min(len(missing), int(os.environ.get("LQM_WORKERS", min(12, os.cpu_count() or 1))))

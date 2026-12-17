@@ -318,9 +318,9 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   if (i.col.x < 0.0) {
     if (leafTex.a < 0.34) { discard; }
     ${arrW('TINT', TREE_TINTS)}
-    let leaf = 0.7 + 0.6 * vnoise(i.wpos.xz * 1.3 + vec2<f32>(i.wpos.y * 0.9, 0.0));
+    let leaf = 0.84 + 0.32 * vnoise(i.wpos.xz * 1.3 + vec2<f32>(i.wpos.y * 0.9, 0.0));
     let ao = mix(0.5, 1.0, clamp((i.ly - 2.5) / 6.5, 0.0, 1.0));
-    let alb = TINT[min(u32(i.info.x), ${TREE_TINTS.length - 1}u)] * (-i.col.x) * leafTex.rgb * 1.75 * leaf * ao * (0.66 + 0.3 * fract(i.info.x));
+    let alb = TINT[min(u32(i.info.x), ${TREE_TINTS.length - 1}u)] * (-i.col.x) * leafTex.rgb * 1.75 * leaf * ao * (0.80 + 0.16 * fract(i.info.x));
     let wrap = max((dot(n, SUN_DIR) + 0.4) / 1.4, 0.0);
     return finish(alb * (SUN_COL * wrap * 0.9 + ambient(n)), i.wpos, i.pos.xy);
   }
@@ -365,7 +365,7 @@ struct VSOut {
   o.wpos = wp;
   o.uv = vec2<f32>((q.x + 1.0) * 0.5, (1.0 - q.y) * 0.5);
   o.tile = vec2<f32>(f32(shape) * ${c.az.toFixed(1)} + f32(col), f32(row));
-  o.info = vec3<f32>(f32(tint), 0.66 + 0.3 * fract(f32(tint) + hash21(inst.xz * 1.7) * 0.9), fade);
+  o.info = vec3<f32>(f32(tint), 0.80 + 0.16 * fract(f32(tint) + hash21(inst.xz * 1.7) * 0.9), fade);
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
@@ -877,9 +877,9 @@ void main() {
   ${tree ? `if (vCol.x < 0.0) {
     if (leafTex.a < 0.34) discard;
     ${arrG('TINT', TREE_TINTS)}
-    float leaf = 0.7 + 0.6 * vnoise(vW.xz * 1.3 + vec2(vW.y * 0.9, 0.0));
+    float leaf = 0.84 + 0.32 * vnoise(vW.xz * 1.3 + vec2(vW.y * 0.9, 0.0));
     float ao = mix(0.5, 1.0, clamp((vLy - 2.5) / 6.5, 0.0, 1.0));
-    vec3 alb = TINT[min(uint(vInfo.x), ${TREE_TINTS.length - 1}u)] * (-vCol.x) * leafTex.rgb * 1.75 * leaf * ao * (0.66 + 0.3 * fract(vInfo.x));
+    vec3 alb = TINT[min(uint(vInfo.x), ${TREE_TINTS.length - 1}u)] * (-vCol.x) * leafTex.rgb * 1.75 * leaf * ao * (0.80 + 0.16 * fract(vInfo.x));
     float wrap = max((dot(n, SUN_DIR) + 0.4) / 1.4, 0.0);
     oC = finish(alb * (SUN_COL * wrap * 0.9 + ambient(n)), vW, gl_FragCoord.xy); return;
   }
@@ -1012,7 +1012,7 @@ void main() {
   gl_Position = keep ? uVP * vec4(wp, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
   vW = wp; vUv = vec2((q.x + 1.0) * 0.5, (1.0 - q.y) * 0.5);
   vTile = vec2(float(shape) * ${c.az.toFixed(1)} + float(col), float(row));
-  vInfo = vec3(float(tint), 0.66 + 0.3 * fract(float(tint) + hash21(aInst.xz * 1.7) * 0.9), fade);
+  vInfo = vec3(float(tint), 0.80 + 0.16 * fract(float(tint) + hash21(aInst.xz * 1.7) * 0.9), fade);
 }`;
 const glTreeImpostorFS = c => GLS_PRE + `
 uniform highp sampler2D uTreeAtlas;

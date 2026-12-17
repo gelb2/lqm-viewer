@@ -13,7 +13,7 @@ import { LIGHT } from '../shading.js';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const TILE = 64, SS = 2, S = TILE * SS, AZ = 8, EL = 5, SHAPES = 4;
 const EL_MIN = -10 * Math.PI / 180, EL_MAX = Math.PI / 2;
-const CENTER_Y = 5.4, HALF = 6.0, BAKE_SCALE = 5.0;
+const CENTER_Y = 5.4, HALF = 7.5, BAKE_SCALE = 5.0;   // HALF covers the widest crown (about 7 m from the stem)
 const W = TILE * AZ * SHAPES, H = TILE * EL;
 
 // leaf spray texture baked for the near trees (grey + alpha), sampled by the leaf cards

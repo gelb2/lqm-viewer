@@ -148,7 +148,7 @@ function crownCards(out, cx, cy, cz, R, count, size, shadeBase, rnd, squash = 1,
     const phi = i * 2.39996 + cx * 0.9 + cz * 1.1;
     let d = [Math.cos(phi) * rr, yy * 0.85 + 0.28, Math.sin(phi) * rr];
     const dl = Math.hypot(...d) || 1; d = d.map(v => v / dl);
-    const pos = [cx + d[0] * R * 0.42, cy + d[1] * R * 0.34 * squash, cz + d[2] * R * 0.42];
+    const pos = [cx + d[0] * R * 0.55, cy + d[1] * R * 0.40 * squash, cz + d[2] * R * 0.55];
     leafCard(out, pos, d, size * (0.82 + 0.34 * rnd()), rnd() * phaseJitter, shadeBase * (0.84 + 0.30 * rnd()));
   }
 }
@@ -169,20 +169,22 @@ export function treeMesh(shape, near) {
     const tips = [];
     const limbs = near ? 5 : 0;
     for (let i = 0; i < limbs; i++) {
-      const a = i / limbs * Math.PI * 2 + rnd() * 0.5, rootY = 2.5 + rnd() * 1.6, reach = 1.9 + rnd() * 0.8;
+      const a = i / limbs * Math.PI * 2 + rnd() * 0.5, rootY = 2.5 + rnd() * 1.6, reach = 3.0 + rnd() * 0.9;
       const sx = Math.cos(a), sz = Math.sin(a);
       const root = [0.07 * sx, rootY, 0.07 * sz];
       const elbow = [sx * reach * 0.45, rootY + 1.25 + rnd() * 0.6, sz * reach * 0.45];
-      const tip = [sx * reach, 6.5 + rnd() * 1.6, sz * reach];
+      const tip = [sx * reach, 6.1 + rnd() * 1.4, sz * reach];
       limb(out, root, elbow, 0.13, 0.065, 4, bark); limb(out, elbow, tip, 0.065, 0.022, 3, bark);
-      tips.push([tip[0], tip[1] + 0.15, tip[2], 1.30 + rnd() * 0.28]);
+      tips.push([tip[0], tip[1] + 0.15, tip[2], 1.75 + rnd() * 0.3]);
     }
-    tips.push([0.05, 8.7, 0, 1.55]);
-    if (near) for (const [x, y, z, R] of tips) crownCards(out, x, y, z, R, 5, R * 1.95, 0.86, rnd);
+    tips.push([0.05, 8.6, 0, 2.0], [0.0, 6.9, 0.0, 2.1]);
+    if (near) for (const [x, y, z, R] of tips) crownCards(out, x, y, z, R, 8, R * 2.2, 0.86, rnd);
     else {
-      crownCards(out, 0.05, 8.4, 0, 1.8, 4, 3.3, 0.86, rnd);
-      crownCards(out, 1.5, 7.4, 0.7, 1.55, 3, 2.9, 0.84, rnd);
-      crownCards(out, -1.35, 7.3, -0.75, 1.55, 3, 2.9, 0.84, rnd);
+      crownCards(out, 0.05, 8.3, 0, 2.3, 5, 4.4, 0.86, rnd);
+      for (let i = 0; i < 5; i++) {
+        const a = i / 5 * Math.PI * 2 + 0.4;
+        crownCards(out, Math.cos(a) * 2.9, 6.8 + (i % 2) * 0.5, Math.sin(a) * 2.9, 1.9, 3, 3.8, 0.84, rnd);
+      }
     }
   } else if (shape === 1) {
     // upright oval (ginkgo): narrow tall crown stacked along the axis
@@ -200,8 +202,8 @@ export function treeMesh(shape, near) {
         const root = [0, rootY, 0], elbow = [sx * reach * 0.45, rootY + 1.25, sz * reach * 0.45], tip = [sx * reach, 7.2 + rnd() * 1.2, sz * reach];
         limb(out, root, elbow, 0.10, 0.055, 3, bark); limb(out, elbow, tip, 0.055, 0.02, 3, bark);
       }
-      for (const [x, y, z, R] of clumps) crownCards(out, x, y, z, R, 5, R * 1.95, 0.86, rnd);
-    } else for (const [x, y, z, R] of clumps) crownCards(out, x, y, z, R, 3, R * 2.1, 0.86, rnd);
+      for (const [x, y, z, R] of clumps) crownCards(out, x, y, z, R * 1.25, 8, R * 2.5, 0.86, rnd);
+    } else for (const [x, y, z, R] of clumps) crownCards(out, x, y, z, R * 1.25, 5, R * 2.6, 0.86, rnd);
   } else if (shape === 2) {
     // pine: bare stem, a few high spreading branches, flattened tufted crown
     if (near) {
@@ -211,30 +213,31 @@ export function treeMesh(shape, near) {
     const clumps = [];
     const limbs = near ? 4 : 0;
     for (let i = 0; i < limbs; i++) {
-      const a = i / limbs * Math.PI * 2 + rnd() * 0.7, rootY = 5.2 + rnd() * 2.2, reach = 1.45 + rnd() * 0.65;
+      const a = i / limbs * Math.PI * 2 + rnd() * 0.7, rootY = 5.2 + rnd() * 2.2, reach = 2.3 + rnd() * 0.8;
       const sx = Math.cos(a), sz = Math.sin(a);
       const root = [0.15 - rootY * 0.016, rootY, 0.06 - rootY * 0.01];
       const elbow = [sx * reach * 0.55, rootY + 0.55 + rnd() * 0.35, sz * reach * 0.55];
       const tip = [sx * reach, rootY + 0.85 + rnd() * 0.45, sz * reach];
       limb(out, root, elbow, 0.085, 0.045, 3, TREE_PINE_BARK); limb(out, elbow, tip, 0.045, 0.018, 3, TREE_PINE_BARK);
-      clumps.push([tip[0], tip[1] + 0.15, tip[2], 1.05 + rnd() * 0.22]);
+      clumps.push([tip[0], tip[1] + 0.15, tip[2], 1.45 + rnd() * 0.25]);
     }
-    clumps.push([0.08, 9.0, 0.0, 1.25]);
-    if (near) for (const [x, y, z, R] of clumps) crownCards(out, x, y, z, R, 5, R * 1.95, 0.84, rnd, 0.58);
+    clumps.push([0.08, 9.0, 0.0, 1.7]);
+    if (near) for (const [x, y, z, R] of clumps) crownCards(out, x, y, z, R, 7, R * 2.2, 0.84, rnd, 0.58);
     else {
-      crownCards(out, 0.08, 8.8, 0, 1.35, 3, 3.2, 0.84, rnd, 0.6);
-      crownCards(out, 1.35, 8.0, 0.6, 1.1, 2, 2.8, 0.82, rnd, 0.6);
-      crownCards(out, -1.3, 7.7, -0.6, 1.1, 2, 2.8, 0.82, rnd, 0.6);
-      crownCards(out, 0.2, 7.2, 1.3, 1.0, 2, 2.6, 0.82, rnd, 0.6);
+      crownCards(out, 0.08, 8.8, 0, 1.8, 4, 4.0, 0.84, rnd, 0.6);
+      crownCards(out, 2.1, 8.0, 0.9, 1.5, 3, 3.5, 0.82, rnd, 0.6);
+      crownCards(out, -2.0, 7.7, -0.9, 1.5, 3, 3.5, 0.82, rnd, 0.6);
+      crownCards(out, 0.3, 7.2, 2.0, 1.4, 3, 3.3, 0.82, rnd, 0.6);
+      crownCards(out, -0.4, 7.4, -2.0, 1.4, 3, 3.3, 0.82, rnd, 0.6);
     }
   } else {
     // cone (conifer): short trunk and stacked whorls of drooping leaf cards
-    const tiers = [[2.05, 2.05], [3.55, 1.78], [5.0, 1.48], [6.4, 1.14], [7.7, 0.80], [8.9, 0.46]];
+    const tiers = [[2.05, 2.6], [3.55, 2.25], [5.0, 1.85], [6.4, 1.42], [7.7, 0.98], [8.9, 0.55]];
     if (near) {
       limb(out, [0, -0.4, 0], [0, 2.6, 0], 0.24, 0.13, 4, bark);
       tiers.forEach(([y, R], ti) => {
-        for (let k = 0; k < 5; k++) {
-          const a = k / 5 * Math.PI * 2 + ti * 0.95 + rnd() * 0.35;
+        for (let k = 0; k < 7; k++) {
+          const a = k / 7 * Math.PI * 2 + ti * 0.95 + rnd() * 0.35;
           const sx = Math.cos(a), sz = Math.sin(a);
           const pos = [sx * R * 0.42, y + (rnd() - 0.5) * 0.35, sz * R * 0.42];
           const dir = [sx, 0.34 + ti * 0.04, sz];
@@ -244,8 +247,8 @@ export function treeMesh(shape, near) {
     } else {
       limb(out, [0, -0.4, 0], [0, 2.4, 0], 0.22, 0.12, 4, bark);
       tiers.forEach(([y, R], ti) => {
-        for (let k = 0; k < 2; k++) {
-          const a = k / 2 * Math.PI + ti * 0.7;
+        for (let k = 0; k < 3; k++) {
+          const a = k / 3 * Math.PI * 2 + ti * 0.7;
           const sx = Math.cos(a), sz = Math.sin(a);
           leafCard(out, [sx * R * 0.35, y, sz * R * 0.35], [sx, 0.35, sz], R * 2.15, (rnd() - 0.5) * 0.4, 0.86 * (0.88 + 0.22 * rnd()));
         }
@@ -328,9 +331,11 @@ function powerBoxMesh() {
 // kind -> how far away it is still drawn (m). The shader fades the last 15 % with a dither.
 export const POINT_FAR = [600, 400, 500, 260, 150, 300, 150, 180];
 export const TREE_NEAR = 200, TREE_FAR = 1800;
+// one summer green: the kinds differ only a little in shade, pines and other needles darker and bluer (the original's
+// summer palette is likewise one green, each kind between two close tones)
 export const TREE_TINTS = [
-  [0.050, 0.085, 0.030], [0.080, 0.108, 0.032], [0.060, 0.090, 0.034], [0.052, 0.082, 0.030], [0.048, 0.080, 0.034],
-  [0.045, 0.072, 0.030], [0.028, 0.050, 0.026], [0.024, 0.046, 0.028], [0.066, 0.068, 0.030],
+  [0.044, 0.086, 0.027], [0.050, 0.092, 0.026], [0.046, 0.088, 0.028], [0.040, 0.080, 0.026], [0.042, 0.084, 0.030],
+  [0.044, 0.082, 0.028], [0.030, 0.062, 0.028], [0.032, 0.064, 0.030], [0.046, 0.080, 0.028],
 ];
 export const SIGN_COLS = [[0.015, 0.09, 0.40], [0.78, 0.76, 0.72], [0.55, 0.04, 0.03], [0.80, 0.55, 0.02]];
 
