@@ -3,7 +3,6 @@ import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
 import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_FADE, TREE_TINTS, SIGN_COLS } from './props.js';
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
-import { AIR_MESH } from './aircraft.js';
 import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, lightAt, packLight, clearOf, dynWGSL, LIGHT_VEC4S, START } from './shading.js';
 // after dark (scaled by the clock's STREET_ON / FLOOD_ON): the light a lamp head gives off, the light the street lamps
 // leave on the roads and the floodlights on the landmarks (radiance per albedo)
@@ -646,49 +645,6 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   return finish(shade(alb, n) + SUN_COL * 0.04 * pow(max(dot(R, SUN_DIR), 0.0), 20.0), i.wpos, i.pos.xy);
 }`;
 
-// Aircraft (aircraft.js). Bodies: the mesh turned to the heading and scaled, lit like the city. Lights: a quad per
-// light facing the eye, at least `b.w` pixels in radius however far off (T.origin: viewport width, height, focal length
-// in pixels, gain), drawn a few metres nearer than the light so the aircraft's own body does not cover it, and added
-// to the picture with its haze taken off; colour only, the alpha (distance, for post.js) stays.
-const WGSL_AIR_BODY = WGSL_GLOBAL + `
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32> };
-@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(3) vc: vec3<f32>, @location(2) inst: vec4<f32>, @location(4) info: vec4<f32>) -> VSOut {
-  var o: VSOut;
-  let c = cos(inst.w); let sn = sin(inst.w);
-  let wp = inst.xyz + vec3<f32>(p.x * c + p.z * sn, p.y, -p.x * sn + p.z * c) * info.y;
-  o.pos = G.viewProj * vec4<f32>(wp - G.camPos.xyz, 1.0);
-  o.wpos = wp; o.nrm = vec3<f32>(nrm.x * c + nrm.z * sn, nrm.y, -nrm.x * sn + nrm.z * c); o.col = vc;
-  return o;
-}
-@fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
-  let n = faceCamRel(normalize(i.nrm), i.wpos - G.camPos.xyz);
-  let R = reflect(normalize(i.wpos - G.camPos.xyz), n);
-  return finish(shade(i.col, n) + SUN_COL * 0.08 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
-}`;
-const WGSL_AIR_LIGHT = WGSL_GLOBAL + `
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) @interpolate(flat) col: vec3<f32>, @location(2) @interpolate(flat) wpos: vec3<f32> };
-@vertex fn vs(@builtin(vertex_index) vi: u32, @location(0) a: vec4<f32>, @location(1) b: vec4<f32>) -> VSOut {
-  var o: VSOut;
-  var Q = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
-  let q = Q[vi];
-  let rel = a.xyz - G.camPos.xyz; let d = length(rel);
-  var c = G.viewProj * vec4<f32>(rel * (1.0 - min(30.0, d * 0.5) / max(d, 0.001)), 1.0);
-  let ext = 4.0 * max(b.w, a.w * T.origin.z / max(d, 1.0));
-  c = vec4<f32>(c.xy + q * vec2<f32>(2.0 * ext / T.origin.x, 2.0 * ext / T.origin.y) * c.w, min(c.z, c.w * 0.999999), c.w);
-  o.pos = c; o.uv = q * 4.0; o.wpos = a.xyz;
-  o.col = b.xyz * T.origin.w * mix(1.0, 0.4, smoothstep(2000.0, 25000.0, d));
-  return o;
-}
-@fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
-  let r2 = dot(i.uv, i.uv);
-  if (r2 > 16.0) { discard; }
-  // a core that burns out to white within a pixel or two, and a glow growing with the root of the brightness, so a
-  // brighter light reads brighter rather than as a bigger disc
-  let I = max(max(i.col.r, i.col.g), max(i.col.b, 1e-4));
-  let k = I * exp(-r2 * 3.0) + 0.12 * sqrt(I) * exp(-sqrt(r2) * 1.8);
-  return vec4<f32>(toneMap(i.col / I * k * exp(-airDepth(i.wpos))), 0.0);
-}`;
-
 // The night sky over the city: the few dozen stars bright enough to get through Seoul's glow, and the moon where the
 // night light comes from (SUN_DIR after dark), drawn a little larger than life (0.9 degrees). One star at most per
 // cell of a cube-map grid (48 a face), placed
@@ -886,14 +842,6 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const vblInst = [{ arrayStride: PROPS.stride, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 3, offset: 24, format: 'float32x3' }] }, { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }];
   const pLandmark = mk(WGSL_LANDMARK, [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'snorm16x4' }, { shaderLocation: 1, offset: 8, format: 'snorm8x4' }, { shaderLocation: 2, offset: 12, format: 'unorm8x4' }] }]);
   const pTreeNear = mk(WGSL_TREE(true), vblInst), pTreeFar = mk(WGSL_TREE(false), vblInst), pPoint = mk(WGSL_POINT, vblInst);
-  const pAirBody = mk(WGSL_AIR_BODY, [vblInst[0], { arrayStride: 32, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }, { shaderLocation: 4, offset: 16, format: 'float32x4' }] }]);
-  const airShader = device.createShaderModule({ code: dynWGSL(WGSL_AIR_LIGHT) });
-  const pAirLight = device.createRenderPipeline({
-    layout, vertex: { module: airShader, entryPoint: 'vs', buffers: [{ arrayStride: 32, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }, { shaderLocation: 1, offset: 16, format: 'float32x4' }] }] },
-    fragment: { module: airShader, entryPoint: 'fs', targets: [{ format: sfmt, blend: { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' } } }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' }, multisample: { count: 4 },
-  });
   const pTreeImpostor = hasImpostors ? mk(wgslTreeImpostor(treeAtlas), [{ arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }]) : null;
   const pBg = device.createRenderPipeline({
     layout,
@@ -931,11 +879,6 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     return b;
   };
   const propVB = wbuf(PROPS.data, GPUBufferUsage.VERTEX);
-  const airMeshVB = wbuf(AIR_MESH.data, GPUBufferUsage.VERTEX);
-  const airBodyVB = device.createBuffer({ size: 64 * 32, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-  const airLightVB = device.createBuffer({ size: 1024 * 32, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-  const airUbo = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const airBg = device.createBindGroup({ layout: tileBGL, entries: [{ binding: 0, resource: { buffer: airUbo } }] });
   const gdata = new Float32Array(32 + LIGHT_VEC4S * 4);
   let msaaTex, depthTex, msaaView, depthView;
   function resize() {
@@ -1087,19 +1030,6 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
         pass.setPipeline(pColored); pass.setBindGroup(1, lm.ubo.bg); pass.setVertexBuffer(0, lm.res.posVB); pass.setVertexBuffer(1, lm.res.colVB); pass.setIndexBuffer(lm.res.ib, 'uint16');
         pass.drawIndexed(lm.res.indexCount); tris += lm.res.indexCount / 3;
       }
-      const air = st.air;
-      if (air && air.bodies.length) {
-        device.queue.writeBuffer(airBodyVB, 0, air.bodies);
-        pass.setPipeline(pAirBody); pass.setBindGroup(1, bgTileBg); pass.setVertexBuffer(0, airMeshVB); pass.setVertexBuffer(1, airBodyVB);
-        const J = AIR_MESH.ranges.jet, H = AIR_MESH.ranges.heli;
-        if (air.jets) pass.draw(J[1], air.jets, J[0], 0);
-        if (air.heli) pass.draw(H[1], air.heli, H[0], air.jets);
-      }
-      if (air && air.lightCount) {
-        device.queue.writeBuffer(airLightVB, 0, air.lights);
-        device.queue.writeBuffer(airUbo, 0, new Float32Array([canvas.width, canvas.height, canvas.height / (2 * Math.tan(25 * Math.PI / 180)), 1, 0, 0, 0, 0]));
-        pass.setPipeline(pAirLight); pass.setBindGroup(1, airBg); pass.setVertexBuffer(0, airLightVB); pass.draw(6, air.lightCount);
-      }
       pass.end();
       if (post) post.run(enc, st, swap); device.queue.submit([enc.finish()]);
       return tris;
@@ -1110,33 +1040,6 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
 // ======================================================================
 // WebGL2 / GLSL ES 3.00 fallback backend
 // ======================================================================
-const GL_AIR_BODY_VS = `#version 300 es
-precision highp float;
-layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=3) in vec3 aCol; layout(location=2) in vec4 aInst; layout(location=4) in vec4 aInfo;
-uniform mat4 uVP; uniform vec4 uCam;
-out vec3 vW; out vec3 vN; out vec3 vCol;
-void main() {
-  float c = cos(aInst.w), sn = sin(aInst.w);
-  vec3 wp = aInst.xyz + vec3(aPos.x * c + aPos.z * sn, aPos.y, -aPos.x * sn + aPos.z * c) * aInfo.y;
-  vW = wp; vN = vec3(aNrm.x * c + aNrm.z * sn, aNrm.y, -aNrm.x * sn + aNrm.z * c); vCol = aCol;
-  gl_Position = uVP * vec4(wp - uCam.xyz, 1.0);
-}`;
-const GL_AIR_LIGHT_VS = `#version 300 es
-precision highp float;
-layout(location=0) in vec4 aA; layout(location=1) in vec4 aB;
-uniform mat4 uVP; uniform vec4 uCam; uniform vec4 uOrigin;
-out vec2 vUv; flat out vec3 vCol; flat out vec3 vW;
-const vec2 Q[6] = vec2[6](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));
-void main() {
-  vec2 q = Q[gl_VertexID];
-  vec3 rel = aA.xyz - uCam.xyz; float d = length(rel);
-  vec4 c = uVP * vec4(rel * (1.0 - min(30.0, d * 0.5) / max(d, 0.001)), 1.0);
-  float ext = 4.0 * max(aB.w, aA.w * uOrigin.z / max(d, 1.0));
-  c.xy += q * vec2(2.0 * ext / uOrigin.x, 2.0 * ext / uOrigin.y) * c.w;
-  c.z = min(c.z, c.w * 0.999999);
-  gl_Position = c; vUv = q * 4.0; vW = aA.xyz;
-  vCol = aB.xyz * uOrigin.w * mix(1.0, 0.4, smoothstep(2000.0, 25000.0, d));
-}`;
 const GLS_PRE = `#version 300 es
 precision highp float;
 precision highp int;
@@ -1442,22 +1345,6 @@ void main() {
   if ((fl & 12u) == 0u) rad += alb * ${FLOOD('uOrigin')} * exp(-max(wp.y - (uOrigin.y - uMisc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
-const GL_AIR_BODY_FS = GLS_PRE + `
-in vec3 vW; in vec3 vN; in vec3 vCol; out vec4 oC;
-void main() {
-  vec3 n = faceCamRel(normalize(vN), vW - uCam.xyz);
-  vec3 R = reflect(normalize(vW - uCam.xyz), n);
-  oC = finish(shade(vCol, n) + SUN_COL * 0.08 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), vW, gl_FragCoord.xy);
-}`;
-const GL_AIR_LIGHT_FS = GLS_PRE + `
-in vec2 vUv; flat in vec3 vCol; flat in vec3 vW; out vec4 oC;
-void main() {
-  float r2 = dot(vUv, vUv);
-  if (r2 > 16.0) discard;
-  float I = max(max(vCol.r, vCol.g), max(vCol.b, 1e-4));
-  float k = I * exp(-r2 * 3.0) + 0.12 * sqrt(I) * exp(-sqrt(r2) * 1.8);
-  oC = vec4(toneMap(vCol / I * k * exp(-airDepth(vW))), 0.0);
-}`;
 const GL_BW_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec3 aPos;
@@ -1568,7 +1455,6 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
   }
   const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTRN = prog(GL_PROP_VS(true, true), GL_PROP_FS(true)), PTRF = prog(GL_PROP_VS(true, false), GL_PROP_FS(true, false)), PP = prog(GL_PROP_VS(false), GL_PROP_FS(false)), PBG = prog(GL_BG_VS, GL_BG_FS), PBW = prog(GL_BW_VS, GL_BW_FS), PBT = prog(GL_BT_VS, GL_BT_FS), PLM = prog(GL_LM_VS, GL_LM_FS);
   const PTI = treeAtlas ? prog(glTreeImpostorVS(treeAtlas), glTreeImpostorFS(treeAtlas)) : null;
-  const PAB = prog(GL_AIR_BODY_VS, GL_AIR_BODY_FS), PAL = prog(GL_AIR_LIGHT_VS, GL_AIR_LIGHT_FS);
   function texArray(arr, size, layers, levels) {
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
@@ -1635,7 +1521,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  for (const program of [PB, PC, PT, PTRN, PTRF, PP, PBW, PBT, PLM, PAB, PAL, ...(PTI ? [PTI] : [])]) {
+  for (const program of [PB, PC, PT, PTRN, PTRF, PP, PBW, PBT, PLM, ...(PTI ? [PTI] : [])]) {
     gl.useProgram(program.p);
     gl.uniform1i(program.u.uBoundary, 3);
     gl.uniform4fv(program.u.uFog2, area.transform);
@@ -1644,20 +1530,6 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
   const bgVao = gl.createVertexArray();
   const propBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, propBuf); gl.bufferData(gl.ARRAY_BUFFER, PROPS.data, gl.STATIC_DRAW);
   const buf = (target, data) => { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; };
-  // aircraft: the shared mesh with a per-frame instance buffer, and the light quads
-  const airBodyBuf = gl.createBuffer(), airLightBuf = gl.createBuffer();
-  const airBodyVao = gl.createVertexArray(); gl.bindVertexArray(airBodyVao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, buf(gl.ARRAY_BUFFER, AIR_MESH.data));
-  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, AIR_MESH.stride, 0);
-  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, AIR_MESH.stride, 12);
-  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 3, gl.FLOAT, false, AIR_MESH.stride, 24);
-  gl.bindBuffer(gl.ARRAY_BUFFER, airBodyBuf); gl.bufferData(gl.ARRAY_BUFFER, 64 * 32, gl.DYNAMIC_DRAW);
-  gl.enableVertexAttribArray(2); gl.vertexAttribDivisor(2, 1); gl.enableVertexAttribArray(4); gl.vertexAttribDivisor(4, 1);
-  const airLightVao = gl.createVertexArray(); gl.bindVertexArray(airLightVao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, airLightBuf); gl.bufferData(gl.ARRAY_BUFFER, 1024 * 32, gl.DYNAMIC_DRAW);
-  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribDivisor(0, 1);
-  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16); gl.vertexAttribDivisor(1, 1);
-  gl.bindVertexArray(null);
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(1600000 / Math.max(1, canvas.clientWidth * canvas.clientHeight)));
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
@@ -1879,24 +1751,6 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
         const e = lm.e, r = lm.res;
         setGlobals(PC, vp, eye, now); gl.uniform4f(PC.u.uOrigin, e.originX - MARGIN, e.originZ - MARGIN, e.qRange, 1);
         gl.bindVertexArray(r.vao); gl.drawElements(gl.TRIANGLES, r.indexCount, gl.UNSIGNED_SHORT, 0); tris += r.indexCount / 3;
-      }
-      const air = st.air;
-      if (air && air.bodies.length) {
-        setGlobals(PAB, vp, eye, now);
-        gl.bindVertexArray(airBodyVao); gl.bindBuffer(gl.ARRAY_BUFFER, airBodyBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, air.bodies);
-        // no base instance in WebGL2: point the instance attributes at each kind's run
-        for (const [range, first, count] of [[AIR_MESH.ranges.jet, 0, air.jets], [AIR_MESH.ranges.heli, air.jets, air.heli]]) {
-          if (!count) continue;
-          gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, first * 32); gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 32, first * 32 + 16);
-          gl.drawArraysInstanced(gl.TRIANGLES, range[0], range[1], count);
-        }
-      }
-      if (air && air.lightCount) {
-        setGlobals(PAL, vp, eye, now); gl.uniform4f(PAL.u.uOrigin, canvas.width, canvas.height, canvas.height / (2 * Math.tan(25 * Math.PI / 180)), 1);
-        gl.bindVertexArray(airLightVao); gl.bindBuffer(gl.ARRAY_BUFFER, airLightBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, air.lights);
-        gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE); gl.depthMask(false);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, air.lightCount);
-        gl.depthMask(true); gl.disable(gl.BLEND);
       }
       gl.bindVertexArray(null);
       if (post) post.run(st);

@@ -9,7 +9,6 @@ import { openLandmarks, landmarkStreamer } from './landmarks.js';
 import { loadLeafAtlas, loadTreeAtlas } from './treeatlas.js';
 import { MAP_URLS } from './mapfiles.js';
 import { mountClock } from './timeofday.js';
-import { aircraftFrame } from './aircraft.js';
 
 const $ = id => document.getElementById(id);
 const stage = $('stage');
@@ -250,9 +249,7 @@ function sweep(s) {
       }
     }
     const landmarks = s.landmarks.map(l => ({ e: l.e, res: resources.get(l.resId), ubo: resources.get(l.uboId) }));
-    const air = aircraftFrame(now * 0.001, eye, clock.light, vp);
-    airOnScreen = air.onScreen;
-    return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo, light: clock.light, air });
+    return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo, light: clock.light });
   }
 
   // ---------------- input ----------------
@@ -538,7 +535,7 @@ function sweep(s) {
   }
   let firstFrame = true;
 
-  let lastFrame = performance.now(), lastSched = -Infinity, settleTimer, evictionTimer, airOnScreen = 0, airTimer = null;
+  let lastFrame = performance.now(), lastSched = -Infinity, settleTimer, evictionTimer;
   let lastCamera = null, lastLayers = null, lastViewport = null;
   function schedule() {
     lastSched = performance.now();
@@ -575,8 +572,6 @@ function sweep(s) {
     if (firstFrame) { firstFrame = false; msgEl.textContent = ''; }
     updateUi();
     if (clock.playing) invalidate();
-    // aircraft in sight keep flying while the view is still: a quieter redraw, about 15 times a second
-    else if (airOnScreen && !airTimer) airTimer = setTimeout(() => { airTimer = null; invalidate(); }, 66);
   }
   basemapTask.then(result => { if (!result) return; basemap = result.map; basemapUbo = result.ubo; skyline = result.sky; invalidate(); });
   updateViewport();
