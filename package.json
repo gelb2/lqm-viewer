@@ -2,14 +2,16 @@
   "name": "lqm-viewer",
   "private": true,
   "type": "module",
-  "description": "LQM v1 — baked 3D mesh tile pack + scale-index partial-loading WebGPU/WGSL viewer",
+  "description": "LQM v1 — baked 3D mesh tile pack + immutable state machine (Solid) + WebGPU/WGSL viewer",
   "scripts": {
     "pack": "python make_lqm.py",
     "start": "node server.mjs",
+    "test:state": "node verify-state.mjs",
     "test:scale": "node verify-scale.mjs",
     "test:ui": "node verify-ui.mjs"
   },
   "dependencies": {
-    "playwright-core": "^1.66.0"
+    "playwright-core": "^1.66.0",
+    "solid-js": "^1.9.21"
   }
 }

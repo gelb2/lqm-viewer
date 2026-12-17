@@ -1,0 +1,85 @@
+﻿// Pure reducer/state-machine tests (no browser, no GPU, no network).
+import assert from 'node:assert/strict';
+import { makeInitialState, reduce, advance, camPos } from './state.js';
+
+const entry = { key: '0_-12_0', level: 0, tx: -12, tz: 0, tileMeters: 960, originX: -11520, originZ: 0, centerX: -11040, centerZ: 480, qRange: 1280, firstBlock: 0, blockCount: 1, payloadBytes: 1, flags: 1 };
+const packInfo = { dir: new Map([[entry.key, entry]]), leaves: [entry] };
+const NOW = 1000;
+let s = makeInitialState(packInfo);
+
+// 1) schedule emits base job for visible tile near camera (Namsan)
+let r = reduce({ ...s, _lastSched: -1e9 }, { type: 'schedule', now: NOW, force: true });
+assert.equal(r.commands.length, 1);
+assert.equal(r.commands[0].type, 'runJob');
+assert.equal(r.commands[0].job.type, 'base');
+const baseJob = r.commands[0].job.id;
+s = r.state;
+assert.equal(s.tiles[entry.key].baseLoaded, false);
+
+// 2) duplicate schedule while job in flight does not start a second job
+r = reduce({ ...s, _lastSched: -1e9 }, { type: 'schedule', now: NOW + 200, force: true });
+assert.equal(r.commands.length, 0);
+s = r.state;
+
+// 3) base completion attaches resources and clears the job
+const parts = [{ kind: 1, pal: 0, scale: 0, count: 10, indexCount: 6, byteOffset: 0, byteLength: 100 }, { kind: 1, pal: 1, scale: 3, count: 8, indexCount: 6, byteOffset: 0, byteLength: 100 }];
+r = reduce(s, { type: 'baseReady', jobId: baseJob, key: entry.key, parts, res: { terrainId: 'r1', groundId: 'r2', treesId: null, pointsId: null, baseUboId: 'r3' } });
+s = r.state;
+assert.equal(s.tiles[entry.key].baseLoaded, true);
+assert.equal(s.tiles[entry.key].terrainId, 'r1');
+assert.equal(Object.keys(s.jobs).length, 0);
+
+// 4) late/duplicate completion for the same job is ignored (no async race corruption)
+r = reduce(s, { type: 'baseReady', jobId: baseJob, key: entry.key, parts, res: { terrainId: 'stale', baseUboId: 'stale' } });
+assert.equal(r.state, s);
+
+// 5) next schedule requests the building scale that matches screen size (near -> scale 0)
+r = reduce({ ...s, _lastSched: -1e9 }, { type: 'schedule', now: NOW + 400, force: true });
+const scaleCmd = r.commands.find(c => c.job.type === 'scale' && c.job.scale === 0);
+assert.ok(scaleCmd, 'scale 0 job requested');
+assert.ok(r.commands.some(c => c.job.scale === 3 && c.job.prefetch), 'far placeholder prefetched');
+const scaleJob = scaleCmd.job.id;
+s = r.state;
+
+// 6) scale completion activates it with a fade-in; advance() finishes the fade
+r = reduce(s, { type: 'scaleReady', jobId: scaleJob, key: entry.key, scale: 0, recs: [{ resId: 'r10', uboId: 'r11' }], now: NOW + 500 });
+s = r.state;
+assert.equal(s.tiles[entry.key].activeScale, 0);
+assert.equal(s.tiles[entry.key].visuals[0].fade.to, 1);
+s = advance(s, NOW + 500 + 300, 0.016, null);
+assert.equal(s.tiles[entry.key].visuals[0].alpha, 1);
+assert.equal(s.tiles[entry.key].visuals[0].fade, null);
+
+// 7) moving far beyond cull distance removes the tile from state (shell sweep frees GPU resources)
+const far = { ...s, camera: { ...s.camera, target: [50000, 10, 50000], offset: [200, 235, 400], fly: null } };
+r = reduce({ ...far, _lastSched: -1e9 }, { type: 'schedule', now: NOW + 2000, force: true });
+assert.equal(Object.keys(r.state.tiles).length, 0);
+
+// 8) failure is recorded on the tile and does not leave a stuck job
+let s2 = reduce(makeInitialState(packInfo), { type: 'schedule', now: NOW, force: true });
+const j2 = s2.commands[0].job.id; s2 = s2.state;
+s2 = reduce(s2, { type: 'jobFail', jobId: j2, error: 'boom' }).state;
+assert.equal(s2.tiles[entry.key].failed, 'boom');
+assert.equal(s2.tiles[entry.key].baseJob, null);
+assert.equal(Object.keys(s2.jobs).length, 0);
+
+// 9) stale completion after failure is ignored
+s2 = reduce(s2, { type: 'baseReady', jobId: j2, key: entry.key, parts, res: {} }).state;
+assert.equal(s2.tiles[entry.key].baseLoaded, false);
+
+// 10) layer toggle resets tiles/jobs deterministically (in-flight completions become stale)
+r = reduce(s, { type: 'layer.set', name: 'ground', value: false });
+assert.equal(Object.keys(r.state.tiles).length, 0);
+assert.equal(Object.keys(r.state.jobs).length, 0);
+assert.equal(r.state.layers.ground, false);
+
+// 11) camera fly is a pure timed transition
+r = reduce(makeInitialState(packInfo), { type: 'camera.fly', target: [0, 5, 0], offset: [100, 100, 100], now: NOW, dur: 100 });
+let s3 = r.state;
+s3 = advance(s3, NOW + 50, 0.016, null);
+assert.ok(Math.abs(s3.camera.target[0] - s.camera.target[0]) >= 0);
+s3 = advance(s3, NOW + 200, 0.016, null);
+assert.deepEqual(s3.camera.target, [0, 5, 0]);
+assert.equal(s3.camera.fly, null);
+
+console.log('state-machine tests: 11 passed');

@@ -1,5 +1,8 @@
 import { chromium } from './node_modules/playwright-core/index.mjs';
-const browser = await chromium.launch({ executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, args: ['--enable-unsafe-webgpu', '--enable-features=Vulkan,WebGPU', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--use-webgpu-adapter=swiftshader', '--ignore-gpu-blocklist', '--disable-gpu-sandbox'] });
+const GPU_ARGS = process.env.FORCE_WEBGL
+  ? ['--disable-features=WebGPU,Vulkan,WebGPUService', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
+  : ['--enable-unsafe-webgpu', '--enable-features=Vulkan,WebGPU', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--use-webgpu-adapter=swiftshader', '--ignore-gpu-blocklist', '--disable-gpu-sandbox'];
+const browser = await chromium.launch({ executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, args: GPU_ARGS });
 const page = await browser.newPage({ viewport: { width: 1500, height: 900 } });
 const errors = [];
 page.on('pageerror', e => errors.push('pageerror: ' + e.message));
@@ -7,8 +10,8 @@ page.on('console', m => { if (m.type() === 'error') errors.push('console: ' + m.
 await page.goto('http://127.0.0.1:43970/', { waitUntil: 'load' });
 await page.waitForTimeout(5000);
 const cam = () => page.evaluate(() => {
-  const v = window.__v, o = v.cam.offset, r = v.camDist();
-  return { dist: Math.round(r), ty: Math.round(o[1] / r * 100) / 100, tx: Math.round(v.cam.target[0]), tz: Math.round(v.cam.target[2]),
+  const v = window.__v, c = v.state.camera, o = c.offset, r = v.camDist();
+  return { dist: Math.round(r), ty: Math.round(o[1] / r * 100) / 100, tx: Math.round(c.target[0]), tz: Math.round(c.target[2]),
     deg: document.getElementById('compassTxt').textContent, sb: document.getElementById('sb-label').textContent, tilt: document.getElementById('c-tilt').textContent };
 });
 console.log('initial', JSON.stringify(await cam()));
@@ -34,6 +37,6 @@ await page.click('#compass'); await page.waitForTimeout(700); console.log('compa
 await page.click('#c-home'); await page.waitForTimeout(1000); console.log('home', JSON.stringify(await cam()));
 await page.mouse.move(cx - 50, cy + 60); await page.waitForTimeout(200);
 console.log('coord:', await page.textContent('#coord'));
-await page.screenshot({ path: 'C:/workspace/lqm-viewer/wgpu-ui.png' });
+await page.screenshot({ path: 'C:/workspace/lqm-viewer/solid-ui.png' });
 console.log('errors', errors.slice(0, 5));
 await browser.close();
