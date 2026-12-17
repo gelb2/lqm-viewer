@@ -458,25 +458,129 @@ def building_mesh_near(items, terrain):
 PARTY_STATS = [0, 0]
 GROUND_STATS = []
 
-def build_grounds(d, terrain):
+# The same surveyed outline can have a different local elevation in each tile.
+DECK_HEIGHTS = {}
+
+def tile_decks(data):
+    decks = list(data["mobility"].get("bridges", []))
+    decks.extend(b for b in data.get("edge", {}).get("bridges", [])
+                 if b.get("role") == "official_deck_outline")
+    return decks
+
+def approach_edges(decks):
+    ends = []
+    for deck in decks:
+        if deck.get("role") != "official_deck_outline" or deck.get("widthM", 0) < 8:
+            continue
+        ring = clean_ring(deck["ring"])
+        if len(ring) < 3:
+            continue
+        center, axis, low, high = bridge_axis(ring)
+        for a, b in zip(ring, ring[1:] + ring[:1]):
+            dx, dz = b[0] - a[0], b[1] - a[1]
+            length = math.hypot(dx, dz)
+            if length < 1 or abs(dx * axis[0] + dz * axis[1]) >= .6 * length:
+                continue
+            # The source cuts outlines at the padded tile boundary.
+            if any(abs(a[k]) >= 639.99 and a[k] == b[k] for k in (0, 1)):
+                continue
+            along = ((np.asarray(a) + b) * .5 - center) @ axis
+            if min(along - low, high - along) > deck["widthM"]:
+                continue
+            ends.append((a, b, deck["deckY"]))
+    return ends
+
+def grade_road(flat, tris, terrain, offset, ends):
+    # Refine long triangles locally so the ramp follows the road footprint.
+    pts = list(flat)
+    pending = tris.reshape(-1, 3).tolist()
+    faces = []
+    mids = {}
+    boxes = [(min(a[0], b[0])-24, min(a[1], b[1])-24,
+              max(a[0], b[0])+24, max(a[1], b[1])+24) for a,b,_ in ends]
+    while pending:
+        face = pending.pop()
+        xs, zs = zip(*(pts[i] for i in face))
+        if any(max(xs) >= l and min(xs) <= r and max(zs) >= t and min(zs) <= bottom
+               for l,t,r,bottom in boxes):
+            lengths = [math.dist(pts[face[i]], pts[face[i-1]]) for i in range(3)]
+            if max(lengths) > 3:
+                i = lengths.index(max(lengths))
+                a,b,c = face[i-1], face[i], face[i-2]
+                key = min(a,b), max(a,b)
+                if key not in mids:
+                    mids[key] = len(pts)
+                    pts.append(tuple((u+v)*.5 for u,v in zip(pts[a],pts[b])))
+                m = mids[key]
+                pending.extend(((a,m,c), (m,b,c)))
+                continue
+        faces.append(face)
+    pts = np.asarray(pts)
+    heights = terrain.at(*pts.T) + offset
+    nearest = np.full(len(pts), 24.)
+    for a,b,y in ends:
+        delta = np.subtract(b,a)
+        relative = pts - a
+        fraction = np.clip((relative @ delta) / (delta @ delta), 0, 1)
+        dist = np.linalg.norm(relative - fraction[:,None]*delta, axis=1)
+        use = dist < nearest
+        nearest[use] = dist[use]
+        t = np.clip((dist[use]-2.)/22., 0, 1)
+        target = y + max(0., offset-.85)
+        heights[use] = target + (terrain.at(*pts[use].T) + offset - target)*t*t*(3-2*t)
+    return pts, np.asarray(faces, dtype=np.int32), heights
+
+def build_grounds(d, terrain, tx, tz):
     cm = ColoredMesh()
-    def poly(items, off, col, mat):
+    decks = tile_decks(d)
+    for deck in decks:
+        if deck.get("sourceId") in DECK_HEIGHTS:
+            deck["deckY"] = DECK_HEIGHTS[deck["sourceId"]]
+    ends = approach_edges(decks)
+    def poly(items, off, col, mat, grade=False):
         for it in items:
             r = it.get("ring")
             if r:
                 rings = [clean_ring(r)] + [clean_ring(h) for h in (it.get("holes") or []) if h and len(h) >= 4]
-                cm.poly(rings, off, terrain, col, mat)
+                nearby = []
+                if grade and ends and it.get("role") not in ("cycleway", "footway", "steps", "path", "pedestrian") and rings[0]:
+                    xs,zs = zip(*rings[0])
+                    nearby = [(a,b,y) for a,b,y in ends
+                              if min(xs)-24 <= max(a[0],b[0]) and max(xs)+24 >= min(a[0],b[0])
+                              and min(zs)-24 <= max(a[1],b[1]) and max(zs)+24 >= min(a[1],b[1])]
+                cm.poly(rings, off, terrain, col, mat, nearby)
     surf = d.get("surface") or {}
     poly(surf.get("green") or [], 0.35, (0.30, 0.41, 0.22), 1)        # grass / park
     bodies = build_water(cm, surf.get("water") or [], terrain)
     mob = d.get("mobility") or {}
-    for k in ("roads", "bikePaths"): poly(mob.get(k) or [], 0.62, (0.36, 0.37, 0.38), 3)   # asphalt
-    build_bridges(cm, mob.get("bridges") or [], terrain, bodies)
+    for k in ("roads", "bikePaths"): poly(mob.get(k) or [], 0.62, (0.36, 0.37, 0.38), 3, k == "roads")   # asphalt
+    build_bridges(cm, decks, terrain, bodies)
     st = d.get("street") or {}
-    poly(st.get("roadSurfaces") or [], 0.85, (0.56, 0.54, 0.50), 4)   # paved area
-    poly(st.get("crosswalks") or [], 1.05, (0.86, 0.86, 0.84), 5)     # paint
-    poly(st.get("humps") or [], 1.20, (0.88, 0.66, 0.22), 5)
+    poly(st.get("roadSurfaces") or [], 0.85, (0.56, 0.54, 0.50), 4, True)   # paved area
+    poly(st.get("crosswalks") or [], 1.05, (0.86, 0.86, 0.84), 5, True)     # paint
+    poly(st.get("humps") or [], 1.20, (0.88, 0.66, 0.22), 5, True)
     poly(st.get("parkingLots") or [], 0.85, (0.44, 0.45, 0.46), 4)
+    # sensitive zones: terrain-draped forest floor (small cells so hills do not poke through; buildings were filtered out)
+    forest_col = rgb('#3a5230')
+    for ring in tile_sensitive_rings(tx, tz):
+        xs_ = [q[0] for q in ring]; zs_ = [q[1] for q in ring]
+        step = 16.0
+        x0 = max(-TILE_HALF, math.floor(min(xs_) / step) * step); x1 = min(TILE_HALF, math.ceil(max(xs_) / step) * step)
+        z0 = max(-TILE_HALF, math.floor(min(zs_) / step) * step); z1 = min(TILE_HALF, math.ceil(max(zs_) / step) * step)
+        base = cm.n; fvx = []; fvy = []; fvz = []; ftris = []
+        for gz in np.arange(z0, z1, step):
+            for gx in np.arange(x0, x1, step):
+                if not _ring_contains(ring, gx + step * 0.5, gz + step * 0.5): continue
+                o = len(fvx)
+                for (px, pz) in ((gx, gz), (gx + step, gz), (gx + step, gz + step), (gx, gz + step)):
+                    px = min(TILE_HALF, max(-TILE_HALF, float(px))); pz = min(TILE_HALF, max(-TILE_HALF, float(pz)))
+                    fvx.append(px); fvz.append(pz); fvy.append(float(terrain.at(px, pz)) + 0.50)
+                if fvx[o] == fvx[o + 1] or fvz[o] == fvz[o + 3]: continue
+                ftris += [base + o, base + o + 1, base + o + 2, base + o, base + o + 2, base + o + 3]
+        if fvx:
+            cm.x += fvx; cm.y += fvy; cm.z += fvz
+            cm.c.extend(list(forest_col) * len(fvx)); cm.m.extend([1] * len(fvx))
+            cm.idx.extend(ftris); cm.n += len(fvx)
     if cm.n == 0: return []
     GROUND_STATS.append(cm.n)
     # chunk if > 65535 verts (rare)
@@ -622,8 +726,11 @@ def find_arch_sites(dirs):
         p = os.path.join(SRC, td); layers = {}
         for f in os.listdir(p):
             k = f.split("-")[0]
-            if k in ("mobility", "surface") and f.endswith(".json.gz"): layers[k] = json.load(gzip.open(os.path.join(p, f)))["data"]
-        for b in (layers.get("mobility") or {}).get("bridges") or []:
+            if k in ("mobility", "surface", "edge") and f.endswith(".json.gz"): layers[k] = json.load(gzip.open(os.path.join(p, f)))["data"]
+        for b in tile_decks(layers):
+            if b.get("sourceId") and b.get("role") == "official_deck_outline":
+                key = b["sourceId"]
+                DECK_HEIGHTS[key] = max(DECK_HEIGHTS.get(key, b["deckY"]), b["deckY"])
             if b.get("name") in pieces and b.get("ring"): pieces[b["name"]].append([(x + ox, z + oz) for x, z in clean_ring(b["ring"])])
         for w in (layers.get("surface") or {}).get("water") or []:
             if w.get("ring"):
@@ -857,6 +964,77 @@ TREE_DEFAULT = (0, 0, 7.0)
 POINT_KIND = {("lamps", None): 0, ("stops", None): 1, ("signals", None): 2, ("signals", "traffic_sign"): 3,
               ("signals", "hydrant"): 4, ("signals", "subway_entrance"): 5, ("signals", "bench"): 6, ("signals", "power_box"): 7}
 
+# ---------------------------------------------------------------- sensitive zones (drawn as forest)
+# Domestic map convention: military / security sites are shown as forest with no buildings or street furniture.
+# polygons in sensitive_zones.json are WGS84 rings; the viewer's world mapping is linear around Seoul.
+SENSITIVE_ZONE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sensitive_zones.json")
+def _ring_contains(ring, x, z):
+    hit = False; n = len(ring); j = n - 1
+    for i in range(n):
+        xi, zi = ring[i]; xj, zj = ring[j]
+        if (zi > z) != (zj > z) and x < (xj - xi) * (z - zi) / (zj - zi) + xi: hit = not hit
+        j = i
+    return hit
+def _load_sensitive():
+    try:
+        z = json.load(open(SENSITIVE_ZONE_FILE, encoding="utf-8"))
+    except Exception:
+        return []
+    out = []
+    for ring in z.get("polygons") or []:
+        pts = []
+        for lon, lat in ring:
+            wx = (lon - 127.115856032) / 1.131498262144e-05
+            wz = (37.558879749 - lat) / 9.010523463290e-06
+            pts.append((wx, wz))
+        if len(pts) >= 3: out.append(pts)
+    return out
+SENSITIVE_POLYS = _load_sensitive()
+def sens_contains(wx, wz):
+    for ring in SENSITIVE_POLYS:
+        if _ring_contains(ring, wx, wz): return True
+    return False
+def in_sensitive(tx, tz, pt):
+    if not SENSITIVE_POLYS: return False
+    return sens_contains(tx * 960 + 480 + pt[0], tz * 960 + 480 + pt[1])
+def tile_sensitive_rings(tx, tz):
+    if not SENSITIVE_POLYS: return []
+    out = []
+    for ring in SENSITIVE_POLYS:
+        local = [(p[0] - (tx * 960 + 480), p[1] - (tz * 960 + 480)) for p in ring]
+        clipped, _ = clip_square(local, TILE_HALF - 0.25)
+        if len(clipped) >= 3: out.append(clipped)
+    return out
+def filter_sensitive_items(items, tx, tz):
+    if not SENSITIVE_POLYS or not items: return items
+    out = []
+    for it in items:
+        pts = []
+        p = it.get("point")
+        if p is not None: pts.append(p)
+        for k in ("ring", "path", "points"):
+            v = it.get(k)
+            if v and isinstance(v[0], (list, tuple)): pts.extend(v)
+        drop = False
+        for q in pts:
+            if isinstance(q[0], (int, float)) and in_sensitive(tx, tz, q): drop = True; break
+        if not drop: out.append(it)
+    return out
+def filter_sensitive_layers(d, tx, tz):
+    if not SENSITIVE_POLYS: return d
+    st = d.get("structures")
+    if st is not None and st.get("buildings") is not None:
+        st["buildings"] = filter_sensitive_items(st["buildings"], tx, tz)
+    street = d.get("street")
+    if street:
+        for k in ("parkingLots", "roadSurfaces", "crosswalks", "humps", "lamps", "stops", "signals"):
+            if street.get(k): street[k] = filter_sensitive_items(street[k], tx, tz)
+    mob = d.get("mobility")
+    if mob:
+        for k in ("roads", "bikePaths"):
+            if mob.get(k): mob[k] = filter_sensitive_items(mob[k], tx, tz)
+    return d
+
 def _inside_tile(pt):
     return abs(pt[0]) <= TILE_HALF and abs(pt[1]) <= TILE_HALF
 
@@ -866,7 +1044,7 @@ def _cell(x, z):
     cx = min(3, max(0, int((x + TILE_HALF) // 240.0))); cz = min(3, max(0, int((z + TILE_HALF) // 240.0)))
     return cz * 4 + cx
 
-def build_trees(d, terrain):
+def build_trees(d, terrain, tx, tz):
     rows = []
     for it in (d.get("vegetation") or {}).get("trees", []):
         pt = it.get("point")
@@ -876,19 +1054,38 @@ def build_trees(d, terrain):
         hsh = int(hashlib.md5(str(it.get("id", "")).encode()).hexdigest()[:8], 16)
         h = h * (0.82 + 0.36 * ((hsh & 255) / 255.0))
         rows.append((shape, pt[0], pt[1], float(terrain.at(pt[0], pt[1])), shape * 16 + tint, min(255, int(round(h * 10)))))
+    # planted forest over sensitive zones (same instance layout; deterministic jittered grid)
+    for ring in tile_sensitive_rings(tx, tz):
+        xs_ = [p[0] for p in ring]; zs_ = [p[1] for p in ring]
+        x0 = max(-TILE_HALF, math.floor(min(xs_))); x1 = min(TILE_HALF, math.ceil(max(xs_)))
+        z0 = max(-TILE_HALF, math.floor(min(zs_))); z1 = min(TILE_HALF, math.ceil(max(zs_)))
+        step = 12.0
+        for gz in np.arange(z0, z1 + 0.01, step):
+            for gx in np.arange(x0, x1 + 0.01, step):
+                hsh = hashlib.md5(("forest|%d|%d|%.1f|%.1f" % (tx, tz, gx, gz)).encode()).digest()
+                jx = int.from_bytes(hsh[0:2], "little") / 65535.0 - 0.5
+                jz = int.from_bytes(hsh[2:4], "little") / 65535.0 - 0.5
+                x = float(gx + jx * step * 1.1); z = float(gz + jz * step * 1.1)
+                if abs(x) > TILE_HALF or abs(z) > TILE_HALF: continue
+                if not sens_contains(x + tx * 960 + 480, z + tz * 960 + 480): continue
+                pick = hsh[4] % 10
+                spec = (0, 3, 9.5) if pick < 6 else ((1, 3, 10.5) if pick < 9 else (2, 6, 8.0))
+                shape, tint, h = spec
+                h = h * (0.78 + 0.44 * (hsh[5] / 255.0))
+                rows.append((shape, x, z, float(terrain.at(x, z)), shape * 16 + tint, min(255, int(round(h * 10)))))
     if not rows: return []
     rows.sort(key=lambda r: (r[0], _cell(r[1], r[2])))
     xs, zs, ys = [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]
     data = quant(xs, 480.0).tobytes() + quant(zs, 480.0).tobytes() + qy(ys).tobytes() + np.array([r[4] for r in rows], dtype=np.uint8).tobytes() + np.array([r[5] for r in rows], dtype=np.uint8).tobytes()
     return [(2, 0, len(rows), 0, data)]
 
-def build_points(d, terrain):
+def build_points(d, terrain, tx, tz):
     rows = []
     st = d.get("street") or {}
     for k in ("lamps", "stops", "signals"):
         for it in (st.get(k) or []):
             pt = it.get("point")
-            if not pt or not _inside_tile(pt): continue
+            if not pt or not _inside_tile(pt) or in_sensitive(tx, tz, pt): continue
             kind = POINT_KIND.get((k, it.get("role")))
             if kind is None: continue
             tr = it.get("toRoad")
@@ -962,11 +1159,15 @@ class ColoredMesh:
         self.n += len(rings) * sides
     def cyl(self, cx, cz, r0, r1, h0, h1, col, sides=32, mat=0):
         self.lathe(cx, cz, [(r0, h0), (r1, h1)], sides, col, mat)
-    def poly(self, rings, yoff, terrain, col, mat=0):
+    def poly(self, rings, yoff, terrain, col, mat=0, ends=()):
         flat, tris = triangulate(rings)
         if len(tris) == 0: return
         col = rgb(col) if isinstance(col, str) else tuple(int(round(v * 255.0)) for v in col[:3])
-        pts = np.asarray(flat); ys = terrain.at(pts[:, 0], pts[:, 1]) + yoff
+        if ends:
+            pts, tris, ys = grade_road(flat, tris, terrain, yoff, ends)
+        else:
+            pts = np.asarray(flat)
+            ys = terrain.at(*pts.T) + yoff
         base = self.n
         for i in range(len(pts)):
             self._push((float(pts[i, 0]), float(ys[i]), float(pts[i, 1])), col, mat)
@@ -1230,9 +1431,9 @@ def build_leaf_payload(d, terrain, boxes, tx, tz):
     for (sc, minA, minH) in ((1, 50.0, 12.0), (2, 200.0, 24.0), (3, 700.0, 40.0)):
         kept = [bx for bx in boxes if (bx[1] - bx[0]) * (bx[3] - bx[2]) >= minA or (bx[5] - bx[4]) >= minH]
         parts.extend(box_mesh(kept, 480.0, sc))
-    parts.extend(build_grounds(d, terrain))
-    parts.extend(build_trees(d, terrain))
-    parts.extend(build_points(d, terrain))
+    parts.extend(build_grounds(d, terrain, tx, tz))
+    parts.extend(build_trees(d, terrain, tx, tz))
+    parts.extend(build_points(d, terrain, tx, tz))
     if (tx, tz) == (-12, 0):
         parts.extend(build_namsan_tower(terrain, tx, tz))
     return parts
@@ -1255,6 +1456,7 @@ for ti, td in enumerate(dirs):
         if f.endswith(".json.gz"): layers[f.split("-")[0]] = json.load(gzip.open(os.path.join(p, f)))["data"]
     terrain = Terrain(layers["elevation"])
     tx, tz = [int(x) for x in td.split("_")]
+    layers = filter_sensitive_layers(layers, tx, tz)
     CUR_ORIGIN[0], CUR_ORIGIN[1] = tx * 960 + 480.0, tz * 960 + 480.0
     boxes = building_boxes((layers.get("structures") or {}).get("buildings") or [], terrain, WALL_AVG, ROOF_AVG)
     leaf_terrain[(tx, tz)] = terrain
