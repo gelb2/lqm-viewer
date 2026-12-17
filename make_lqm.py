@@ -837,6 +837,7 @@ BANK_COL = (0.55, 0.53, 0.49)         # stone and concrete revetment
 CONCRETE = (0.62, 0.61, 0.58); CONCRETE_DK = (0.47, 0.46, 0.44); DECK_COL = (0.30, 0.31, 0.32)
 STEEL_GREY = (0.40, 0.42, 0.44); LAMP_GREY = (0.62, 0.63, 0.64); ARCH_RED = (0.62, 0.10, 0.08); LANE_W = (0.84, 0.84, 0.80); LANE_Y = (0.86, 0.66, 0.16)
 M_GRASS, M_WATER, M_ASPHALT, M_PAVED, M_PAINT, M_CONCRETE, M_STEEL = 1, 2, 3, 4, 5, 6, 7
+M_LAMP, M_BRIDGE = 9, 10                   # bridge lamp head (glows at night), bridge deck (lamp-lit asphalt)
 
 def clip_square(ring, h=TILE_HALF):
     """Sutherland-Hodgman clip of a ring to the tile square. Returns the ring and, per edge, whether it lies on the cut."""
@@ -1223,7 +1224,7 @@ def build_bridges(cm, items, terrain, bodies):
         if len(cr) >= 3:
             # deck and soffit in slabs across the axis, so each vertex can take the profile's height
             for slab in deck_slabs(cr, c, ax, smin, smax):
-                cm.surface([slab], Y, DECK_COL if road else (0.50, 0.49, 0.46), M_ASPHALT if road else M_PAVED)
+                cm.surface([slab], Y, DECK_COL if road else (0.50, 0.49, 0.46), M_BRIDGE if road else M_PAVED)
                 cm.surface([slab], lambda x, z: Y(x, z) - thick, CONCRETE_DK, M_CONCRETE)
             m = len(cr)
             for k in range(m):
@@ -1247,7 +1248,7 @@ def build_bridges(cm, items, terrain, bodies):
                     else:
                         cm.beam((x0, y0 + 1.1, z0), (x1, y1 + 1.1, z1), 0.04, STEEL_GREY, 4, M_STEEL)
                 if road and side and big and L > 25.0:
-                    nl = int(L // 32.0)
+                    nl = int(L // 24.0)     # one pole pair per street-glow cell
                     # inward: towards the deck's middle
                     inx, inz = -(zb - za) / L, (xb - xa) / L
                     if not d["path"].contains_point(((xa + xb) / 2 + inx * 2.0, (za + zb) / 2 + inz * 2.0)): inx, inz = -inx, -inz
@@ -1256,7 +1257,7 @@ def build_bridges(cm, items, terrain, bodies):
                         y = Y(lx, lz)
                         cm.beam((lx, y + 0.9, lz), (lx, y + 10.0, lz), 0.12, LAMP_GREY, 4, M_STEEL)
                         cm.beam((lx, y + 10.0, lz), (lx + inx * 2.2, y + 10.4, lz + inz * 2.2), 0.07, LAMP_GREY, 4, M_STEEL)
-                        cm.box(lx + inx * 2.6, lz + inz * 2.6, inx, inz, 0.9, 0.35, y + 10.15, y + 10.45, LAMP_GREY, M_STEEL)
+                        cm.box(lx + inx * 2.6, lz + inz * 2.6, inx, inz, 0.9, 0.35, y + 10.15, y + 10.45, LAMP_GREY, M_LAMP)
         # lane markings, by the original's rule (roads.js markStretch): yellow double line in the middle, dashed white
         # lanes, solid white edges. The records repeat a carriageway under each overlapping outline: a middle that runs
         # along one already painted is skipped.

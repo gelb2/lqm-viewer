@@ -125,6 +125,16 @@ function propDraws(td, eye, draw, vp, impostor = false) {
   PROP_STATS.acc += tris;
   return tris;
 }
+/** The view-projection the shaders use: it takes positions relative to the eye (p - eye), its translation the eye's
+ * own image, worked out in double precision. Projecting world positions (x near -11 km) in f32 left about a millimetre
+ * of rounding in every vertex's depth, and after the perspective divide layers a centimetre apart (a deck on a roof)
+ * traded places as the camera moved. */
+const relVP = new Float32Array(16);
+function relativeVP(vp, eye) {
+  relVP.set(vp);
+  for (let r = 0; r < 4; r++) relVP[12 + r] = vp[r] * eye[0] + vp[4 + r] * eye[1] + vp[8 + r] * eye[2] + vp[12 + r];
+  return relVP;
+}
 /** Issues the draws of the ported landmarks: each chunk in view at the level its distance calls for. The full and
  * middle levels are drawn once they have arrived; until then, and past them, the far level. Returns the triangles. */
 export const LANDMARK_STATS = { tris: 0, chunks: 0 };
@@ -175,7 +185,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   // towards the camera by its own step (seed & 7, 1.2 cm each) makes one of them win every pixel
   let sb = (u32(fac.z * 65535.0 + 0.5) >> 6u) & 7u;
   let pz = p + normalize(G.camPos.xyz - p) * (f32(sb) * 0.012);
-  o.pos = G.viewProj * vec4<f32>(pz, 1.0); o.wpos = p; o.h = q.y * 1024.0; o.fac = fac; o.rel = p - G.camPos.xyz;
+  o.pos = G.viewProj * vec4<f32>(pz - G.camPos.xyz, 1.0); o.wpos = p; o.h = q.y * 1024.0; o.fac = fac; o.rel = p - G.camPos.xyz;
   let oc = u32(q.w * 65535.0 + 0.5);
   o.occ = vec3<f32>(f32(oc & 63u) / 63.0, f32((oc >> 6u) & 31u) / 31.0, f32(oc >> 11u) + 1.0);
   return o;
@@ -239,7 +249,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let nz = f32((nw >> 8u) & 255u) / 127.5 - 1.0;
     nrm = vec3<f32>(nx, sqrt(max(0.0001, 1.0 - nx * nx - nz * nz)), nz);
   }
-  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.col = col; o.rel = p - G.camPos.xyz; o.nrm = nrm;
+  o.pos = G.viewProj * vec4<f32>(p - G.camPos.xyz, 1.0); o.wpos = p; o.col = col; o.rel = p - G.camPos.xyz; o.nrm = nrm;
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
@@ -263,6 +273,14 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   } else if (mat > 5.5 && mat < 6.5) {
     // concrete: weathering in vertical runs, slightly darker low down
     alb = alb * (0.84 + 0.24 * vnoise(i.wpos.xz * 0.9 + vec2<f32>(0.0, i.wpos.y * 0.15))) * (0.9 + 0.1 * vnoise(i.wpos.xz * 0.05));
+  } else if (mat > 9.5 && mat < 10.5) {
+    // bridge deck: asphalt under rows of sodium lamps, lit more strongly than the 24 m street-glow patches
+    alb = alb * (0.86 + 0.24 * vnoise(i.wpos.xz * 1.8)) * (0.94 + 0.12 * vnoise(i.wpos.xz * 0.07));
+    return finish(shade(alb, n) + alb * ${STREET('i.wpos')} * 3.4 * (0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0)), i.wpos, i.pos.xy);
+  } else if (mat > 8.5 && mat < 9.5) {
+    // bridge lamp head: grey metal in daylight, sodium-warm lamp after the street lights come on
+    let on = lampOn(STREET_ON, hash21(floor(i.wpos.xz / 24.0)));
+    return finish(shade(alb, n) + vec3<f32>(1.0, 0.72, 0.42) * 6.5 * on, i.wpos, i.pos.xy);
   } else if (mat > 6.5 && mat < 7.5) {
     let R = reflect(normalize(i.rel), n);
     return finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
@@ -275,8 +293,9 @@ const WGSL_LANDMARK = WGSL_GLOBAL + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec4<f32>, @location(3) rel: vec3<f32> };
 @vertex fn vs(@location(0) q: vec4<f32>, @location(1) n: vec4<f32>, @location(2) col: vec4<f32>) -> VSOut {
   var o: VSOut;
-  let p = T.origin.xyz + q.xyz * T.misc.xyz;
-  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.nrm = n.xyz; o.col = col; o.rel = p - G.camPos.xyz;
+  let rel = (T.origin.xyz - G.camPos.xyz) + q.xyz * T.misc.xyz;
+  let p = G.camPos.xyz + rel;
+  o.pos = G.viewProj * vec4<f32>(rel, 1.0); o.wpos = p; o.nrm = n.xyz; o.col = col; o.rel = rel;
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
@@ -336,7 +355,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
 @vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>) -> VSOut {
   var o: VSOut;
   let wp = vec3<f32>(p.x + T.misc.x, p.y, p.z + T.misc.y);
-  o.pos = G.viewProj * vec4<f32>(wp, 1.0); o.wpos = wp; o.nrm = nrm; o.h = p.y;
+  o.pos = G.viewProj * vec4<f32>(wp - G.camPos.xyz, 1.0); o.wpos = wp; o.nrm = nrm; o.h = p.y;
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
@@ -387,7 +406,7 @@ const WGSL_BASEMAP = WGSL_GLOBAL + `
 struct VO { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) cov: vec3<f32>, @location(3) h: f32 };
 @vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) cov: vec4<f32>) -> VO {
   var o: VO;
-  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.nrm = nrm; o.cov = cov.xyz; o.h = p.y;
+  o.pos = G.viewProj * vec4<f32>(p - G.camPos.xyz, 1.0); o.wpos = p; o.nrm = nrm; o.cov = cov.xyz; o.h = p.y;
   return o;
 }
 @fragment fn fs(i: VO) -> @location(0) vec4<f32> {
@@ -439,7 +458,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let wp = inst.xyz + vec3<f32>(p.x * c + p.z * sn, p.y, -p.x * sn + p.z * c) * s;
   let d = ${treeDistance('inst','G.camPos')};
   let keep = ${near ? 'd <= ' + fl(TREE_NEAR + TREE_FADE) : 'd > ' + fl(TREE_NEAR - TREE_FADE)};
-  o.pos = select(vec4<f32>(2.0, 2.0, 2.0, 1.0), G.viewProj * vec4<f32>(wp, 1.0), keep);
+  o.pos = select(vec4<f32>(2.0, 2.0, 2.0, 1.0), G.viewProj * vec4<f32>(wp - G.camPos.xyz, 1.0), keep);
   o.wpos = wp; o.nrm = vec3<f32>(nrm.x * c + nrm.z * sn, nrm.y, -nrm.x * sn + nrm.z * c); o.col = vc; o.ly = p.y;
   o.info = vec2<f32>(f32((code >> 8u) & 15u) + hash21(inst.xz * 1.7) * 0.9, ${treeOpacity(near)});
   return o;
@@ -498,7 +517,7 @@ struct VSOut {
   let t = smoothstep(${fl(TREE_NEAR - TREE_FADE)}, ${fl(TREE_NEAR + TREE_FADE)}, lod);
   let fade = 1.0 - smoothstep(${fl(TREE_FAR * 0.85)}, ${fl(TREE_FAR)}, dist);
   let keep = lod > ${fl(TREE_NEAR - TREE_FADE)} && shape < ${c.shapes}u;
-  o.pos = select(vec4<f32>(2.0, 2.0, 2.0, 1.0), G.viewProj * vec4<f32>(wp, 1.0), keep);
+  o.pos = select(vec4<f32>(2.0, 2.0, 2.0, 1.0), G.viewProj * vec4<f32>(wp - G.camPos.xyz, 1.0), keep);
   o.wpos = wp;
   o.uv = vec2<f32>((q.x + 1.0) * 0.5, (1.0 - q.y) * 0.5);
   o.tile = vec2<f32>(f32(shape) * ${c.az.toFixed(1)} + f32(col), f32(row));
@@ -532,7 +551,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   var far = array<f32, ${POINT_FAR.length}>(${POINT_FAR.map(fl).join(', ')});
   let fd = far[min(code >> 8u, ${POINT_FAR.length - 1}u)];
   let d = distance(inst.xz, G.camPos.xz);
-  o.pos = G.viewProj * vec4<f32>(wp, 1.0); o.wpos = wp; o.col = vc;
+  o.pos = G.viewProj * vec4<f32>(wp - G.camPos.xyz, 1.0); o.wpos = wp; o.col = vc;
   o.nrm = vec3<f32>(nrm.x * c + nrm.z * sn, nrm.y, -nrm.x * sn + nrm.z * c);
   o.info = vec2<f32>(hash21(inst.xz * 0.71), 1.0 - smoothstep(fd * 0.85, fd, d));
   return o;
@@ -587,7 +606,7 @@ const WGSL_BASEWATER = WGSL_GLOBAL + WGSL_WATER + `
 struct VW { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) rel: vec3<f32> };
 @vertex fn vs(@location(0) p: vec3<f32>) -> VW {
   var o: VW;
-  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.rel = p - G.camPos.xyz;
+  o.pos = G.viewProj * vec4<f32>(p - G.camPos.xyz, 1.0); o.wpos = p; o.rel = p - G.camPos.xyz;
   return o;
 }
 @fragment fn fs(i: VW) -> @location(0) vec4<f32> {
@@ -829,7 +848,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     render(st) {
       const { eye, target, vp, now, tiles, landmarks, basemap, basemapUbo } = st;
       const light = st.light ?? DEFAULT_LIGHT, clear = clearOf(light);
-      gdata.set(vp, 0); gdata.set([eye[0], eye[1], eye[2], 1], 16); gdata.set([-0.52, 0.78, 0.34, now * 0.001], 20);
+      gdata.set(relativeVP(vp, eye), 0); gdata.set([eye[0], eye[1], eye[2], 1], 16); gdata.set([-0.52, 0.78, 0.34, now * 0.001], 20);
       gdata.set([0.043, 0.055, 0.075, 4800], 24); gdata.set(area.transform, 28); packLight(light, gdata.subarray(32));
       device.queue.writeBuffer(gubo, 0, gdata);
       {
@@ -920,7 +939,7 @@ void main() {
   uint oc = uint(floor(aPos.w * 65535.0 + 0.5));
   vOcc = vec3(float(oc & 63u) / 63.0, float((oc >> 6u) & 31u) / 31.0, float(oc >> 11u) + 1.0);
   uint sb = (uint(floor(aFac.z * 65535.0 + 0.5)) >> 6u) & 7u;
-  gl_Position = uVP * vec4(p + normalize(uCam.xyz - p) * (float(sb) * 0.012), 1.0);
+  gl_Position = uVP * vec4(p + normalize(uCam.xyz - p) * (float(sb) * 0.012) - uCam.xyz, 1.0);
 }`;
 const GL_B_FS = GLS_PRE + GLSL_FACADE + `
 uniform highp sampler2DArray uWalls; uniform highp sampler2DArray uRoofs;
@@ -982,7 +1001,7 @@ void main() {
     float nx = float(nw & 255u) / 127.5 - 1.0, nz = float((nw >> 8u) & 255u) / 127.5 - 1.0;
     nrm = vec3(nx, sqrt(max(0.0001, 1.0 - nx * nx - nz * nz)), nz);
   }
-  vW = p; vCol = aCol; vRel = p - uCam.xyz; vNrm = nrm; gl_Position = uVP * vec4(p, 1.0);
+  vW = p; vCol = aCol; vRel = p - uCam.xyz; vNrm = nrm; gl_Position = uVP * vec4(p - uCam.xyz, 1.0);
 }`;
 const GL_C_FS = GLS_PRE + GLSL_WATER + `
 in vec3 vW; in vec4 vCol; in vec3 vRel; in vec3 vNrm; out vec4 oC;
@@ -1000,6 +1019,14 @@ void main() {
     oC = finish(waterRad(alb, vW.xz, vRel, max(fw2.x, fw2.y), uSun.w), vW, gl_FragCoord.xy); return;
   } else if (mat > 2.5 && mat < 4.5) { alb *= (0.86 + 0.24 * vnoise(vW.xz * 1.8)) * (0.94 + 0.12 * vnoise(vW.xz * 0.07)); }
   else if (mat > 5.5 && mat < 6.5) { alb *= (0.84 + 0.24 * vnoise(vW.xz * 0.9 + vec2(0.0, vW.y * 0.15))) * (0.9 + 0.1 * vnoise(vW.xz * 0.05)); }
+  else if (mat > 9.5 && mat < 10.5) {
+    alb *= (0.86 + 0.24 * vnoise(vW.xz * 1.8)) * (0.94 + 0.12 * vnoise(vW.xz * 0.07));
+    oC = finish(shade(alb, n) + alb * ${STREET('vW')} * 3.4 * (0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0)), vW, gl_FragCoord.xy); return;
+  }
+  else if (mat > 8.5 && mat < 9.5) {
+    float on = lampOn(STREET_ON, hash21(floor(vW.xz / 24.0)));
+    oC = finish(shade(alb, n) + vec3(1.0, 0.72, 0.42) * 6.5 * on, vW, gl_FragCoord.xy); return;
+  }
   else if (mat > 6.5 && mat < 7.5) {
     vec3 R = reflect(normalize(vRel), n);
     oC = finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), vW, gl_FragCoord.xy); return;
@@ -1009,9 +1036,9 @@ void main() {
 const GL_T_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm;
-uniform mat4 uVP; uniform vec4 uMisc;
+uniform mat4 uVP; uniform vec4 uMisc; uniform vec4 uCam;
 out vec3 vW; out vec3 vN; out float vH;
-void main() { vec3 wp = vec3(aPos.x + uMisc.x, aPos.y, aPos.z + uMisc.y); vW = wp; vN = aNrm; vH = aPos.y; gl_Position = uVP * vec4(wp, 1.0); }`;
+void main() { vec3 wp = vec3(aPos.x + uMisc.x, aPos.y, aPos.z + uMisc.y); vW = wp; vN = aNrm; vH = aPos.y; gl_Position = uVP * vec4(wp - uCam.xyz, 1.0); }`;
 const GL_T_FS = GLS_PRE + `
 uniform highp sampler2D uPlan, uCover;
 in vec3 vW; in vec3 vN; in float vH; out vec4 oC;
@@ -1074,7 +1101,7 @@ void main() {
   float fd = far[min(code >> 8u, ${POINT_FAR.length - 1}u)];
   vInfo = vec2(hash21(aInst.xz * 0.71), 1.0 - smoothstep(fd * 0.85, fd, d));
   bool keep = true;`}
-  gl_Position = keep ? uVP * vec4(wp, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+  gl_Position = keep ? uVP * vec4(wp - uCam.xyz, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
 }`;
 const GL_PROP_FS = (tree, near = true) => GLS_PRE + `
 uniform highp sampler2D uLeafTexture;
@@ -1136,8 +1163,9 @@ layout(location=0) in vec4 aPos; layout(location=1) in vec4 aNrm; layout(locatio
 uniform mat4 uVP; uniform vec4 uOrigin; uniform vec4 uMisc; uniform vec4 uCam;
 out vec3 vW; out vec3 vN; out vec4 vCol; out vec3 vRel;
 void main() {
-  vec3 p = uOrigin.xyz + aPos.xyz * uMisc.xyz; vW = p; vN = aNrm.xyz; vCol = aCol; vRel = p - uCam.xyz;
-  gl_Position = uVP * vec4(p, 1.0);
+  vec3 rel = (uOrigin.xyz - uCam.xyz) + aPos.xyz * uMisc.xyz, p = uCam.xyz + rel;
+  vW = p; vN = aNrm.xyz; vCol = aCol; vRel = rel;
+  gl_Position = uVP * vec4(rel, 1.0);
 }`;
 const GL_LM_FS = GLS_PRE + `
 in vec3 vW; in vec3 vN; in vec4 vCol; in vec3 vRel; out vec4 oC;
@@ -1185,7 +1213,7 @@ precision highp float;
 layout(location=0) in vec3 aPos;
 uniform mat4 uVP; uniform vec4 uCam;
 out vec3 vW; out vec3 vRel;
-void main() { vW = aPos; vRel = aPos - uCam.xyz; gl_Position = uVP * vec4(aPos, 1.0); }`;
+void main() { vW = aPos; vRel = aPos - uCam.xyz; gl_Position = uVP * vec4(aPos - uCam.xyz, 1.0); }`;
 const GL_BW_FS = GLS_PRE + GLSL_WATER + `
 in vec3 vW; in vec3 vRel; out vec4 oC;
 void main() {
@@ -1196,9 +1224,9 @@ void main() {
 const GL_BT_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec4 aCov;
-uniform mat4 uVP;
+uniform mat4 uVP; uniform vec4 uCam;
 out vec3 vW; out vec3 vN; out vec3 vCov; out float vH;
-void main() { vW = aPos; vN = aNrm; vCov = aCov.xyz; vH = aPos.y; gl_Position = uVP * vec4(aPos, 1.0); }`;
+void main() { vW = aPos; vN = aNrm; vCov = aCov.xyz; vH = aPos.y; gl_Position = uVP * vec4(aPos - uCam.xyz, 1.0); }`;
 const GL_BT_FS = GLS_PRE + `
 in vec3 vW; in vec3 vN; in vec3 vCov; in float vH; out vec4 oC;
 void main() {
@@ -1252,7 +1280,7 @@ void main() {
   float t = smoothstep(${fl(TREE_NEAR - TREE_FADE)}, ${fl(TREE_NEAR + TREE_FADE)}, lod);
   float fade = 1.0 - smoothstep(${fl(TREE_FAR * 0.85)}, ${fl(TREE_FAR)}, dist);
   bool keep = lod > ${fl(TREE_NEAR - TREE_FADE)} && shape < ${c.shapes}u;
-  gl_Position = keep ? uVP * vec4(wp, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+  gl_Position = keep ? uVP * vec4(wp - uCam.xyz, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
   vW = wp; vUv = vec2((q.x + 1.0) * 0.5, (1.0 - q.y) * 0.5);
   vTile = vec2(float(shape) * ${c.az.toFixed(1)} + float(col), float(row));
   vInfo = vec4(float(tint), 0.80 + 0.16 * fract(float(tint) + hash21(aInst.xz * 1.7) * 0.9), t, fade);
@@ -1386,7 +1414,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
   const lightData = new Float32Array(LIGHT_VEC4S * 4);
   function setGlobals(P, vp, eye, now) {
     gl.useProgram(P.p);
-    if (P.u.uVP) gl.uniformMatrix4fv(P.u.uVP, false, vp);
+    if (P.u.uVP) gl.uniformMatrix4fv(P.u.uVP, false, relativeVP(vp, eye));
     if (P.u.uCam) gl.uniform4f(P.u.uCam, eye[0], eye[1], eye[2], 1);
     if (P.u.uSun) gl.uniform4f(P.u.uSun, -0.52, 0.78, 0.34, now * 0.001);
     if (P.u.uFog) gl.uniform4f(P.u.uFog, 0.043, 0.055, 0.075, 4800);
