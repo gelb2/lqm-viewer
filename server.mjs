@@ -1,0 +1,49 @@
+import { createServer } from 'node:http';
+import { createReadStream, statSync } from 'node:fs';
+import { join, normalize, extname, resolve } from 'node:path';
+
+const ROOT = resolve('C:/workspace/lqm-viewer');
+const PORT = 43970;
+const log = [];
+let logSeq = 0;
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.lqm': 'application/octet-stream' };
+
+const server = createServer((req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const pathname = decodeURIComponent(url.pathname);
+  if (pathname === '/log') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ requests: log, totalBytes: log.reduce((a, r) => a + r.bytes, 0) }));
+  }
+  if (pathname === '/log/reset') { log.length = 0; logSeq = 0; res.writeHead(200); return res.end('ok'); }
+  if (pathname === '/favicon.ico') { res.writeHead(204); return res.end(); }
+  const rel = pathname === '/' ? 'index.html' : normalize(pathname).replace(/^([\\/])+/, '');
+  const file = join(ROOT, rel);
+  if (!file.startsWith(ROOT) || !statSync(file, { throwIfNoEntry: false })?.isFile()) { res.writeHead(404); return res.end('not found'); }
+  const size = statSync(file).size;
+  const type = MIME[extname(file)] || 'application/octet-stream';
+  if (pathname.endsWith('.lqm')) {
+    const range = req.headers.range;
+    let start = 0, end = size - 1, status = 200;
+    if (range) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+      if (!m) { res.writeHead(416, { 'Content-Range': `bytes */${size}` }); return res.end(); }
+      start = Number(m[1]); end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+      if (start > end || start >= size) { res.writeHead(416, { 'Content-Range': `bytes */${size}` }); return res.end(); }
+      status = 206;
+    }
+    const len = end - start + 1;
+    const headers = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Content-Length': len, 'Cache-Control': 'no-store' };
+    if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+    res.writeHead(status, headers);
+    if (req.method === 'HEAD') return res.end();
+    log.push({ n: ++logSeq, start, end, bytes: len });
+    if (log.length > 400) log.shift();
+    createReadStream(file, { start, end }).pipe(res);
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': type, 'Content-Length': size, 'Cache-Control': 'no-store' });
+  if (req.method === 'HEAD') return res.end();
+  createReadStream(file).pipe(res);
+});
+server.listen(PORT, '127.0.0.1', () => console.log(`LQM viewer: http://127.0.0.1:${PORT}/`));
