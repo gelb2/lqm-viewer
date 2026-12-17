@@ -1,7 +1,8 @@
 // LQM pack access: HTTP Range block loader, header/dir/table, part decoding (CPU).
 import { v3 } from './math.js';
+import { MAP_BASE } from './treeatlas.js';
 
-export const PACK = '/seoul.lqm';
+export const PACK = MAP_BASE + '/seoul.lqm';
 export const BLK = 65536, YMAX = 1024, TILE = 960, MARGIN = 160;
 
 let statsListener = null;
@@ -194,13 +195,14 @@ export function makeBlockReader(header, table) {
       const b1 = e.firstBlock + Math.floor((p.byteOffset + p.byteLength - 1) / BLK);
       for (let k = b0; k <= b1; k++) if (!blockCache.has(k)) missing.add(k);
     }
-    const need = [...missing].sort((a, b) => a - b);
+    const need = [...missing].sort((a, b) => a - b), runs = [];
     for (let i = 0; i < need.length;) {
       let j = i;
       while (j + 1 < need.length && need[j + 1] === need[j] + 1) j++;
-      await loadBlocks(need[i], need[j]);
+      runs.push([need[i], need[j]]);
       i = j + 1;
     }
+    await Promise.all(runs.map(([a, b]) => loadBlocks(a, b)));
     return parts.map(p => p ? slicePart(e, p) : null);
   }
   return { blockCache, getBlock, loadBlocks, fetchBlocks, fetchPartBytes, fetchParts };

@@ -6,7 +6,7 @@ import { coverage } from './coverage.js';
 import { buildSkyline, skylineVisible } from './skyline.js';
 import { pickBackend } from './backend.js';
 import { openLandmarks, landmarkStreamer } from './landmarks.js';
-import { loadLeafAtlas, loadTreeAtlas } from './treeatlas.js';
+import { loadLeafAtlas, loadTreeAtlas, MAP_BASE } from './treeatlas.js';
 
 const $ = id => document.getElementById(id);
 const stage = $('stage');
@@ -36,7 +36,7 @@ function sweep(s) {
 }
 
 (async function main() {
-  const basemapReady = fetchRaw('/basemap.bin.gz').catch(() => null);
+  const basemapReady = fetchRaw(MAP_BASE + '/basemap.bin.gz').catch(() => null);
   const packInfo = await loadPackInfo();
   const cityReady = loadOverview(packInfo).catch(error => {
     console.warn('Overview unavailable, streaming detail tiles', error);
@@ -116,7 +116,7 @@ function sweep(s) {
       (async () => {
         try {
           // the landmarks ported from LocationQuest replace the pack's own tower model when present
-          const file = await openLandmarks('landmarks.lqb').catch(err => { console.warn('landmarks.lqb', err); return null; });
+          const file = await openLandmarks(MAP_BASE + '/landmarks.lqb').catch(err => { console.warn('landmarks.lqb', err); return null; });
           if (file) {
             const res = R.buildLandmarkSet(file);
             landmarkStream = landmarkStreamer(file, res, { onChange: invalidate, onError: err => console.warn('landmarks', err) });
@@ -329,7 +329,6 @@ function sweep(s) {
   $('c-in').onclick = () => dispatch({ type: 'camera.zoomBy', f: 0.7, now: performance.now() });
   $('c-out').onclick = () => dispatch({ type: 'camera.zoomBy', f: 1.4, now: performance.now() });
   $('c-home').onclick = () => dispatch({ type: 'camera.home', now: performance.now() });
-  $('c-tilt').onclick = () => dispatch({ type: 'camera.toggle2d', now: performance.now() });
   $('c-full').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else stage.requestFullscreen?.(); };
   $('compass').onclick = () => dispatch({ type: 'camera.north', now: performance.now() });
   const msgEl = $('msg');
@@ -337,14 +336,12 @@ function sweep(s) {
     const c = state().camera, o = c.offset, r = camDist(c);
     const yaw = Math.atan2(-o[0], o[2]);
     const phi = Math.acos(Math.max(-1, Math.min(1, o[1] / r)));
-    const mode2D = c.mode2D && phi <= 0.18;
     const deg = ((yaw * 180 / Math.PI) % 360 + 360) % 360;
     const H = canvas.clientHeight || 900, mpp = 2 * r * Math.tan(FOV / 2) / H;
     const raw = mpp * 90, pow = Math.pow(10, Math.floor(Math.log10(raw)));
     const nice = [1, 2, 5, 10].map(k => k * pow).find(v => v >= raw) || 10 * pow;
     $('compassRot').style.transform = `rotate(${-yaw}rad)`;
     $('compassTxt').textContent = Math.round(deg) + '?';
-    $('c-tilt').textContent = mode2D ? '3D' : '2D';
     $('sb-label').textContent = nice >= 1000 ? (nice / 1000) + ' km' : nice + ' m';
     $('sb-line').style.width = Math.round(nice / mpp) + 'px';
   }
