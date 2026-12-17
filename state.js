@@ -81,6 +81,15 @@ function withClip(cam) {
 function flyCam(cam, target, offset, dur, now, mode2D = cam.mode2D) {
   return { ...cam, target, offset, mode2D, fly: { sT: [...cam.target], sO: [...cam.offset], tT: [...target], tO: [...offset], t0: now, dur } };
 }
+// Screen-space pan for a ground-plane target. Vertical drags have to divide by sin(pitch): at low camera angles
+// horizontal ground motion is compressed on screen, so the same pixel drag must move farther to track the finger.
+function panOffset(cam, dx, dy, viewport) {
+  const eye = camPos(cam), fwd = v3.norm(v3.sub(cam.target, eye));
+  const flat = v3.norm([fwd[0], 0, fwd[2]]), right = v3.norm(v3.cross(flat, ORB_UP));
+  const r = camDist(cam), wpp = 2 * r * Math.tan(FOV / 2) / Math.max(1, viewport.h);
+  const sinPitch = Math.max(0.05, cam.offset[1] / Math.max(1e-6, r));
+  return v3.add(v3.scale(right, -dx * wpp), v3.scale(flat, dy * wpp / sinPitch));
+}
 
 // ---------------- tile transitions ----------------
 function activateVisual(tile, scale, now, animate = true) {
@@ -294,11 +303,7 @@ export function reduce(state, ev) {
         const sph = offsetToSpherical(offset);
         offset = sphericalToOffset(sph.r, sph.theta, Math.max(0.02, Math.min(1.5, sph.phi + dPhi)));
       }
-      if (dx || dy) {
-        const eye = v3.add(target, offset), fwd = v3.norm(v3.sub(target, eye)), flat = v3.norm([fwd[0], 0, fwd[2]]), right = v3.norm(v3.cross(flat, ORB_UP));
-        const wpp = 2 * v3.len(offset) * Math.tan(FOV / 2) / Math.max(1, state.viewport.h);
-        target = v3.add(target, v3.add(v3.scale(right, -dx * wpp), v3.scale(flat, dy * wpp)));
-      }
+      if (dx || dy) target = v3.add(target, panOffset({ target, offset }, dx, dy, state.viewport));
       return { state: { ...state, camera: withClip({ ...cam0, target: constrainTarget(target, state.leaves), offset, fly: null }) }, commands: [] };
     }
     case 'layer.set': {
@@ -383,9 +388,7 @@ export function advance(state, now, dt, input) {
     }
     if (drag && (drag.dx || drag.dy)) {
       if (drag.button === 0) {
-        const wpp = 2 * camDist(cam) * Math.tan(FOV / 2) / Math.max(1, state.viewport.h);
-        const eye = camPos(cam), fwd = v3.norm(v3.sub(cam.target, eye)), flat = v3.norm([fwd[0], 0, fwd[2]]), right = v3.norm(v3.cross(flat, ORB_UP));
-        cam = { ...cam, target: v3.add(cam.target, v3.add(v3.scale(right, -drag.dx * wpp), v3.scale(flat, drag.dy * wpp))) };
+        cam = { ...cam, target: v3.add(cam.target, panOffset(cam, drag.dx, drag.dy, state.viewport)) };
       } else {
         const sph = offsetToSpherical(cam.offset);
         cam = { ...cam, offset: sphericalToOffset(sph.r, sph.theta - drag.dx * 0.005, Math.max(0.02, Math.min(1.5, sph.phi - drag.dy * 0.005))) };

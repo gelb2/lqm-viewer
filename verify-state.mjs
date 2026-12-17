@@ -92,4 +92,17 @@ assert.deepEqual(constrainTarget([-100,5,-100], l), [288,5,288]);
 const area = coverage(l);
 assert.ok(area.hidden(3000,3000));
 assert.ok(!area.hidden(480,480));
+
+// 12) pan tracks the finger at max zoom and low pitch: vertical ground pan compensates screen foreshortening
+{
+  const st = { ...makeInitialState({ dir: new Map(), leaves: [] }), viewport: { w: 390, h: 844 } };
+  const t0 = st.camera.target, hor = reduce(st, { type: 'camera.gesture', dx: 100, dy: 0 }).state.camera.target;
+  const ver = reduce(st, { type: 'camera.gesture', dx: 0, dy: 100 }).state.camera.target;
+  const hd = Math.hypot(hor[0] - t0[0], hor[2] - t0[2]), vd = Math.hypot(ver[0] - t0[0], ver[2] - t0[2]);
+  const sinPitch = st.camera.offset[1] / Math.hypot(...st.camera.offset);
+  assert.ok(Math.abs(vd / hd - 1 / sinPitch) < 0.02, 'vertical pan compensates for camera pitch');
+  const adv = advance(st, 0, 0.016, { keys: new Set(), drag: { dx: 0, dy: 100, button: 0 } });
+  const ad = Math.hypot(adv.camera.target[0] - t0[0], adv.camera.target[2] - t0[2]);
+  assert.ok(Math.abs(ad - vd) < 1e-6, 'mouse drag shares the pitch-compensated pan');
+}
 console.log('state-machine and boundary tests passed');
