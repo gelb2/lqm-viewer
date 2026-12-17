@@ -1,6 +1,7 @@
 // Pure reducer/state-machine tests (no browser, no GPU, no network).
 import assert from 'node:assert/strict';
-import { makeInitialState, reduce, advance, camPos } from './state.js';
+import { makeInitialState, reduce, advance, camPos, screenGround, FOV } from './state.js';
+import { perspective, lookAt, matMul, offsetToSpherical, sphericalToOffset } from './math.js';
 
 const entry = { key: '0_-12_0', level: 0, tx: -12, tz: 0, tileMeters: 960, originX: -11520, originZ: 0, centerX: -11040, centerZ: 480, qRange: 1280, firstBlock: 0, blockCount: 1, payloadBytes: 1, flags: 1 };
 const packInfo = { dir: new Map([[entry.key, entry]]), leaves: [entry] };
@@ -131,5 +132,28 @@ assert.ok(!area.hidden(480,480));
   v = step(2315);
   assert.ok(Math.abs(v[0].alpha+v[1].alpha-0.5)<1e-6);
   assert.deepEqual(step(2500),{});
+}
+// 14) ground-anchored pan: the grabbed ground point stays under the new pointer NDC at any zoom and pitch
+{
+  const base = { ...makeInitialState({ dir: new Map(), leaves: [] }), viewport: { w: 390, h: 844 } };
+  const theta0 = offsetToSpherical(base.camera.offset).theta;
+  const project = (st, pt) => {
+    const eye = camPos(st.camera);
+    const m = matMul(perspective(FOV, st.viewport.w / st.viewport.h, st.camera.near, st.camera.far), lookAt(eye, st.camera.target, [0, 1, 0]));
+    const cx = m[0]*pt[0] + m[4]*pt[1] + m[8]*pt[2] + m[12];
+    const cy = m[1]*pt[0] + m[5]*pt[1] + m[9]*pt[2] + m[13];
+    const cw = m[3]*pt[0] + m[7]*pt[1] + m[11]*pt[2] + m[15];
+    return [cx / cw, cy / cw];
+  };
+  for (const [r, phi] of [[505, 1.087], [25, 1.087], [25, 1.45], [500, 0.08], [200, 1.3]]) {
+    const st = { ...base, camera: { ...base.camera, offset: sphericalToOffset(r, theta0 + 0.3, phi) } };
+    const from = [-0.25, -0.15], to = [0.2, -0.3];
+    const anchor = screenGround(st, from[0], from[1]), hit = anchor && screenGround(st, to[0], to[1], anchor[1]);
+    assert.ok(anchor && hit, `ground hit exists at r=${r} phi=${phi}`);
+    const moved = reduce(st, { type: 'camera.grab', anchor, hit }).state;
+    const p = project(moved, anchor);
+    assert.ok(Math.hypot(p[0] - to[0], p[1] - to[1]) < 2e-4, `grab tracks pointer at r=${r} phi=${phi} (err ${Math.hypot(p[0]-to[0], p[1]-to[1])})`);
+    assert.deepEqual(moved.camera.offset, st.camera.offset);
+  }
 }
 console.log('state-machine and boundary tests passed');

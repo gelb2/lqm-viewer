@@ -1,7 +1,7 @@
 // LQM viewer shell: immutable world state + command executor + GPU backends.
 import { v3, perspective, lookAt, matMul } from './math.js';
 import { loadOverview, loadPackInfo, loadAtlas, makeBlockReader, parseParts, fetchRaw, PACK, TILE } from './pack.js';
-import { inFrustum, overviewOnly, FOV, INIT, makeInitialState, reduce, advance, camPos, camDist } from './state.js';
+import { inFrustum, overviewOnly, FOV, INIT, makeInitialState, reduce, advance, camPos, camDist, screenGround } from './state.js';
 import { coverage } from './coverage.js';
 import { buildSkyline, skylineVisible } from './skyline.js';
 import { pickBackend } from './backend.js';
@@ -260,15 +260,10 @@ function sweep(s) {
     const [a,b] = pointers.values();
     return Math.max(1, Math.hypot(a.x-b.x, a.y-b.y));
   };
-  function groundAt(s, clientX, clientY) {
-    const r = canvas.getBoundingClientRect(), w = canvas.clientWidth, h = canvas.clientHeight;
-    const eye = camPos(s.camera), fwd = v3.norm(v3.sub(s.camera.target, eye));
-    const right = v3.norm(v3.cross(fwd, [0, 1, 0])), upv = v3.cross(right, fwd);
-    const nx = ((clientX - r.left) / w) * 2 - 1, ny = 1 - ((clientY - r.top) / h) * 2, th = Math.tan(FOV / 2), asp = w / h;
-    const dir = v3.norm(v3.add(fwd, v3.add(v3.scale(right, nx * th * asp), v3.scale(upv, ny * th))));
-    if (Math.abs(dir[1]) < 1e-6) return null;
-    const t = (s.camera.target[1] - eye[1]) / dir[1];
-    return t > 0 ? v3.add(eye, v3.scale(dir, t)) : null;
+  function groundAt(s, clientX, clientY, planeY) {
+    const r = canvas.getBoundingClientRect(), w = canvas.clientWidth || s.viewport.w, h = canvas.clientHeight || s.viewport.h;
+    const nx = ((clientX - r.left) / w) * 2 - 1, ny = 1 - ((clientY - r.top) / h) * 2;
+    return screenGround(s, nx, ny, planeY);
   }
 
   // Touch: one finger pans; two fingers pinch-zoom and twist-rotate around the pinch point, drag together
@@ -285,7 +280,7 @@ function sweep(s) {
     const phi = Math.acos(clamp(o[1] / r, -1, 1));
     two = {
       ids: [a.id, b.id], mode: 'undecided', phi0: phi, lastPhi: phi,
-      px0: a.x, py0: a.y, px1: b.x, py1: b.y,
+      px0: a.x, py0: a.y, px1: b.x, py1: b.y, mx0: (a.x + b.x) / 2, my0: (a.y + b.y) / 2,
       sumX0: 0, sumY0: 0, sumX1: 0, sumY1: 0, logScale: 0, rot: 0,
     };
   }
@@ -321,9 +316,33 @@ function sweep(s) {
         if (sameDir && parallel && minDy > 7 && Math.abs(cumMy) > Math.abs(cumMx) * 1.15) two.mode = 'tilt';
       }
       if (two.mode === 'undecided') return;
+      // Apply the whole movement since both fingers touched down, including the threshold distance.
+      if (two.mode === 'transform') {
+        const fTot = Math.exp(-two.logScale);
+        if (Math.abs(fTot - 1) < 0.01 && Math.abs(two.rot) < 0.008) {
+          const anchor = groundAt(state(), two.mx0, two.my0);
+          const hit = anchor ? groundAt(state(), mx1, my1, anchor[1]) : null;
+          if (anchor && hit) dispatch({ type: 'camera.grab', anchor, hit });
+          else dispatch({ type: 'camera.gesture', f: 1, dTheta: 0, dx: cumMx, dy: cumMy, P: null });
+        } else {
+          dispatch({ type: 'camera.gesture', f: clamp(fTot, 0.2, 5), dTheta: clamp(two.rot, -0.8, 0.8),
+            dx: cumMx, dy: cumMy, P: groundAt(state(), mx1, my1) });
+        }
+        return;
+      }
     }
     if (two.mode === 'transform') {
-      const f = clamp(bd / Math.max(8, ad), 0.4, 2.5);
+      const fRaw = bd / Math.max(8, ad);
+      // Pure midpoint pan (no pinch/twist): keep the ground point under the previous midpoint under the new one.
+      if (Math.abs(fRaw - 1) < 0.01 && Math.abs(dAng) < 0.008) {
+        if (!dMx && !dMy) return;
+        const anchor = groundAt(state(), (ax0 + bx0) / 2, (ay0 + by0) / 2);
+        const hit = anchor ? groundAt(state(), mx1, my1, anchor[1]) : null;
+        if (anchor && hit) dispatch({ type: 'camera.grab', anchor, hit });
+        else dispatch({ type: 'camera.gesture', f: 1, dTheta: 0, dx: dMx, dy: dMy, P: null });
+        return;
+      }
+      const f = clamp(fRaw, 0.4, 2.5);
       const dTheta = clamp(dAng, -0.8, 0.8);
       dispatch({ type: 'camera.gesture', f, dTheta, dx: dMx, dy: dMy, P: groundAt(state(), mx1, my1) });
     } else {
@@ -341,9 +360,11 @@ function sweep(s) {
     try { canvas.setPointerCapture(e.pointerId); } catch {}
     pendingDrag = null;
     dispatch({ type: 'camera.stop' });
-    touches.set(e.pointerId, { id: e.pointerId, x: e.clientX, y: e.clientY });
+    const t = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    touches.set(e.pointerId, t);
     two = null;
-    if (touches.size === 2) startTwo();
+    if (touches.size === 1) t.anchor = groundAt(state(), e.clientX, e.clientY);   // grabbed ground point
+    else if (touches.size === 2) startTwo();
   }
 
   function touchMove(e) {
@@ -353,7 +374,11 @@ function sweep(s) {
     const dx = e.clientX - t.x, dy = e.clientY - t.y;
     t.x = e.clientX; t.y = e.clientY;
     if (touches.size === 1) {
-      if (dx || dy) dispatch({ type: 'camera.gesture', dx, dy });
+      if (dx || dy) {
+        const hit = t.anchor ? groundAt(state(), e.clientX, e.clientY, t.anchor[1]) : null;
+        if (hit) dispatch({ type: 'camera.grab', anchor: t.anchor, hit });
+        else { t.anchor = null; dispatch({ type: 'camera.gesture', dx, dy }); }
+      }
     } else if (touches.size === 2) {
       if (!two) startTwo();
       invalidate();   // flushTwo() samples both fingers together on the next frame
@@ -365,7 +390,10 @@ function sweep(s) {
     if (touches.size === 2) flushTwo();
     touches.delete(e.pointerId);
     two = null;
-    if (touches.size === 2) startTwo();   // dropped from three fingers to two
+    if (touches.size === 1) {
+      const rest = touches.values().next().value;
+      rest.anchor = groundAt(state(), rest.x, rest.y);
+    } else if (touches.size === 2) startTwo();   // dropped from three fingers to two
   }
 
   canvas.addEventListener('contextmenu', e => e.preventDefault());
@@ -373,7 +401,8 @@ function sweep(s) {
     if (e.pointerType === 'touch') { touchDown(e); return; }
     pendingDrag = null;
     dispatch({ type: 'camera.stop' });
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
+    const anchor = e.button === 0 ? groundAt(state(), e.clientX, e.clientY) : null;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button, anchor });
     canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener('pointermove', e => {
@@ -384,6 +413,15 @@ function sweep(s) {
       const before = pointers.size === 2 ? separation() : null;
       prev.x = e.clientX;
       prev.y = e.clientY;
+      if (pointers.size === 1) {
+        if (prev.button === 0 && prev.anchor) {
+          const hit = groundAt(state(), e.clientX, e.clientY, prev.anchor[1]);
+          if (hit) { dispatch({ type: 'camera.grab', anchor: prev.anchor, hit }); return; }
+          prev.anchor = null;
+        }
+        if (dx || dy) { pendingDrag = { dx, dy, button: prev.button }; invalidate(); }
+        return;
+      }
       if (before) {
         const [a,b] = pointers.values();
         const P = groundAt(state(), (a.x+b.x)/2, (a.y+b.y)/2);
@@ -404,6 +442,7 @@ function sweep(s) {
     e.preventDefault();
     const s = state(), P = groundAt(s, e.clientX, e.clientY);
     dispatch({ type: 'camera.zoomAt', f: Math.exp(e.deltaY * 0.0012), P });
+    for (const p of pointers.values()) if (p.button === 0) p.anchor = groundAt(state(), p.x, p.y);
   }, { passive: false });
   canvas.addEventListener('dblclick', e => {
     const s = state(), P = groundAt(s, e.clientX, e.clientY);

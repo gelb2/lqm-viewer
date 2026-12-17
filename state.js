@@ -81,6 +81,16 @@ function withClip(cam) {
 function flyCam(cam, target, offset, dur, now, mode2D = cam.mode2D) {
   return { ...cam, target, offset, mode2D, fly: { sT: [...cam.target], sO: [...cam.offset], tT: [...target], tO: [...offset], t0: now, dur } };
 }
+// Ray through a normalised screen point (NDC, y up) and its hit on the horizontal plane at `planeY`.
+export function screenGround(state, nx, ny, planeY = state.camera.target[1]) {
+  const cam = state.camera, eye = camPos(cam), fwd = v3.norm(v3.sub(cam.target, eye));
+  const right = v3.norm(v3.cross(fwd, ORB_UP)), upv = v3.cross(right, fwd);
+  const w = Math.max(1, state.viewport.w), h = Math.max(1, state.viewport.h), th = Math.tan(FOV / 2), asp = w / h;
+  const dir = v3.norm(v3.add(fwd, v3.add(v3.scale(right, nx * th * asp), v3.scale(upv, ny * th))));
+  if (Math.abs(dir[1]) < 1e-6) return null;
+  const t = (planeY - eye[1]) / dir[1];
+  return t > 0 ? v3.add(eye, v3.scale(dir, t)) : null;
+}
 // Screen-space pan for a ground-plane target. Vertical drags have to divide by sin(pitch): at low camera angles
 // horizontal ground motion is compressed on screen, so the same pixel drag must move farther to track the finger.
 function panOffset(cam, dx, dy, viewport) {
@@ -289,6 +299,16 @@ export function reduce(state, ev) {
     case 'camera.dblzoom': {
       const cam0 = state.camera, r = Math.max(MIN_DIST, camDist(cam0) * 0.55), t = [ev.P[0], cam0.target[1], ev.P[2]];
       return { state: { ...state, camera: withClip(flyCam(cam0, constrainTarget(t, state.leaves), v3.scale(v3.norm(cam0.offset), r), 480, ev.now)) }, commands: [] };
+    }
+    case 'camera.grab': {
+      // Ground-anchored pan: anchor was under the pointer when grabbed, hit is the ray's current ground point.
+      // Translating target+eye by anchor-hit puts the grabbed world point back under the pointer at any pitch/zoom.
+      const cam0 = state.camera, a = ev.anchor, b = ev.hit;
+      if (!a || !b) return { state, commands: [] };
+      const dx = a[0] - b[0], dz = a[2] - b[2];
+      if (!dx && !dz) return { state, commands: [] };
+      const target = constrainTarget([cam0.target[0] + dx, cam0.target[1], cam0.target[2] + dz], state.leaves);
+      return { state: { ...state, camera: withClip({ ...cam0, target, offset: cam0.offset, fly: null }) }, commands: [] };
     }
     case 'camera.gesture': {
       // Touch gestures composed atomically: anchored pinch zoom, twist rotation around the pinch point,
