@@ -274,6 +274,33 @@ export function reduce(state, ev) {
       const cam0 = state.camera, r = Math.max(MIN_DIST, camDist(cam0) * 0.55), t = [ev.P[0], cam0.target[1], ev.P[2]];
       return { state: { ...state, camera: withClip(flyCam(cam0, constrainTarget(t, state.leaves), v3.scale(v3.norm(cam0.offset), r), 480, ev.now)) }, commands: [] };
     }
+    case 'camera.gesture': {
+      // Touch gestures composed atomically: anchored pinch zoom, twist rotation around the pinch point,
+      // two-finger tilt, then screen-space pan. Missing fields leave that component unchanged.
+      const cam0 = state.camera, r0 = camDist(cam0), P = ev.P ?? null;
+      const f = Math.max(0.2, Math.min(5, ev.f ?? 1));
+      const r = Math.max(MIN_DIST, Math.min(MAX_DIST, r0 * f)), realF = r / r0;
+      const dTheta = ev.dTheta || 0, dPhi = ev.dPhi || 0, dx = ev.dx || 0, dy = ev.dy || 0;
+      if (realF === 1 && !dTheta && !dPhi && !dx && !dy) return { state, commands: [] };
+      let target = cam0.target, offset = v3.scale(cam0.offset, realF);
+      if (P && realF !== 1) target = v3.add(P, v3.scale(v3.sub(target, P), realF));
+      if (dTheta) {
+        const c = Math.cos(dTheta), s = Math.sin(dTheta);
+        const rotY = v => [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
+        offset = rotY(offset);
+        if (P) target = v3.add(P, rotY(v3.sub(target, P)));
+      }
+      if (dPhi) {
+        const sph = offsetToSpherical(offset);
+        offset = sphericalToOffset(sph.r, sph.theta, Math.max(0.02, Math.min(1.5, sph.phi + dPhi)));
+      }
+      if (dx || dy) {
+        const eye = v3.add(target, offset), fwd = v3.norm(v3.sub(target, eye)), flat = v3.norm([fwd[0], 0, fwd[2]]), right = v3.norm(v3.cross(flat, ORB_UP));
+        const wpp = 2 * v3.len(offset) * Math.tan(FOV / 2) / Math.max(1, state.viewport.h);
+        target = v3.add(target, v3.add(v3.scale(right, -dx * wpp), v3.scale(flat, dy * wpp)));
+      }
+      return { state: { ...state, camera: withClip({ ...cam0, target: constrainTarget(target, state.leaves), offset, fly: null }) }, commands: [] };
+    }
     case 'layer.set': {
       if (state.layers[ev.name] === ev.value) return { state, commands: [] };
       // rebuild tiles so backend resources follow the layer set (in-flight jobs become stale and are swept)

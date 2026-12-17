@@ -252,7 +252,7 @@ function sweep(s) {
   // ---------------- input ----------------
   const keys = new Set();
   let pendingDrag = null;
-  const pointers = new Map();
+  const pointers = new Map();   // mouse / pen pointers
   const separation = () => {
     const [a,b] = pointers.values();
     return Math.max(1, Math.hypot(a.x-b.x, a.y-b.y));
@@ -267,13 +267,114 @@ function sweep(s) {
     const t = (s.camera.target[1] - eye[1]) / dir[1];
     return t > 0 ? v3.add(eye, v3.scale(dir, t)) : null;
   }
+
+  // Touch: one finger pans; two fingers pinch-zoom and twist-rotate around the pinch point, drag together
+  // horizontally to pan, or drag together vertically to tilt. Double-tap uses the browser's native dblclick.
+  const TILT_PER_PX = 0.0045, TILT_MIN = 0.02, TILT_MAX = 1.5;
+  const touches = new Map();    // pointerId -> { id, x, y }
+  let two = null;               // two-finger gesture recognizer
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  function startTwo() {
+    const [a, b] = [...touches.values()];
+    if (!a || !b) { two = null; return; }
+    const o = state().camera.offset, r = Math.hypot(o[0], o[1], o[2]) || 1;
+    const phi = Math.acos(clamp(o[1] / r, -1, 1));
+    two = {
+      ids: [a.id, b.id], mode: 'undecided', phi0: phi, lastPhi: phi,
+      px0: a.x, py0: a.y, px1: b.x, py1: b.y,
+      sumX0: 0, sumY0: 0, sumX1: 0, sumY1: 0, logScale: 0, rot: 0,
+    };
+  }
+
+  // Applied once per animation frame from the last processed positions of BOTH fingers, so events that arrive
+  // one finger at a time do not look like transient twist/pinch while both fingers are actually moving in parallel.
+  function flushTwo() {
+    if (!two) return;
+    const a = touches.get(two.ids[0]), b = touches.get(two.ids[1]);
+    if (!a || !b) return;
+    const dx0 = a.x - two.px0, dy0 = a.y - two.py0, dx1 = b.x - two.px1, dy1 = b.y - two.py1;
+    if (!dx0 && !dy0 && !dx1 && !dy1) return;
+    const ax0 = two.px0, ay0 = two.py0, bx0 = two.px1, by0 = two.py1;
+    two.px0 = a.x; two.py0 = a.y; two.px1 = b.x; two.py1 = b.y;
+    two.sumX0 += dx0; two.sumY0 += dy0; two.sumX1 += dx1; two.sumY1 += dy1;
+
+    const bd = Math.hypot(bx0 - ax0, by0 - ay0), ad = Math.hypot(b.x - a.x, b.y - a.y);
+    let dAng = Math.atan2(b.y - a.y, b.x - a.x) - Math.atan2(by0 - ay0, bx0 - ax0);
+    if (dAng > Math.PI) dAng -= Math.PI * 2; else if (dAng < -Math.PI) dAng += Math.PI * 2;
+    if (bd < 8 || ad < 8) dAng = 0;
+    const logF = Math.log(Math.max(8, ad) / Math.max(8, bd));
+    const mx1 = (a.x + b.x) / 2, my1 = (a.y + b.y) / 2, dMx = mx1 - (ax0 + bx0) / 2, dMy = my1 - (ay0 + by0) / 2;
+
+    if (two.mode === 'undecided') {
+      two.logScale += logF; two.rot += dAng;
+      const cumMx = (two.sumX0 + two.sumX1) / 2, cumMy = (two.sumY0 + two.sumY1) / 2;
+      if (Math.abs(two.rot) > 0.05 || Math.abs(two.logScale) > 0.04) two.mode = 'transform';
+      else if (Math.abs(cumMx) > 10 && Math.abs(cumMx) > Math.abs(cumMy) * 1.25) two.mode = 'transform';
+      else {
+        const sameDir = two.sumY0 * two.sumY1 > 0, maxDy = Math.max(Math.abs(two.sumY0), Math.abs(two.sumY1));
+        const minDy = Math.min(Math.abs(two.sumY0), Math.abs(two.sumY1));
+        const parallel = maxDy > 0 && Math.abs(two.sumY0 - two.sumY1) < maxDy * 0.65;
+        if (sameDir && parallel && minDy > 7 && Math.abs(cumMy) > Math.abs(cumMx) * 1.15) two.mode = 'tilt';
+      }
+      if (two.mode === 'undecided') return;
+    }
+    if (two.mode === 'transform') {
+      const f = clamp(bd / Math.max(8, ad), 0.4, 2.5);
+      const dTheta = clamp(dAng, -0.8, 0.8);
+      dispatch({ type: 'camera.gesture', f, dTheta, dx: dMx, dy: dMy, P: groundAt(state(), mx1, my1) });
+    } else {
+      const cumMy = (two.sumY0 + two.sumY1) / 2;
+      const want = clamp(two.phi0 - cumMy * TILT_PER_PX, TILT_MIN, TILT_MAX), dPhi = want - two.lastPhi;
+      if (Math.abs(dPhi) > 1e-5) {
+        dispatch({ type: 'camera.gesture', dPhi });
+        two.lastPhi = want;
+      }
+    }
+  }
+
+  function touchDown(e) {
+    e.preventDefault();
+    try { canvas.setPointerCapture(e.pointerId); } catch {}
+    pendingDrag = null;
+    dispatch({ type: 'camera.stop' });
+    touches.set(e.pointerId, { id: e.pointerId, x: e.clientX, y: e.clientY });
+    two = null;
+    if (touches.size === 2) startTwo();
+  }
+
+  function touchMove(e) {
+    const t = touches.get(e.pointerId);
+    if (!t) return;
+    e.preventDefault();
+    const dx = e.clientX - t.x, dy = e.clientY - t.y;
+    t.x = e.clientX; t.y = e.clientY;
+    if (touches.size === 1) {
+      if (dx || dy) dispatch({ type: 'camera.gesture', dx, dy });
+    } else if (touches.size === 2) {
+      if (!two) startTwo();
+      invalidate();   // flushTwo() samples both fingers together on the next frame
+    }
+  }
+
+  function touchEnd(e) {
+    if (!touches.has(e.pointerId)) return;
+    if (touches.size === 2) flushTwo();
+    touches.delete(e.pointerId);
+    two = null;
+    if (touches.size === 2) startTwo();   // dropped from three fingers to two
+  }
+
   canvas.addEventListener('contextmenu', e => e.preventDefault());
   canvas.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'touch') { touchDown(e); return; }
+    pendingDrag = null;
     dispatch({ type: 'camera.stop' });
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
     canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener('pointermove', e => {
+    if (e.pointerType === 'touch') { touchMove(e); return; }
     const prev = pointers.get(e.pointerId);
     if (prev) {
       const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
@@ -293,10 +394,9 @@ function sweep(s) {
     }
     return;
   });
-  const endDrag = e => pointers.delete(e.pointerId);
-  canvas.addEventListener('lostpointercapture', endDrag);
-  canvas.addEventListener('pointerup', endDrag);
-  canvas.addEventListener('pointercancel', endDrag);
+  canvas.addEventListener('lostpointercapture', e => { if (e.pointerType === 'touch') touchEnd(e); else pointers.delete(e.pointerId); });
+  canvas.addEventListener('pointerup', e => { if (e.pointerType === 'touch') touchEnd(e); else pointers.delete(e.pointerId); });
+  canvas.addEventListener('pointercancel', e => { if (e.pointerType === 'touch') touchEnd(e); else pointers.delete(e.pointerId); });
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
     const s = state(), P = groundAt(s, e.clientX, e.clientY);
@@ -355,6 +455,7 @@ function sweep(s) {
   function frame(now) {
     queued = false;
     if (document.hidden) return;
+    flushTwo();
     const dt = Math.min(0.05, (now - lastFrame) / 1000);
     lastFrame = now;
     const s0 = state();
