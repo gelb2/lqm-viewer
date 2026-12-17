@@ -6,10 +6,11 @@
 //   env LQ_GAME (default http://127.0.0.1:43980), CHROME (path to chrome.exe)
 import { chromium } from 'playwright-core';
 import { writeFileSync, mkdirSync } from 'node:fs';
+import { chromePath } from '../chrome.mjs';
 const region = process.argv[2] || 'namsan', outDir = process.argv[3] || 'lm-raw', MARGIN = Number(process.argv[4] || 150), TAG = process.argv[5] || '';
 mkdirSync(outDir, { recursive: true });
 const GAME = process.env.LQ_GAME || 'http://127.0.0.1:43980';
-const browser = await chromium.launch({ executablePath: process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+const browser = await chromium.launch({ executablePath: chromePath, headless: true, args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
 const t0 = Date.now(), log = (...a) => console.log(((Date.now() - t0) / 1000).toFixed(0) + 's', ...a);
 try {
   const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });

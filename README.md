@@ -1,23 +1,24 @@
-# LQM 뷰어 — Solid 불변 상태 + 순수 리듀서 + WebGPU/WGSL(폴백 WebGL2) + 스케일 인덱스 부분 로딩
+# LQM 뷰어 — 불변 상태 기계 + 순수 리듀서 + WebGPU/WGSL(폴백 WebGL2) + 스케일 인덱스 부분 로딩
 
 LocationQuest(서울 156타일 레이어 JSON)에서 3D 지오메트리를 빌드 타임에 구워 전용 메시 팩(`seoul.lqm`)으로 저장하고,
-브라우저가 HTTP Range 요청으로 필요한 블록만 읽어 렌더링하는 로컬 뷰어입니다. 3D 라이브러리 의존성 없음(Three.js 제거).
+브라우저가 HTTP Range 요청으로 필요한 블록만 읽어 렌더링하는 3D 지도 뷰어입니다. 3D 라이브러리 의존성 없음(Three.js 제거).
 
 ## 실행
 
-외곽 건물은 `python make_basemap.py`로 지형과 함께 생성합니다. `skyline.py`는 OSM 주거·상업·공업 구역과 아파트 단지에 건물군을 배치하고 구역의 높이·층수 태그가 없으면 용도별로 추정합니다. 개별 동 위치와 높이는 원경용 근사값입니다. `basemap.bin.gz`의 수면 인덱스 뒤에는 `SKY1`, 상세 영역 배경 인덱스 개수(u32), 건물당 16바이트의 위치·높이·크기·방향·색상 레코드가 들어갑니다. [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
+외곽 건물은 `uv run python make_basemap.py`로 지형과 함께 생성합니다. `skyline.py`는 OSM 주거·상업·공업 구역과 아파트 단지에 건물군을 배치하고 구역의 높이·층수 태그가 없으면 용도별로 추정합니다. 개별 동 위치와 높이는 원경용 근사값입니다. `basemap.bin.gz`의 수면 인덱스 뒤에는 `SKY1`, 상세 영역 배경 인덱스 개수(u32), 건물당 16바이트의 위치·높이·크기·방향·색상 레코드가 들어갑니다. [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
 
 ```sh
-npm install                # solid-js(런타임, ~7KB) + playwright-core(검증용)
-python make_lqm.py         # 원본 타일 JSON → seoul.lqm (병렬 빌드 및 캐시 자동 사용)
-python make_basemap_data.py # 최초 1회(네트워크): terrarium DEM z11 + OSM 수계·토지피복 → .lqm-cache/basemap/
-python make_basemap.py     # 캐시로 basemap.bin.gz 생성 (광역 지형·강·피복, 약 1분)
-node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, 없으면 자동 WebGL2 폴백; PORT=, LQM_PACK=다른 팩)
-                           #   지도 파일은 R2 대신 이 폴더의 seoul.lqm 등을 쓴다(mapfiles.js를 로컬 주소로 바꿔 내준다). LQM_REMOTE=1이면 R2 그대로
+uv sync                      # Python 3.11+ 의존성 설치 (.venv, uv.lock 기준)
+npm install                  # 도구·검증용 의존성 (esbuild, playwright-core)
+uv run python make_lqm.py    # 원본 타일 JSON → seoul.lqm (병렬 빌드 및 캐시 자동 사용)
+uv run python make_basemap_data.py # 최초 1회(네트워크): terrarium DEM z11 + OSM 수계·토지피복 → .lqm-cache/basemap/
+uv run python make_basemap.py      # 캐시로 basemap.bin.gz 생성 (광역 지형·강·피복, 약 1분)
+node server.mjs              # http://127.0.0.1:43970/  (로컬 맵 파일 서빙; PORT=, LQM_PACK=, LQM_REMOTE=1)
+npm run build:web            # dist/ 정적 번들 생성 (index.html + 단일 해시 JS + _headers)
 ```
 
-`make_lqm.py`의 `SRC`는 LocationQuest 저장소의 `game-map/public/cities/seoul/tiles`를 가리킵니다.
-필요 패키지: Python 3.11 이상 + numpy + mapbox-earcut + matplotlib.
+`make_lqm.py`, `make_basemap.py`의 원본 타일 경로는 기본으로 저장소 옆 `../LocationQuest/game-map/public/cities/seoul/tiles`를 쓰며, `LQM_SRC` 환경변수로 바꿀 수 있습니다. `tools/landmarks/pack.mjs`는 `LQ_TILES`로 지정합니다.
+Python 의존성은 `pyproject.toml`과 `uv.lock`으로 관리합니다(Python 3.11+, numpy, mapbox-earcut, matplotlib, Pillow).
 
 기본 작업 프로세스 수는 논리 코어 수와 12 중 작은 값입니다. `LQM_WORKERS=1`로 순차 실행할 수 있습니다.
 `LQM_ONLY`에 쉼표로 구분한 타일 이름을 지정할 때는 `LQM_OUT`에 별도 팩 경로를 지정하세요.
@@ -27,7 +28,7 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
 ## 아키텍처 (함수형 상태 기계)
 
 ```
-[입력/완료/시간] ──► reduce / advance (state.js, 순수) ──► 새 불변 WorldState ──► Solid memo/effect ──► HUD DOM
+[입력/완료/시간] ──► reduce / advance (state.js, 순수) ──► 새 불변 WorldState ──► HUD DOM 갱신
                               │
                               └─ commands ──► 셸(viewer.js) ──► Range 로더·GPU 백엔드
                                                     └── 완료/실패 이벤트(jobId) ──► reduce
@@ -42,13 +43,13 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
     - 광역 화면에서는 최대 22km까지 축소할 수 있습니다. 타일 중심이 카메라에서 5.4km 이상 떨어지면 상주 원경을 사용합니다. 2.65~5.4km에서는 화면에서 160px 이상인 타일의 건물만 추가로 읽습니다. 2.65km 이내에서 지형과 상세 도로를 읽고, 타일 경계까지의 거리에 따라 수목과 시설물을 따로 요청합니다.
     - **지연 언로드 + LRU 상한**: 원하는 집합에서 빠진 타일도 `lastUsed` 기준 2.5초(`GRACE_MS`) 동안 상주 유지(팬·회전 왕복 시 재로드 없음). 상주 타일이 190개(`MAX_RESIDENT`)를 넘을 때만 오래된 `lastUsed` 순으로 축출하고, 축출된 타일의 진행 중 작업도 함께 취소. 실제 GPU 자원 회수는 셸의 diff sweep.
     - `baseReady / scaleReady / jobFail`: **jobId가 현재 `state.jobs`에 있을 때만 반영** → 늦게 온 응답·언로드된 타일의 완료가 새 상태를 오염시키지 못함.
-    - 카메라 액션(`camera.fly/home/zoomBy/north/toggle2d/zoomAt/dblzoom`), `layer.set`(타일·작업 초기화), `reset`(epoch 증가) 등.
+    - 카메라 액션(`camera.fly/home/zoomBy/north/toggle2d/zoomAt/dblzoom/gesture`), `layer.set`(타일·작업 초기화), `reset`(epoch 증가) 등.
   - `advance(state, now, dt, input) -> state`: fly 보간, 키보드/드래그 카메라, 페이드 알파(종료 시 이전 스케일 제거), near/far 클립.
 - **`viewer.js` (명령형 셸)**
   - 이벤트 → `dispatch` → `reduce` → 상태 커밋 → **자원 diff sweep**(상태가 참조하지 않는 GPU 리소스 `destroy()`), 명령 실행.
   - 비동기 완료는 항상 이벤트로 환류하며, 자원 등록은 커밋 직전에만 수행해 sweep이 in-flight 자원을 건드리지 않음.
-  - Solid `createSignal`(WorldState) + `createMemo`(HUD) + `createEffect`(DOM 텍스트/스타일) — 프레임 루프는 Solid 밖 rAF에서 `advance → render → (140ms) schedule`.
-  - 조작: 좌드래그 이동, 우드래그 회전/기울기, 휠 커서 기준 확대, 더블클릭 fly-to, WASD/QE/RF, 나침반·2D/3D·홈·전체 화면·축척·좌표.
+  - 프레임 루프는 rAF에서 `advance → renderState → (140ms) schedule`를 돌리고 HUD는 상태에서 직접 갱신합니다. SolidJS 런타임은 쓰지 않습니다.
+  - 조작: 좌드래그/한 손가락 이동, 우드래그 회전·기울기, 휠 커서 기준 확대, 더블클릭·더블탭 확대, 두 손가락 핀치·비틀기·기울이기, WASD/QE/RF, 나침반·홈·전체 화면·시간대 바.
 - **`textures.py` (원본 팔레트·벽 패턴 이식, 오프라인 베이크)**: 원본 `spatial.js`의 `hashId`/`buildingStyle`/`districtPalette`와 `facade-material.js`의 `wallPattern`을 포팅해 빌드 타임에 텍스처를 굽습니다.
   - 벽 표면 12종(원본 `districtPalette`: 벽돌 적/갈, 타일, 석재, 스타코×2, 유리 2종, 패널, 타워 3종) + 한옥 벽 1종. **창은 굽지 않는다**: 벽 텍스처는 줄눈·패턴·풍화 얼룩만 있는 표면이고(3칸×3층 반복), 창은 셰이더가 벽마다 배치한다.
   - 지붕 22종: `districtPalette.roof` 평지붕 12종, 단독주택 `flatColors` 4종, 기와 6종(`tileColors`).
@@ -109,7 +110,7 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
 
 파일: `'LQLM'` u32 2, u32 디렉터리 길이, u32 원경 길이 | JSON 디렉터리 | gzip(원경 단계 전부) | 덩어리마다 gzip(근경 정점 + 근경·중경 인덱스). 266 덩어리, 43.6MB(시작 시 6.4MB). 삼각형 합계 근경 3.54M · 중경 1.16M · 원경 0.54M. 거리 단계(덩어리 경계구까지): 타워 900/3500/30000m, 큰 건물 250/1400/4500m, 성곽 300/1200/3000m, 그 밖 250/800/2200m. 헤드리스 측정에서 랜드마크가 그리는 삼각형은 시점에 따라 8만~29만(광화문 16만, 종로 상공 29만, 강남 17만).
 
-다시 만들기: 원본 저장소 `game-map`에 `git apply --ignore-whitespace tools/landmarks/game.patch`를 적용한 사본에서 `npx vite --port 43980`(설정은 `export default { appType: 'mpa' }`만 둔다), `tools/landmarks`에서 `npm install` 뒤 구역마다 `node export.mjs <구역> raw [여백m] [꼬리표]`(남산·종로·동대문은 여백 650m로 한 번 더), `node pack.mjs raw`, 그다음 `python make_lqm.py`.
+다시 만들기: 원본 저장소 `game-map`에 `git apply --ignore-whitespace tools/landmarks/game.patch`를 적용한 사본에서 `npx vite --port 43980`(설정은 `export default { appType: 'mpa' }`만 둔다), `tools/landmarks`에서 `npm install` 뒤 구역마다 `node export.mjs <구역> raw [여백m] [꼬리표]`(남산·종로·동대문은 여백 650m로 한 번 더), `node pack.mjs raw`, 그다음 `uv run python make_lqm.py`.
 
 ## 팩 포맷 (`LQM1`)
 
@@ -128,30 +129,33 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
 
 ## 검증
 
-- `node verify-state.mjs` — 순수 상태 기계 11개 테스트(중복/늦은 완료 무시, 실패 기록, 레이어 토글, fly 보간, 유예 후 지연 언로드 등, 브라우저 불필요)
-- `node verify-scale.mjs` — 헤드리스 Chrome: 부팅→중거리→원거리→복귀 스트리밍(타일/스케일/바이트/랜드마크 유지; 마진 프리페치로 boot 34→43타일, far 59→78타일) + 지평선 배경
-- `FORCE_WEBGL=1 node verify-scale.mjs` — WebGL2 폴백 경로 동일 검증
-- `node verify-ui.mjs` — 버튼·드래그·휠·더블클릭·키보드·나침반·홈·좌표
+- `npm run test:state` (`node verify-state.mjs`) — 순수 상태 기계 테스트(중복/늦은 완료 무시, 실패 기록, 레이어 토글, fly/팬 보간, 지연 언로드, 팬 속도 보정 등, 브라우저 불필요)
+- `node verify-worker.mjs` — Worker 정적 자산·보안 헤더 모의 테스트
+- `node verify-surfaces.mjs` — 팩의 지형·지면 파트 디코딩 검증
+- `node verify-scale.mjs`, `FORCE_WEBGL=1 node verify-scale.mjs`, `node verify-ui.mjs` — 헤드리스 Chrome 스트리밍/UI 점검. 로컬 `node server.mjs`가 필요하며, 현재 UI 기준으로 일부 셀렉터(`#s-fetched`, `#c-tilt` 등)는 갱신이 필요합니다. Chrome 경로는 `CHROME` 환경변수로 지정할 수 있습니다.
 
 ## 알려진 한계
 
 - 광역 데이터는 시작할 때 한 번 내려받아 GPU에 유지합니다. 모바일 기기별 프레임 성능은 별도 측정이 필요합니다.
-- 그림자맵·환경맵·후처리 패스는 없다(성능 우선). 해·하늘·반사는 셰이더 안 상수로 근사하고, 시간대는 day 하나다.
-- 창 배치는 등록 용도와 해시로 정한 규칙이고 실제 건물의 창 위치는 아니다. 법선맵·실외기·방범창 같은 입체 부속과 야간 발광은 없다.
+- 그림자맵·환경맵은 없다(성능 우선). SSAO·글레어·색 보정은 `post.js` 후처리 패스에서 계산하고, 해·하늘·반사는 셰이더와 `timeofday.js` 시각 모델로 근사합니다.
+- 창 배치는 등록 용도와 해시로 정한 규칙이고 실제 건물의 창 위치는 아니다. 법선맵·실외기·방범창 같은 입체 부속은 없다.
 - 원천 타일이 한강 남쪽 서부(여의도~노량진, x ≤ -12, z ≥ 4)를 포함하지 않아 그 구간은 강과 남안이 비어 보인다.
 - 다리는 서강대교 아치 외에는 일반형(거더교)이다. 성수대교 트러스, 동호대교, 반포대교 분수·잠수교 같은 개별 형태는 없다.
 - 원본은 `roof=hanok` 건물을 별도 한옥 전용 모델로 대체하지만, 여기서는 지붕만 기와 우진각으로 근사하고 벽은 한옥 텍스처를 사용.
 
 ## Cloudflare Workers and R2
 
-Use worker.mjs as the entry point. Bind MAPS to an R2 bucket containing seoul.lqm,
-landmarks.lqb, basemap.bin.gz, tree_atlas.lqa and leaf_atlas.lqa at its root. Bind ASSETS to a separate static
-directory containing index.html, the browser JS modules and
-node_modules/solid-js/dist/solid.js at the path used by the import map.
-Keep map binaries and build tools out of that directory.
+- `worker.mjs`는 정적 자산(`ASSETS` 바인딩, `dist/`)만 서빙하는 Worker입니다. GET/HEAD 외에는 405를 반환하고, `dist/_headers`의 CSP는 앱 번들과 공개 R2 오리진만 허용합니다.
+- 지도 바이너리 5종(`seoul.<hash>.lqm`, `landmarks.lqb`, `basemap.bin.gz`, `tree_atlas.lqa`, `leaf_atlas.lqa`)은 전용 공개 R2 버킷에 두고 브라우저가 R2에서 직접 GET/Range 요청합니다. Worker를 프록시하지 않습니다.
+- `mapfiles.js`는 각 파일 URL에 내용 해시 `?v=`를 붙입니다. 팩·아틀라스를 다시 구운 뒤 `node tools/stamp_mapfiles.mjs`로 갱신하고, R2 객체는 `Cache-Control: public, max-age=31536000, immutable`로 올립니다.
+- 배포:
+  ```sh
+  npm run build:web
+  npx wrangler deploy
+  ```
+  `wrangler.jsonc`에는 `name`, `main`, `compatibility_date`, `assets.directory=./dist`만 있습니다(계정 ID·토큰 없음). R2 공개 접근과 CORS(`GET`, `HEAD`, `Range`)는 버킷 설정입니다. `r2.dev`는 개발·간단한 공유용이며 운영에서는 커스텀 도메인 사용을 권장합니다.
+- 로컬 확인은 `node server.mjs`(기본 43970, `LQM_REMOTE=1`이면 R2 주소를 그대로 사용)를 쓰고, `node verify-worker.mjs`로 Worker 동작을 검사합니다.
 
-The viewer uses explicit, single, closed byte ranges. Preserve 206 and Content-Range.
-Serve gzip members as raw bytes without Content-Encoding. Map responses allow
-five minutes of browser caching. Publish each bake under a fresh release hostname
-or version all five URLs together to avoid mixing offsets across releases.
-No edge cache is assumed. Run node verify-worker.mjs for local mock tests.
+## 라이선스
+
+코드는 [MIT](LICENSE) © 2026 fifteenmania 입니다. 지도 데이터와 원본 LocationQuest에서 파생된 에셋은 각 출처의 라이선스·이용 조건을 따릅니다.

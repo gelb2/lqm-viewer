@@ -1,0 +1,17 @@
+[project]
+name = "lqm-viewer"
+version = "0.1.0"
+description = "Baked 3D map tile pack builder and metadata tools for the LQM viewer"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "mapbox-earcut>=1.0.3",
+    "matplotlib>=3.8",
+    "numpy>=2.0",
+    "pillow>=10.0",
+]
+
+[tool.uv]
+package = false

@@ -1,8 +1,10 @@
 node_modules/
+.venv/
+__pycache__/
+*.pyc
 seoul.lqm
 *.png
 *.log
-__pycache__/
 basemap.bin.gz
 .lqm-cache/
 landmarks.lqb

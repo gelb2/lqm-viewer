@@ -13,7 +13,7 @@ import mapbox_earcut as earcut
 from matplotlib.path import Path as MPath
 import textures as TX
 
-SRC = r"C:/workspace\LocationQuest\game-map\public\cities\seoul\tiles"
+SRC = os.environ.get("LQM_SRC") or str(Path(__file__).resolve().parent.parent / "LocationQuest" / "game-map" / "public" / "cities" / "seoul" / "tiles")
 OUT = os.environ.get("LQM_OUT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "seoul.lqm")
 PAGE = 4096
 BLK = 65536

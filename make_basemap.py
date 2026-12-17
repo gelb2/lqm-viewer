@@ -20,13 +20,14 @@ uint32 terrain indices, float32 xyz water vertices, uint32 water indices) in bas
 terrarium and Overpass inputs under .lqm-cache/basemap).
 """
 import os, sys, gzip, json, math
+from pathlib import Path
 import numpy as np
 import mapbox_earcut as earcut
 from PIL import Image, ImageDraw
 import make_basemap_data as DATA
 from skyline import skyline
 
-SRC = os.environ.get("LQM_SRC") or r"C:/workspace\LocationQuest\game-map\public\cities\seoul\tiles"
+SRC = os.environ.get("LQM_SRC") or str(Path(__file__).resolve().parent.parent / "LocationQuest" / "game-map" / "public" / "cities" / "seoul" / "tiles")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "basemap.bin.gz")
 CACHE = DATA.CACHE
 EXT = DATA.EXT                      # x0, x1, z0, z1 of the real far-field data rectangle

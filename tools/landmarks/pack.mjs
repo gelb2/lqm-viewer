@@ -280,7 +280,7 @@ if (replacedPath) {
     for (let i = 0; i < m.nv; i++) { x0 = Math.min(x0, m.pos[i * 3]); x1 = Math.max(x1, m.pos[i * 3]); z0 = Math.min(z0, m.pos[i * 3 + 2]); z1 = Math.max(z1, m.pos[i * 3 + 2]); }
     return [x0, x1, z0, z1];
   });
-  const SRC = process.env.LQ_TILES || 'C:/workspace/LocationQuest/game-map/public/cities/seoul/tiles';
+  const SRC = process.env.LQ_TILES || new URL('../../../LocationQuest/game-map/public/cities/seoul/tiles/', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
   for (const td of readdirSync(SRC).filter(d => /^-?\d+_-?\d+$/.test(d))) {
     const f = readdirSync(`${SRC}/${td}`).find(f => f.startsWith('structures-') && f.endsWith('.json.gz'));
     if (!f) continue;

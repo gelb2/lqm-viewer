@@ -2,7 +2,8 @@
   "name": "lqm-viewer",
   "private": true,
   "type": "module",
-  "description": "LQM v1 — baked 3D mesh tile pack + immutable state machine (Solid) + WebGPU/WGSL viewer",
+  "description": "LQM 3D map viewer — baked mesh tile pack, immutable state machine, WebGPU/WGSL with WebGL2 fallback",
+  "license": "MIT",
   "scripts": {
     "pack": "python make_lqm.py",
     "start": "node server.mjs",
