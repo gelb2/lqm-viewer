@@ -2,10 +2,11 @@ import sys, os, gzip, json, struct, math, time, zlib, hashlib, re
 sys.stdout.reconfigure(encoding="utf-8")
 import numpy as np
 import mapbox_earcut as earcut
+from matplotlib.path import Path as MPath
 import textures as TX
 
 SRC = r"C:/workspace\LocationQuest\game-map\public\cities\seoul\tiles"
-OUT = r"C:/workspace\lqm-viewer\seoul.lqm"
+OUT = os.environ.get("LQM_OUT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "seoul.lqm")
 PAGE = 4096
 BLK = 65536
 YMAX = 1024.0
@@ -49,21 +50,46 @@ def triangulate(rings):
 def quant_lin(v):
     return np.clip(np.rint(np.asarray(v, dtype=np.float64) / 0.05), 0, 65535).astype(np.uint16)
 
+# Facade coordinates baked into every building vertex (decoded in backend.js):
+#   walls  u = bays + WALL_U0, v = storeys + WALL_V0, both in 1/100 steps (unorm16 * 655.35)
+#   roofs  u, v = metres + ROOF_OFF in 0.05 m steps (unorm16 * 3276.75); the offset keeps tile-local
+#          negative coordinates positive and is a multiple of every roof texture period (8 m / 4 m)
+WALL_U0 = 16.0; WALL_V0 = 8.0; ROOF_OFF = 640.0
+def quant_wall(v, off):
+    return np.clip(np.rint((np.asarray(v, dtype=np.float64) + off) * 100.0), 0, 65535).astype(np.uint16)
+def quant_roof(v):
+    return np.clip(np.rint((np.asarray(v, dtype=np.float64) + ROOF_OFF) / 0.05), 0, 65535).astype(np.uint16)
+
+# kind word: bits 0-1 kind (0 wall, 1 roof, 2 box), 2-4 window family, 5-6 ground floor,
+#            8-15 roof line in storeys when the wall runs on up into a parapet (0: no parapet)
+FAM_HOUSE, FAM_APT, FAM_OFFICE, FAM_CURTAIN, FAM_SHED, FAM_HANOK, FAM_BLANK = 0, 1, 2, 3, 4, 5, 6
+GF_SAME, GF_SHOP, GF_PILOTI, GF_HOUSE = 0, 1, 2, 3
+BAY_TARGET = {FAM_HOUSE: 3.3, FAM_APT: 2.9, FAM_OFFICE: 3.6, FAM_CURTAIN: 1.8, FAM_SHED: 4.5, FAM_HANOK: 2.4, FAM_BLANK: 3.4}
+# mean share of a wall that is glass for each family (the shader uses the same table when windows
+# shrink below a pixel, so the far box colour matches the textured mesh)
+FAM_COVER = {FAM_HOUSE: 0.22, FAM_APT: 0.45, FAM_OFFICE: 0.44, FAM_CURTAIN: 0.78, FAM_SHED: 0.06, FAM_HANOK: 0.0, FAM_BLANK: 0.0}
+GLASS_ALB = np.array([0.055, 0.065, 0.075])
+def kind_word(kind, fam=0, gf=0, roofline=0):
+    return int(kind) | (int(fam) << 2) | (int(gf) << 5) | (min(255, int(roofline)) << 8)
+def tint_of(seed):
+    return 0.9 + 0.2 * ((int(seed) * 37) % 101) / 100.0
+
 class FacadeBuilder:
     """Near-building mesh: 16B interleaved vertex (pos unorm16x4 + facade unorm16x4).
-    facade = (u m / 0.05, v m / 0.05, matId | seed<<6, kind: 0 wall / 1 roof / 2 box LOD rgb)."""
+    facade = (u, v, matId | seed<<6, kind word) with u/v already quantised by the caller."""
     def __init__(self, half=480.0):
         self.half = half; self.chunks = []; self._new()
     def _new(self):
         self.x = []; self.y = []; self.z = []; self.u = []; self.v = []; self.attr = []; self.kind = []; self.idx = []; self.n = 0
-    def add(self, xs, ys, zs, us, vs, tris, mat_id, seed, kind):
-        xs = np.asarray(xs); ys = np.asarray(ys); zs = np.asarray(zs); us = np.asarray(us); vs = np.asarray(vs)
+    def add(self, xs, ys, zs, qu, qv, tris, mat_id, seed, kind):
+        xs = np.asarray(xs); ys = np.asarray(ys); zs = np.asarray(zs)
         tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
         if len(xs) == 0 or len(tris) == 0: return
         if self.n + len(xs) > CHUNK_V:
             self.flush(); base = 0
         else: base = self.n
-        self.x.append(xs); self.y.append(ys); self.z.append(zs); self.u.append(us); self.v.append(vs)
+        self.x.append(xs); self.y.append(ys); self.z.append(zs)
+        self.u.append(np.asarray(qu, dtype=np.uint16)); self.v.append(np.asarray(qv, dtype=np.uint16))
         m16 = int(mat_id) | ((int(seed) & 1023) << 6)
         self.attr.append(np.full(len(xs), m16, dtype=np.uint16))
         self.kind.append(np.full(len(xs), int(kind), dtype=np.uint16))
@@ -75,7 +101,7 @@ class FacadeBuilder:
         u = np.concatenate(self.u); v = np.concatenate(self.v); attr = np.concatenate(self.attr); kind = np.concatenate(self.kind)
         idx = np.concatenate(self.idx); n = len(x)
         pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
-        fac = np.stack([quant_lin(u), quant_lin(v), attr, kind], axis=1).astype("<u2")
+        fac = np.stack([u, v, attr, kind], axis=1).astype("<u2")
         data = np.concatenate([pos, fac], axis=1).astype("<u2").tobytes() + idx.astype("<u2").tobytes()
         self.chunks.append((1, 0, n, len(idx), data, 0))
         self._new()
@@ -164,8 +190,26 @@ def resolve_building(it):
         elif home: ti = 5 if (tone % 4) < 2 else 3 + (tone % 2)
         else: ti = TX.hash_id(rid) % 3
         roof_mid = 12 + TX.ROOF_TILE + ti
+    fam, gf = facade_family(it, style, roof)
     return {"outer": outer, "holes": holes, "style": style, "wall_layer": wall_layer, "roof_mid": roof_mid,
-            "seed": seed, "shape": shape, "rise": rise, "frame": fr}
+            "seed": seed, "shape": shape, "rise": rise, "frame": fr, "fam": fam, "gf": gf}
+
+TRADING = re.compile('근린|판매|업무|숙박|위락|의료')
+def facade_family(it, style, roof):
+    """Window family and ground-floor treatment from the register: use, role, floors, year, shops."""
+    use = it.get("use") or ""; role = it.get("role") or ""
+    floors = int(it.get("floors") or 0); year = int(it.get("year") or 0)
+    trading = bool(it.get("shops")) or bool(TRADING.search(use)) or role in ("retail", "commercial")
+    if roof == "hanok": return FAM_HANOK, GF_SAME
+    if style == 8: return FAM_SHED, GF_SAME
+    if style in (9, 10, 11): return FAM_APT, (GF_SHOP if trading else GF_SAME)
+    if role == "apartments" and floors >= 5: return FAM_APT, GF_SAME
+    if style in (5, 7) and floors >= 3: return FAM_CURTAIN, (GF_SHOP if trading else GF_SAME)
+    if trading and floors >= 3 and "주택" not in use: return FAM_OFFICE, GF_SHOP
+    if "공동주택" in use and floors >= 4 and year >= 1995: return FAM_HOUSE, GF_PILOTI
+    if trading: return FAM_HOUSE, GF_SHOP
+    if "단독주택" in use or role == "house": return FAM_HOUSE, GF_HOUSE
+    return FAM_HOUSE, GF_SAME
 
 def building_boxes(items, terrain, wall_avg, roof_avg):
     """leaf-local boxes relative to tile centre: (x0,x1,z0,z1,base,top, wall_linear_rgb, roof_linear_rgb)."""
@@ -184,7 +228,8 @@ def building_boxes(items, terrain, wall_avg, roof_avg):
         xs = [p[0] for p in outer]; zs = [p[1] for p in outer]
         x0, x1, z0, z1 = min(xs), max(xs), min(zs), max(zs)
         if x1 - x0 < 0.5 or z1 - z0 < 0.5: continue
-        wrgb = wall_avg[info["wall_layer"]]
+        cov = FAM_COVER[info["fam"]]
+        wrgb = (np.asarray(wall_avg[info["wall_layer"]]) * tint_of(info["seed"]) * (1.0 - cov) + GLASS_ALB * cov).tolist()
         rrgb = roof_avg[info["roof_mid"] - 12]
         out.append((x0, x1, z0, z1, baseY - 0.3, baseY + h, wrgb, rrgb))
     return out
@@ -209,7 +254,6 @@ def add_roof(fb, info, outer, baseY, storey_h, roof_y, top_y):
     rise = info["rise"]
     wall_mat = info["wall_layer"]; roof_mat = info["roof_mid"]; seed = info["seed"]
     def world(t, n): return (t * tx + n * nx, t * tz + n * nz)
-    def vm(y): return ((y - baseY) / storey_h) * 3.2 + 8.0
     xs = []; ys = []; zs = []; us = []; vs = []; tris = []
     def emit(verts, itris):
         o = len(xs)
@@ -217,6 +261,8 @@ def add_roof(fb, info, outer, baseY, storey_h, roof_y, top_y):
             x, z = world(t, n)
             xs.append(x); zs.append(z); ys.append(y); us.append(uu); vs.append(vv)
         for tr in itris: tris.append((o + tr[0], o + tr[1], o + tr[2]))
+    def roof_out():
+        fb.add(xs, ys, zs, quant_roof(us), quant_roof(vs), np.array(tris, dtype=np.int64), roof_mat, seed, kind_word(1))
 
     if shape == "gable":
         ov = min(0.42, 0.12 * d + 0.18); ot = 0.16
@@ -226,14 +272,15 @@ def add_roof(fb, info, outer, baseY, storey_h, roof_y, top_y):
         vL = math.hypot(nc - nlo, rise)
         emit([(te0, nlo, roof_y, 0.0, 0.0), (te1, nlo, roof_y, uL, 0.0), (te1, nc, top_y, uL, vL), (te0, nc, top_y, 0.0, vL)], [(0, 1, 2), (0, 2, 3)])
         emit([(te1, nhi, roof_y, 0.0, 0.0), (te0, nhi, roof_y, uL, 0.0), (te0, nc, top_y, uL, vL), (te1, nc, top_y, 0.0, vL)], [(0, 1, 2), (0, 2, 3)])
-        fb.add(xs, ys, zs, us, vs, np.array(tris, dtype=np.int64), roof_mat, seed, 1)
-        # gable end walls continue the facade texture above the eave
+        roof_out()
+        # gable end walls: plain wall surface above the eave (no windows)
+        bw = BAY_TARGET[FAM_BLANK]
         for t_end in (t0, t1):
             gx = []; gy = []; gz = []; gu = []; gv = []
             for (t, n, y, uu) in ((t_end, n0, roof_y, 0.0), (t_end, n1, roof_y, d), (t_end, nc, top_y, d * 0.5)):
                 x, z = world(t, n)
-                gx.append(x); gz.append(z); gy.append(y); gu.append(uu); gv.append(vm(y))
-            fb.add(gx, gy, gz, gu, gv, np.array([(0, 1, 2)], dtype=np.int64), wall_mat, seed, 0)
+                gx.append(x); gz.append(z); gy.append(y); gu.append(uu / bw); gv.append((y - baseY) / storey_h)
+            fb.add(gx, gy, gz, quant_wall(gu, WALL_U0), quant_wall(gv, WALL_V0), np.array([(0, 1, 2)], dtype=np.int64), wall_mat, seed, kind_word(0, FAM_BLANK))
         return True
 
     # hip roof (hanok giwa)
@@ -250,67 +297,165 @@ def add_roof(fb, info, outer, baseY, storey_h, roof_y, top_y):
     emit([(te1, nhi, roof_y, 0.0, 0.0), (te0, nhi, roof_y, uL, 0.0), (r0[0], r0[1], top_y, uL, vL), (r1[0], r1[1], top_y, 0.0, vL)], [(0, 1, 2), (0, 2, 3)])
     emit([(te0, nlo, roof_y, 0.0, 0.0), (te0, nhi, roof_y, nL, 0.0), (r0[0], r0[1], top_y, nL * 0.5, vH)], [(0, 1, 2)])
     emit([(te1, nlo, roof_y, 0.0, 0.0), (te1, nhi, roof_y, nL, 0.0), (r1[0], r1[1], top_y, nL * 0.5, vH)], [(0, 1, 2)])
-    fb.add(xs, ys, zs, us, vs, np.array(tris, dtype=np.int64), roof_mat, seed, 1)
+    roof_out()
     return True
+
+def building_geometry(it, terrain):
+    """Shared per-building numbers: info, base, wall top, roof top, storey height."""
+    info = resolve_building(it)
+    if not info: return None
+    outer = info["outer"]
+    pt = it.get("point") or outer[0]
+    ground = float(terrain.at(pt[0], pt[1]))
+    bY = it.get("baseY")
+    baseY = float(bY) if bY is not None else ground
+    h = float(it.get("heightM") or 0)
+    if not (h > 0): h = 6.0
+    h = min(h, 300.0)
+    h_wall = max(1.0, h - info["rise"])
+    floors = it.get("floors") or 0
+    if floors > 0 and (2.4 < h_wall / floors < 5.2): count = floors
+    else:
+        typical = {FAM_OFFICE: 3.8, FAM_CURTAIN: 3.9, FAM_SHED: 4.5, FAM_HANOK: 3.4}.get(info["fam"], 2.9)
+        count = max(1, round(h_wall / typical))
+    return {"info": info, "ground": ground, "baseY": baseY, "roof_y": baseY + h_wall, "top_y": baseY + h, "storey_h": h_wall / count}
+
+def ring_area2(r):
+    a = 0.0
+    for i in range(len(r)):
+        x0, z0 = r[i]; x1, z1 = r[(i + 1) % len(r)]
+        a += x0 * z1 - x1 * z0
+    return a
+
+PARTY_STEPS = (0.9, 0.2)   # metres out from a wall to look for a neighbour: near it, and flush against it
+def party_walls(geoms):
+    """For every outer-ring edge: None if open, else (roof height of the building standing against it, flush).
+    An edge counts as shared when at least two of three points 0.9 m outside it fall inside a neighbour; it is
+    flush when the same holds 0.2 m out, i.e. the neighbour's wall covers it and it can never be seen."""
+    paths = []; tops = []; boxes = []
+    for g in geoms:
+        if g is None: paths.append(None); tops.append(0.0); boxes.append(None); continue
+        r = np.asarray(g["info"]["outer"], dtype=np.float64)
+        paths.append(MPath(np.vstack([r, r[:1]]), closed=True)); tops.append(g["roof_y"])
+        boxes.append((r[:, 0].min(), r[:, 1].min(), r[:, 0].max(), r[:, 1].max()))
+    CELL = 24.0; grid = {}
+    for i, bx in enumerate(boxes):
+        if bx is None: continue
+        for cx in range(int(math.floor(bx[0] / CELL)), int(math.floor(bx[2] / CELL)) + 1):
+            for cz in range(int(math.floor(bx[1] / CELL)), int(math.floor(bx[3] / CELL)) + 1):
+                grid.setdefault((cx, cz), []).append(i)
+    out = []
+    for i, g in enumerate(geoms):
+        if g is None: out.append(None); continue
+        ring = g["info"]["outer"]; n = len(ring)
+        sign = 1.0 if ring_area2(ring) > 0 else -1.0
+        pts = []
+        for k in range(n):
+            ax, az = ring[k]; bx2, bz = ring[(k + 1) % n]
+            L = math.hypot(bx2 - ax, bz - az)
+            if L < 1e-6: L = 1e-6
+            # outward normal: for counter-clockwise (positive area) rings it is (dz, -dx)
+            for step in PARTY_STEPS:
+                ox = (bz - az) / L * sign * step; oz = -(bx2 - ax) / L * sign * step
+                for t in (0.2, 0.5, 0.8):
+                    pts.append((ax + (bx2 - ax) * t + ox, az + (bz - az) * t + oz))
+        pts = np.asarray(pts)
+        hits = np.zeros(len(pts), dtype=bool); htop = np.full(len(pts), -1e9)
+        bx = boxes[i]; cand = set()
+        for cx in range(int(math.floor((bx[0] - 2) / CELL)), int(math.floor((bx[2] + 2) / CELL)) + 1):
+            for cz in range(int(math.floor((bx[1] - 2) / CELL)), int(math.floor((bx[3] + 2) / CELL)) + 1):
+                cand.update(grid.get((cx, cz), ()))
+        cand.discard(i)
+        for j in cand:
+            bj = boxes[j]
+            if bj[0] > bx[2] + 2 or bj[2] < bx[0] - 2 or bj[1] > bx[3] + 2 or bj[3] < bx[1] - 2: continue
+            inside = paths[j].contains_points(pts)
+            if inside.any():
+                hits |= inside; htop = np.where(inside, np.maximum(htop, tops[j]), htop)
+        res = []
+        for k in range(n):
+            h3 = hits[k * 6:k * 6 + 3]; f3 = hits[k * 6 + 3:k * 6 + 6]
+            if h3.sum() >= 2:
+                top = float(htop[k * 6:k * 6 + 6][np.concatenate([h3, f3])].max())
+                res.append((top, bool(f3.sum() >= 2)))
+            else:
+                res.append(None)
+        out.append(res)
+    return out
 
 def building_mesh_near(items, terrain):
     fb = FacadeBuilder(480.0)
-    for it in items:
-        info = resolve_building(it)
-        if not info: continue
-        outer = info["outer"]; holes = info["holes"]
+    geoms = [building_geometry(it, terrain) for it in items]
+    party = party_walls(geoms)
+    stats = {"edges": 0, "party": 0}
+    for g, pw in zip(geoms, party):
+        if g is None: continue
+        info = g["info"]; outer = info["outer"]; holes = info["holes"]
         wall_mat = info["wall_layer"]; roof_mat = info["roof_mid"]; seed = info["seed"]
-        pt = it.get("point") or outer[0]
-        ground = float(terrain.at(pt[0], pt[1]))
-        bY = it.get("baseY")
-        baseY = float(bY) if bY is not None else ground
-        h = float(it.get("heightM") or 0)
-        if not (h > 0): h = 6.0
-        h = min(h, 300.0)
-        rise = info["rise"]
-        h_wall = max(1.0, h - rise)
-        floors = it.get("floors") or 0
-        count = floors if (floors > 0 and (2.4 < h_wall / floors < 5.2)) else max(1, round(h_wall / 3.2))
-        storey_h = h_wall / count
-        roof_y = baseY + h_wall
-        top_y = baseY + h
-        bottom = min(baseY - TX.FACADE_SKIRT, ground - 0.3)
-        vb = ((bottom - baseY) / storey_h) * 3.2 + 8.0
-        vt = ((roof_y - baseY) / storey_h) * 3.2 + 8.0
-        rings = [outer] + holes
-        vx = []; vy = []; vz = []; vu = []; vv = []; tris = []
-        def flush_walls():
-            nonlocal vx, vy, vz, vu, vv, tris
-            if vx:
-                fb.add(vx, vy, vz, vu, vv, np.array(tris, dtype=np.int64), wall_mat, seed, 0)
-            vx = []; vy = []; vz = []; vu = []; vv = []; tris = []
-        for rg in rings:
+        fam = info["fam"]; gf = info["gf"]
+        baseY = g["baseY"]; roof_y = g["roof_y"]; top_y = g["top_y"]; storey_h = g["storey_h"]
+        bottom = min(baseY - TX.FACADE_SKIRT, g["ground"] - 0.3)
+        flat_roof = info["shape"] == "flat"
+        parapet = 0.0
+        if flat_roof and fam not in (FAM_HANOK, FAM_SHED):
+            parapet = 1.0 if roof_y - baseY > 9.0 else 0.6
+        def vst(y): return (y - baseY) / storey_h
+        roofline = int(round(vst(roof_y))) if parapet > 0 else 0
+        wall_top = roof_y + parapet
+        vx = []; vy = []; vz = []; qu = []; qv = []; tris = []; kinds = []
+        def quad(ax, az, bx2, bz, y0, y1, u0, u1, v0, v1, kw):
+            o = len(vx)
+            vx.extend([ax, bx2, bx2, ax]); vz.extend([az, bz, bz, az]); vy.extend([y0, y0, y1, y1])
+            qu.extend(quant_wall([u0, u1, u1, u0], WALL_U0)); qv.extend(quant_wall([v0, v0, v1, v1], WALL_V0))
+            tris.extend([(o, o + 1, o + 2), (o, o + 2, o + 3)]); kinds.append(kw)
+        def flush():
+            # one add() per kind word so the packed kind stays per-vertex
+            nonlocal vx, vy, vz, qu, qv, tris, kinds
+            for kw in sorted(set(kinds)):
+                sel = [q for q, k in enumerate(kinds) if k == kw]
+                ix = []; ex = []; ey = []; ez = []; eu = []; ev = []
+                for q in sel:
+                    o = len(ex)
+                    for c in range(4):
+                        src = q * 4 + c
+                        ex.append(vx[src]); ey.append(vy[src]); ez.append(vz[src]); eu.append(qu[src]); ev.append(qv[src])
+                    ix.extend([(o, o + 1, o + 2), (o, o + 2, o + 3)])
+                fb.add(ex, ey, ez, eu, ev, np.array(ix, dtype=np.int64), wall_mat, seed, kw)
+            vx = []; vy = []; vz = []; qu = []; qv = []; tris = []; kinds = []
+        rings = [(outer, pw)] + [(h, None) for h in holes]
+        for rg, rpw in rings:
             n = len(rg)
-            for i in range(n):
-                ax, az = rg[i]; bx2, bz = rg[(i + 1) % n]
+            for k in range(n):
+                ax, az = rg[k]; bx2, bz = rg[(k + 1) % n]
                 span = math.hypot(bx2 - ax, bz - az)
                 if span < 0.08: continue
-                if len(vx) + 4 > CHUNK_V - 8: flush_walls()
-                o = len(vx)
-                vx += [ax, bx2, bx2, ax]; vz += [az, bz, bz, az]
-                vy += [bottom, bottom, roof_y, roof_y]
-                vu += [0.0, span, span, 0.0]; vv += [vb, vb, vt, vt]
-                tris += [(o, o + 1, o + 2), (o, o + 2, o + 3)]
-        flush_walls()
-        if info["shape"] == "flat":
-            flat, cap = triangulate(rings)
+                if len(vx) + 12 > CHUNK_V - 16: flush()
+                stats["edges"] += 1
+                efam = fam if span >= 1.6 else FAM_BLANK
+                nb = max(1, int(round(span / BAY_TARGET[efam])))
+                u1 = float(nb) if efam != FAM_BLANK else span / BAY_TARGET[FAM_BLANK]
+                split = bottom; flush_wall = False
+                epw = rpw[k] if rpw is not None else None
+                if epw is not None:
+                    stats["party"] += 1
+                    split = min(max(epw[0], bottom), roof_y); flush_wall = epw[1]
+                # the wall runs on above the roof as a parapet; the shader knows the roof line from the kind word
+                # a flush party wall is covered by the neighbour's own wall: drawing both would only z-fight
+                if split > bottom + 0.05 and not flush_wall:
+                    quad(ax, az, bx2, bz, bottom, split, 0.0, u1, vst(bottom), vst(split), kind_word(0, FAM_BLANK, 0, roofline))
+                if wall_top > split + 0.05:
+                    quad(ax, az, bx2, bz, split, wall_top, 0.0, u1, vst(split), vst(wall_top), kind_word(0, efam, gf, roofline))
+        flush()
+        rings_only = [outer] + holes
+        if flat_roof or not add_roof(fb, info, outer, baseY, storey_h, roof_y, top_y):
+            flat, cap = triangulate(rings_only)
             if len(cap):
                 cx = [p[0] for p in flat]; cz = [p[1] for p in flat]; cy = [roof_y] * len(flat)
                 ct = [(int(t[0]), int(t[1]), int(t[2])) for t in cap.reshape(-1, 3)]
-                fb.add(cx, cy, cz, list(cx), list(cz), np.array(ct, dtype=np.int64), roof_mat, seed, 1)
-        else:
-            if not add_roof(fb, info, outer, baseY, storey_h, roof_y, top_y):
-                flat, cap = triangulate(rings)
-                if len(cap):
-                    cx = [p[0] for p in flat]; cz = [p[1] for p in flat]; cy = [roof_y] * len(flat)
-                    ct = [(int(t[0]), int(t[1]), int(t[2])) for t in cap.reshape(-1, 3)]
-                    fb.add(cx, cy, cz, list(cx), list(cz), np.array(ct, dtype=np.int64), roof_mat, seed, 1)
+                fb.add(cx, cy, cz, quant_roof(cx), quant_roof(cz), np.array(ct, dtype=np.int64), roof_mat, seed, kind_word(1))
+    PARTY_STATS[0] += stats["edges"]; PARTY_STATS[1] += stats["party"]
     return fb.finish()
+PARTY_STATS = [0, 0]
 
 def build_grounds(d, terrain):
     cm = ColoredMesh()
@@ -321,16 +466,16 @@ def build_grounds(d, terrain):
                 rings = [clean_ring(r)] + [clean_ring(h) for h in (it.get("holes") or []) if h and len(h) >= 4]
                 cm.poly(rings, off, terrain, col, mat)
     surf = d.get("surface") or {}
-    poly(surf.get("green") or [], 0.35, (0.16, 0.40, 0.20), 1)        # grass / park
-    poly(surf.get("water") or [], 0.45, (0.10, 0.33, 0.62), 2)       # water
-    poly(surf.get("riverZone") or [], 0.32, (0.09, 0.28, 0.50), 2)
+    poly(surf.get("green") or [], 0.35, (0.30, 0.41, 0.22), 1)        # grass / park
+    poly(surf.get("water") or [], 0.45, (0.16, 0.33, 0.36), 2)       # water
+    poly(surf.get("riverZone") or [], 0.32, (0.16, 0.33, 0.36), 2)
     mob = d.get("mobility") or {}
-    for k in ("roads", "bikePaths", "bridges"): poly(mob.get(k) or [], 0.62, (0.30, 0.32, 0.36), 3)   # asphalt
+    for k in ("roads", "bikePaths", "bridges"): poly(mob.get(k) or [], 0.62, (0.36, 0.37, 0.38), 3)   # asphalt
     st = d.get("street") or {}
-    poly(st.get("roadSurfaces") or [], 0.85, (0.24, 0.26, 0.30), 4)   # paved area
-    poly(st.get("crosswalks") or [], 1.05, (0.88, 0.90, 0.92), 5)     # paint
+    poly(st.get("roadSurfaces") or [], 0.85, (0.56, 0.54, 0.50), 4)   # paved area
+    poly(st.get("crosswalks") or [], 1.05, (0.86, 0.86, 0.84), 5)     # paint
     poly(st.get("humps") or [], 1.20, (0.88, 0.66, 0.22), 5)
-    poly(st.get("parkingLots") or [], 0.85, (0.26, 0.28, 0.32), 4)
+    poly(st.get("parkingLots") or [], 0.85, (0.44, 0.45, 0.46), 4)
     if cm.n == 0: return []
     # chunk if > 65535 verts (rare)
     return [pack_colored(cm, 5)]
@@ -566,6 +711,7 @@ atlas_stored, atlas_raw, atlas_meta = TX.build_atlas()
 WALL_AVG = atlas_meta['wall_avg']; ROOF_AVG = atlas_meta['roof_avg']
 print('atlas raw %.2fMB stored %.2fMB' % (len(atlas_raw)/1e6, len(atlas_stored)/1e6))
 dirs = sorted(dd for dd in os.listdir(SRC) if os.path.isdir(os.path.join(SRC, dd)))
+if os.environ.get("LQM_ONLY"): dirs = [dd for dd in dirs if dd in os.environ["LQM_ONLY"].split(",")]
 leaf_entries = []   # (level, tx, tz, payload, partCount)
 leaf_terrain = {}   # (tx,tz) -> Terrain
 leaf_boxes_world = {}
@@ -632,4 +778,5 @@ with open(OUT, "wb") as f:
     f.write(b"\0" * (atlas_off - pos))
     f.write(atlas_stored)
 raw_total = sum(m[0] for m in block_meta) + len(atlas_raw); comp_total = sum(m[1] for m in block_meta) + atlas_stored_len
+print(f"party walls {PARTY_STATS[1]}/{PARTY_STATS[0]} edges ({100.0*PARTY_STATS[1]/max(1,PARTY_STATS[0]):.1f}%)")
 print(f"PACK {OUT} {file_bytes/1e6:.2f} MB entries={len(entries)} (L0=156 L1..={len(entries)-156}) blocks={len(block_meta)} raw {raw_total/1e6:.2f}MB stored {comp_total/1e6:.2f}MB (atlas raw {len(atlas_raw)/1e6:.2f}MB stored {atlas_stored_len/1e6:.2f}MB) build {time.time()-t0:.1f}s")

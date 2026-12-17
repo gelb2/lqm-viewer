@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { chromium } from './node_modules/playwright-core/index.mjs';
 const GPU_ARGS = process.env.FORCE_WEBGL
   ? ['--disable-features=WebGPU,Vulkan,WebGPUService', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
@@ -7,7 +8,7 @@ const page = await browser.newPage({ viewport: { width: 1500, height: 900 } });
 const errors = [];
 page.on('pageerror', e => errors.push('pageerror: ' + e.message));
 page.on('console', m => { if (m.type() === 'error') errors.push('console: ' + m.text().slice(0, 200)); });
-await page.goto('http://127.0.0.1:43970/', { waitUntil: 'load' });
+await page.goto('http://127.0.0.1:' + (process.env.PORT || 43970) + '/', { waitUntil: 'load' });
 await page.waitForTimeout(5000);
 const cam = () => page.evaluate(() => {
   const v = window.__v, c = v.state.camera, o = c.offset, r = v.camDist();
@@ -37,6 +38,6 @@ await page.click('#compass'); await page.waitForTimeout(700); console.log('compa
 await page.click('#c-home'); await page.waitForTimeout(1000); console.log('home', JSON.stringify(await cam()));
 await page.mouse.move(cx - 50, cy + 60); await page.waitForTimeout(200);
 console.log('coord:', await page.textContent('#coord'));
-await page.screenshot({ path: 'C:/workspace/lqm-viewer/solid-ui.png' });
+await page.screenshot({ path: fileURLToPath(new URL('solid-ui.png', import.meta.url)) });
 console.log('errors', errors.slice(0, 5));
 await browser.close();

@@ -7,8 +7,8 @@ LocationQuest(서울 156타일 레이어 JSON)에서 3D 지오메트리를 빌�
 
 ```sh
 npm install                # solid-js(런타임, ~7KB) + playwright-core(검증용)
-python make_lqm.py         # 원본 타일 JSON → seoul.lqm (약 30초)
-node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, 없으면 자동 WebGL2 폴백)
+python make_lqm.py         # 원본 타일 JSON → seoul.lqm (약 100초; LQM_OUT=경로, LQM_ONLY=타일,타일 로 일부만)
+node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, 없으면 자동 WebGL2 폴백; PORT=, LQM_PACK=다른 팩)
 ```
 
 `make_lqm.py`의 `SRC`는 LocationQuest 저장소의 `game-map/public/cities/seoul/tiles`를 가리킵니다.
@@ -37,13 +37,23 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
   - 비동기 완료는 항상 이벤트로 환류하며, 자원 등록은 커밋 직전에만 수행해 sweep이 in-flight 자원을 건드리지 않음.
   - Solid `createSignal`(WorldState) + `createMemo`(HUD) + `createEffect`(DOM 텍스트/스타일) — 프레임 루프는 Solid 밖 rAF에서 `advance → render → (140ms) schedule`.
   - 조작: 좌드래그 이동, 우드래그 회전/기울기, 휠 커서 기준 확대, 더블클릭 fly-to, WASD/QE/RF, 나침반·2D/3D·홈·전체 화면·축척·좌표.
-- **`textures.py` (원본 파사드 텍스처 파이프라인 이식·오프라인 베이크)**: 원본 `facade-material.js`의 `facadeTile`/`wallPattern`, `spatial.js`의 `hashId`/`buildingStyle`/`districtPalette`, `facade-grid.js`의 그리드 규칙을 그대로 포팅해 빌드 타임에 텍스처를 굽습니다.
-  - 벽 12종(원본 `districtPalette`: 벽돌 적/갈, 타일, 석재, 스타코×2, 유리 2종, 패널, 타워 3종) + 한옥 벽 1종(회벽·석재 기단·목재 기둥/들보·창호 격자). 원본과 같은 12m×9.6m 타일, 5열×3행 창(창 18×22px = 1.69×1.65m, 2.4m 간격), 패턴별 줄눈·창틀·유리·차양·벽돌 창살까지 동일 규칙.
+- **`textures.py` (원본 팔레트·벽 패턴 이식, 오프라인 베이크)**: 원본 `spatial.js`의 `hashId`/`buildingStyle`/`districtPalette`와 `facade-material.js`의 `wallPattern`을 포팅해 빌드 타임에 텍스처를 굽습니다.
+  - 벽 표면 12종(원본 `districtPalette`: 벽돌 적/갈, 타일, 석재, 스타코×2, 유리 2종, 패널, 타워 3종) + 한옥 벽 1종. **창은 굽지 않는다**: 벽 텍스처는 줄눈·패턴·풍화 얼룩만 있는 표면이고(3칸×3층 반복), 창은 셰이더가 벽마다 배치한다.
   - 지붕 22종: `districtPalette.roof` 평지붕 12종, 단독주택 `flatColors` 4종, 기와 6종(`tileColors`).
-  - 알파 포함 RGBA8 밉체인을 선형 공간이 아닌 표시 공간에서 평균내고, 마지막 1×1 밉을 원거리 상자 LOD 색으로 베이크 → **확대/축소 시 건물 색이 바뀌지 않음**.
+  - 텍스처는 sRGB로 저장하고 GPU가 샘플 때 디코드한다. 밉체인과 마지막 1×1(원거리 상자 LOD 색)은 **선형 공간에서** 평균낸다.
+- **`make_lqm.py` 건물 베이크**: 벽마다 창 배치에 필요한 값을 정점에 굽는다.
+  - 창 계열(`facade_family`, 등록 용도·역할·층수·연도·상가 유무): 주택·빌라 / 아파트(발코니) / 업무·상업(띠창) / 커튼월 / 창고·공장 / 한옥 / 무창.
+  - 1층 처리: 상가(유리 전면+간판 띠+일부 셔터) / 필로티(1995년 이후 4층 이상 공동주택) / 단독주택 현관문.
+  - 칸 나누기: 벽 길이를 계열별 목표 칸 폭(주택 3.3m, 아파트 2.9m, 업무 3.6m, 커튼월 1.8m, 창고 4.5m, 한옥 2.4m)으로 정수 등분해 `u`=칸 수로 굽는다. 창이 모서리에서 잘리지 않고 칸 가운데에 온다. 1.6m 미만 벽은 무창.
+  - 맞벽: 벽 바깥 0.9m에 이웃 건물이 있으면 이웃 지붕 높이까지 무창으로 나누고, 0.2m에도 있으면(완전히 붙은 벽) 그 부분은 아예 그리지 않는다(어차피 안 보이고 겹치면 z-fighting).
+  - 평지붕은 벽을 0.6~1.0m 더 올려 파라펫을 만든다(정점 추가 없음, 지붕선은 kind 상위 바이트).
+- **`shading.js` (두 백엔드 공통 조명·파사드, WGSL/GLSL 한 쌍)**:
+  - 조명은 원본 `lighting-profile.json` day 프로필: 해 `#fff0da`×9/π(고도 40°, 남남서), 반구광 `#9dc0f5`/`#a3977f`×1.1/π, 하늘 반사 0.5, 노출 1.05, ACES + 원본 `atmosphere.js` 커스텀 곡선(S커브·스플릿 톤·하이라이트 압축). 모두 선형 공간에서 계산하고 마지막에 한 번 인코드. 안개는 원본 대기색 `#a3bfdf` 지수 안개, 배경도 같은 색을 톤매핑한 값.
+  - 파사드: 칸·층 좌표로 창을 그린다. 같은 칸은 위아래로 같은 창 종류(실제 건물처럼 세로로 정렬), 창마다 커튼·블라인드·빈 방이 다르고, 유리는 하늘·거리 반사(프레넬)+햇빛 반짝임, 창틀·창턱·층 슬래브 띠·지면 접촉 음영, 파라펫 코핑.
+  - 칸이 화면에서 몇 픽셀 이하가 되면 계열별 평균 유리 비율로 섞은 평균색으로 사라진다. 상자 LOD 색도 같은 표(`FAM_COVER`, `GLASS_ALB`)로 구워서 **확대/축소 시 건물 색이 바뀌지 않는다**.
 - **`backend.js`**: `pickBackend(stage, atlas)` → WebGPU/WGSL(어댑터 있으면) 또는 WebGL2/GLSL ES 3.00(자동 폴백). 같은 자원 빌더 API(`makeUbo/buildTerrain/buildColored/buildBuilding/buildTrees/buildPoints/render`).
-  두 백엔드 모두 `texture_2d_array`/`sampler2DArray` 2개(벽 13층 512px, 지붕 22층 256px)를 밉맵+repeat+선형 필터로 샘플. 벽 UV는 원본과 동일하게 `u/12m`, `(y-baseY)/층고/3`(1개 층 = 텍스처 1행), 지붕은 평지붕 8m·기와 4m 반복. 벽에 비 흘림·지면 스플래시만 절차적으로 약하게 가산.
-  `kind`: 0 벽(`matId`=벽 레이어), 1 지붕(`matId-12`=지붕 레이어), 2 상자 LOD(`fac.xyz`=선형 평균색).
+  `texture_2d_array`/`sampler2DArray` 2개(벽 13층 512px, 지붕 22층 256px, sRGB 포맷)를 밉맵+repeat+선형 필터로 샘플. 면 법선은 카메라 기준 상대 좌표의 미분으로 구한다(월드 좌표 x≈-11700m에서는 f32가 1mm 단위라 근접 시 법선이 픽셀마다 튀었다).
+  겹치는 원천 외곽선 때문에 몇 mm 차이로 겹친 벽은 건물마다 `seed & 7` × 1.2cm만큼 카메라 쪽으로 당겨 한쪽이 항상 이기게 한다.
 - **`pack.js`**: LQM 팩 Range 로더(64KB 블록 gzip 해제·LRU 캐시), 파트 파서, CPU 디코더, 아틀라스 로더(팩 끝의 gzip 아틀라스 Range 요청·해제·밉체인 파싱).
 - **`math.js`**: 벡터·투영/뷰 행렬.
 
@@ -53,7 +63,10 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
 - 헤더 페이지 → 타일 디렉터리(32B/엔트리: level, tx, tz, partCount, flags, firstBlock, blockCount, payloadBytes) → 블록 테이블(12B) → 데이터 블록. 헤더 offset 64: `atlasOff(Q), atlasStored(Q), atlasRaw(Q), codec(B)` — 블록 뒤 4096 정렬 위치에 gzip 아틀라스(벽 13×512px + 지붕 22×256px RGBA8 밉체인, raw 25.86MB → 저장 1.56MB).
 - 타일 payload: 헤드 32B + 파트 테이블 20B×N(`kind, pal, scale, count, indexCount, byteOffset, byteLength`) + 파트 데이터.
   - `0` 표고 격자: `u32 cols, u32 rows, u16 dm[cols*rows]`
-  - `1` 건물: 인터리브 16B/정점 = `unorm16x4` 위치(8B) + `unorm16x4` facade(8B: 벽 = u·v 0.05m 단위 표면 좌표(v=8m 오프셋 + (y-baseY)/층고×3.2) + `matId | seed<<6` + kind 0, 지붕 = 평면 좌표 + 지붕 matId + kind 1, 상자 = RGB 선형 평균색 + kind 2) + `u16` 인덱스. `pal 0` = 근접 메시(scale 0): 벽 선택은 원본 `buildingStyle()` 그대로, `roof=pitched`는 박공지붕, `roof=hanok`은 한옥 벽+기와 우진각지붕(벽 높이에서 rise만큼 빼서 지붕 정점까지 원래 높이 유지), 평지붕은 캡. `pal 1` = 상자(scale 1~3, 면적·높이로 솎아냄, 벽면=벽 텍스처 평균색·윗면=지붕 텍스처 평균색). 64KB 블록 경계 정렬. 팩 크기 274.8MB(아틀라스 포함) / 88.22MB stored(4,168블록).
+  - `1` 건물: 인터리브 16B/정점 = `unorm16x4` 위치(8B) + `unorm16x4` facade(8B) + `u16` 인덱스.
+    - facade.xy: 벽 = (칸 수 + 16, 층 수 + 8) × 100 (셰이더 `×655.35`), 지붕 = (미터 + 640) / 0.05 (셰이더 `×3276.75`; 640m 오프셋은 타일 로컬 음수 좌표가 0으로 잘리지 않게 하고 지붕 텍스처 주기 8m·4m의 배수), 상자 = 선형 RGB.
+    - facade.z: `matId | seed<<6`. facade.w(kind word): bit 0-1 kind(0 벽, 1 지붕, 2 상자), bit 2-4 창 계열, bit 5-6 1층 처리, bit 8-15 지붕선(층 수, 파라펫이 있을 때).
+    - `pal 0` = 근접 메시(scale 0): 벽 재질은 원본 `buildingStyle()` 그대로, `roof=pitched`는 박공지붕(박공벽은 무창), `roof=hanok`은 한옥 벽+기와 우진각지붕, 평지붕은 캡+파라펫. `pal 1` = 상자(scale 1~3, 면적·높이로 솎아냄, 벽면=벽 평균색과 유리를 계열별 비율로 섞고 건물별 색조를 곱한 색, 윗면=지붕 평균색). 64KB 블록 경계 정렬. 팩 크기 281.6MB(아틀라스 포함) / 100.36MB stored(4,243블록).
   - `2` 수목 인스턴스(8B), `3` 시설점 인스턴스(8B)
   - `4` 랜드마크 컬러 메시(위치 unorm16x4 + rgba unorm8x4 + 인덱스) — 남산서울타워(타일 `-12_0`, dir flags bit0)
   - `5` 지면 컬러 메시(같은 레이아웃, alpha=재질ID: 1 잔디·2 물·3 아스팔트·4 포장·5 페인트)
@@ -69,5 +82,6 @@ node server.mjs            # http://127.0.0.1:43970/  (WebGPU 있으면 WGSL, �
 ## 알려진 한계
 
 - 원경 전체 도시(약 59타일, 약 1.8M tris)는 데스크톱 기준이며 모바일 60fps 예산에는 아직 무겁다(먼 거리 백드롭/병합 필요).
-- 텍스처는 원본의 런타임 캔버스 절차 텍스처를 그대로 베이크한 것(사진 텍스처·법선맵·창 내부 방 묘사·야간 발광 레이어는 미이식).
+- 그림자맵·환경맵·후처리 패스는 없다(성능 우선). 해·하늘·반사는 셰이더 안 상수로 근사하고, 시간대는 day 하나다.
+- 창 배치는 등록 용도와 해시로 정한 규칙이고 실제 건물의 창 위치는 아니다. 법선맵·실외기·방범창 같은 입체 부속과 야간 발광은 없다.
 - 원본은 `roof=hanok` 건물을 별도 한옥 전용 모델로 대체하지만, 여기서는 지붕만 기와 우진각으로 근사하고 벽은 한옥 텍스처를 사용.

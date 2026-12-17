@@ -1,6 +1,7 @@
 // Rendering backends: WebGPU/WGSL (primary) and WebGL2/GLSL ES 3.00 (automatic fallback).
 import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances, staticCone, staticOcta } from './pack.js';
+import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, GLSL_LIGHT, GLSL_FACADE, CLEAR } from './shading.js';
 const CONE_V = staticCone(), OCTA_V = staticOcta();
 // ======================================================================
 // WebGPU / WGSL backend
@@ -16,91 +17,82 @@ struct Global {
 @group(0) @binding(0) var<uniform> G: Global;
 struct Tile { origin: vec4<f32>, misc: vec4<f32> };
 @group(1) @binding(0) var<uniform> T: Tile;
-fn lit(n: vec3<f32>) -> f32 { return 0.58 + 0.24 * max(n.y, 0.0) + 0.52 * max(dot(n, normalize(G.sun.xyz)), 0.0); }
-fn hash21(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453); }
-fn vnoise(p: vec2<f32>) -> f32 {
-  let i = floor(p); let f = fract(p); let u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash21(i), hash21(i + vec2<f32>(1.0, 0.0)), u.x), mix(hash21(i + vec2<f32>(0.0, 1.0)), hash21(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
-}
-fn applyFog(c: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
-  let d = length(w - G.camPos.xyz);
-  let f = clamp((d - G.fog.w) / max(G.fog2.x - G.fog.w, 1.0), 0.0, 1.0);
-  return mix(c, G.fog.rgb, f);
-}
+${WGSL_HASH}
+${WGSL_LIGHT}
 fn ditherDiscard(p: vec2<f32>, alpha: f32) {
   let dth = fract(sin(dot(floor(p), vec2<f32>(12.9898, 78.233))) * 43758.5453);
   if (dth > alpha) { discard; }
 }`;
-const WGSL_BUILDING = WGSL_GLOBAL + `
+const WGSL_BUILDING = WGSL_GLOBAL + WGSL_FACADE + `
 @group(0) @binding(1) var tWalls: texture_2d_array<f32>;
 @group(0) @binding(2) var tRoofs: texture_2d_array<f32>;
 @group(0) @binding(3) var atlasSamp: sampler;
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) h: f32, @location(2) fac: vec4<f32> };
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) h: f32, @location(2) fac: vec4<f32>, @location(3) rel: vec3<f32> };
 @vertex fn vs(@location(0) q: vec4<f32>, @location(1) fac: vec4<f32>) -> VSOut {
   var o: VSOut;
   let p = vec3<f32>(T.origin.x + q.x * T.origin.z, q.y * 1024.0, T.origin.y + q.z * T.origin.z);
-  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.h = q.y * 1024.0; o.fac = fac;
+  // overlapping footprints in the source data leave walls a few millimetres apart; pulling each building
+  // towards the camera by its own step (seed & 7, 1.2 cm each) makes one of them win every pixel
+  let sb = (u32(fac.z * 65535.0 + 0.5) >> 6u) & 7u;
+  let pz = p + normalize(G.camPos.xyz - p) * (f32(sb) * 0.012);
+  o.pos = G.viewProj * vec4<f32>(pz, 1.0); o.wpos = p; o.h = q.y * 1024.0; o.fac = fac; o.rel = p - G.camPos.xyz;
   return o;
 }
-@fragment fn fs(i: VSOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
-  var n = normalize(cross(dpdx(i.wpos), dpdy(i.wpos)));
-  if (!ff) { n = -n; }
-  ditherDiscard(i.pos.xy, T.origin.w);
+@fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
+  // every derivative and texture read happens here, in uniform control flow, before any branch or discard.
+  // The face normal comes from the camera-relative position: world coordinates near x = -11700 m only resolve
+  // to a millimetre in f32, which close up is as large as a pixel's step and speckles the normal.
+  let n = faceCamRel(normalize(cross(dpdx(i.rel), dpdy(i.rel))), i.rel);
   let m = u32(i.fac.z * 65535.0 + 0.5);
   let matId = i32(m & 63u);
-  let seed = f32((m >> 6u) & 1023u);
-  let kind = i32(i.fac.w * 65535.0 + 0.5);
-  let uv = i.fac.xy * 3276.75;
-  // sample both arrays in uniform control flow (explicit gradients); select by kind below
-  let wallP = vec2<f32>(uv.x / 12.0, (uv.y - 8.0) / 9.6);
-  let cWall = textureSampleGrad(tWalls, atlasSamp, wallP, clamp(matId, 0, 12), dpdx(wallP), dpdy(wallP)).rgb;
-  let isTile = matId >= 28;
-  let roofP = select(uv / 8.0, uv / 4.0, isTile);
-  let roofL = clamp(matId - 12, 0, 21);
-  let cRoof = textureSampleGrad(tRoofs, atlasSamp, roofP, roofL, dpdx(roofP), dpdy(roofP)).rgb;
-  var base = vec3<f32>(0.60, 0.60, 0.58);
-  if (kind == 2) {
-    base = i.fac.xyz;
-  } else if (kind == 1) {
-    base = cRoof;
-  } else {
-    let vM = uv.y - 8.0;
-    base = cWall;
-    let streak = smoothstep(0.55, 0.86, vnoise(vec2<f32>(uv.x * 1.6 + seed * 0.17, vM * 0.09 + seed * 0.31)));
-    base = base * (1.0 - 0.08 * streak);
-    let splash = 1.0 - smoothstep(0.25, 1.6, vM);
-    base = mix(base, base * vec3<f32>(0.74, 0.72, 0.69), splash * 0.35);
-  }
-  return vec4<f32>(applyFog(base * lit(n), i.wpos), 1.0);
+  let seedU = (m >> 6u) & 1023u;
+  let kw = u32(i.fac.w * 65535.0 + 0.5);
+  let kind = kw & 3u; let fam = (kw >> 2u) & 7u; let gf = (kw >> 5u) & 3u; let roofLine = f32(kw >> 8u);
+  let wuv = i.fac.xy * 655.35 - vec2<f32>(16.0, 8.0);      // bays, storeys
+  let fw = fwidth(wuv);
+  let tP = select(wuv / 3.0, wuv / vec2<f32>(5.0, 3.0), fam == 5u);
+  let cWall = textureSampleGrad(tWalls, atlasSamp, tP, clamp(matId, 0, 12), dpdx(tP), dpdy(tP)).rgb;
+  let ruv = i.fac.xy * 3276.75;                              // metres (+640)
+  let roofP = select(ruv / 8.0, ruv / 4.0, matId >= 28);
+  let cRoof = textureSampleGrad(tRoofs, atlasSamp, roofP, clamp(matId - 12, 0, 21), dpdx(roofP), dpdy(roofP)).rgb;
+  ditherDiscard(i.pos.xy, T.origin.w);
+  let V = normalize(-i.rel);
+  var rad: vec3<f32>;
+  if (kind == 2u) { rad = shade(i.fac.xyz, n); }
+  else if (kind == 1u) { rad = shade(cRoof, n); }
+  else { rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V); }
+  return finish(rad, i.wpos, i.pos.xy);
 }`;
 const WGSL_COLORED = WGSL_GLOBAL + `
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec4<f32> };
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec4<f32>, @location(2) rel: vec3<f32> };
 @vertex fn vs(@location(0) q: vec4<f32>, @location(1) col: vec4<f32>) -> VSOut {
   var o: VSOut;
   let p = vec3<f32>(T.origin.x + q.x * T.origin.z, q.y * 1024.0, T.origin.y + q.z * T.origin.z);
-  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.col = col;
+  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.col = col; o.rel = p - G.camPos.xyz;
   return o;
 }
-@fragment fn fs(i: VSOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
-  var n = normalize(cross(dpdx(i.wpos), dpdy(i.wpos)));
-  if (!ff) { n = -n; }
+@fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
+  let n = faceCamRel(normalize(cross(dpdx(i.rel), dpdy(i.rel))), i.rel);
   ditherDiscard(i.pos.xy, T.origin.w);
-  var base = i.col.rgb;
+  var alb = srgb2lin(i.col.rgb);
   let mat = floor(i.col.a * 255.0 + 0.5);
   if (mat > 0.5 && mat < 1.5) {
     let g = vnoise(i.wpos.xz * 0.35) * 0.6 + vnoise(i.wpos.xz * 1.3) * 0.4;
-    base = base * (0.72 + 0.56 * g);
+    alb = mix(vec3<f32>(dot(alb, vec3<f32>(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g);
   } else if (mat > 1.5 && mat < 2.5) {
     let tm = G.sun.w;
-    let w = sin(i.wpos.x * 0.055 + tm * 1.25) * sin(i.wpos.z * 0.048 - tm * 0.95);
-    let w2 = vnoise(i.wpos.xz * 0.12 + vec2<f32>(tm * 0.35, -tm * 0.22));
-    base = mix(base, vec3<f32>(0.30, 0.55, 0.80), 0.22 + 0.16 * w);
-    base = base + vec3<f32>(0.35, 0.42, 0.50) * pow(max(0.0, w2 * 0.55 + w * 0.45), 5.0) * 0.55;
-    return vec4<f32>(applyFog(base * (0.86 + 0.38 * max(n.y, 0.0)), i.wpos), 1.0);
+    let rip = vec2<f32>(sin(i.wpos.x * 0.35 + tm * 1.3) * 0.5 + vnoise(i.wpos.xz * 0.6 + vec2<f32>(tm * 0.4, 0.0)) - 0.5,
+                        sin(i.wpos.z * 0.29 - tm * 1.1) * 0.5 + vnoise(i.wpos.zx * 0.7 - vec2<f32>(tm * 0.3, 0.0)) - 0.5) * 0.05;
+    let nw = normalize(vec3<f32>(rip.x, 1.0, rip.y));
+    let V = normalize(-i.rel);
+    let R = reflect(-V, nw);
+    let F = 0.02 + 0.98 * pow(1.0 - max(dot(nw, V), 0.0), 5.0);
+    let rad = alb * ambient(nw) * 0.7 * (1.0 - F) + skyRad(R) * F + SUN_COL * 0.6 * pow(max(dot(R, SUN_DIR), 0.0), 400.0);
+    return finish(rad, i.wpos, i.pos.xy);
   } else if (mat > 2.5 && mat < 4.5) {
-    base = base * (0.86 + 0.28 * vnoise(i.wpos.xz * 1.8));
+    alb = alb * (0.86 + 0.24 * vnoise(i.wpos.xz * 1.8)) * (0.94 + 0.12 * vnoise(i.wpos.xz * 0.07));
   }
-  return vec4<f32>(applyFog(base * lit(n), i.wpos), 1.0);
+  return finish(shade(alb, n), i.wpos, i.pos.xy);
 }`;
 const WGSL_TERRAIN = WGSL_GLOBAL + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) h: f32 };
@@ -112,10 +104,15 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
   let n = normalize(i.nrm);
-  let t = clamp((i.h - 5.0) / 90.0, 0.0, 1.0);
-  var base = mix(vec3<f32>(0.11, 0.13, 0.115), vec3<f32>(0.17, 0.20, 0.15), t);
-  base = base * (0.82 + 0.36 * (vnoise(i.wpos.xz * 0.06) * 0.6 + vnoise(i.wpos.xz * 0.25) * 0.4));
-  return vec4<f32>(applyFog(base * lit(n), i.wpos), 1.0);
+  let nz = vnoise(i.wpos.xz * 0.06) * 0.6 + vnoise(i.wpos.xz * 0.25) * 0.4;
+  // built-up ground (lanes, yards, concrete) below the hills; woodland up the slopes
+  let wood = clamp(smoothstep(62.0, 105.0, i.h + nz * 20.0) + smoothstep(0.93, 0.80, n.y), 0.0, 1.0);
+  let built = vec3<f32>(0.16, 0.155, 0.14) * (0.85 + 0.3 * nz);
+  // tree crowns: clumps a few metres across, dark gaps between them, sunlit tops a shade yellower
+  let q = vec2<f32>(i.wpos.x * 0.8 - i.wpos.z * 0.6, i.wpos.x * 0.6 + i.wpos.z * 0.8);
+  let cn = vnoise(q * 0.13) * 0.5 + vnoise(q * 0.37 + vec2<f32>(17.0, 3.0)) * 0.35 + vnoise(q * 0.9) * 0.15;
+  let forest = mix(vec3<f32>(0.024, 0.044, 0.018), vec3<f32>(0.066, 0.100, 0.035), smoothstep(0.28, 0.78, cn)) * (0.8 + 0.4 * nz);
+  return finish(shade(mix(built, forest, wood), n), i.wpos, i.pos.xy);
 }`;
 const WGSL_TREE = WGSL_GLOBAL + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32> };
@@ -127,12 +124,12 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let wp = inst.xyz + p * s;
   o.pos = G.viewProj * vec4<f32>(wp, 1.0); o.wpos = wp; o.nrm = nrm;
   let k = u32(sp) % 6u;
-  var greens = array<vec3<f32>, 6>(vec3<f32>(0.23, 0.54, 0.32), vec3<f32>(0.28, 0.60, 0.37), vec3<f32>(0.20, 0.48, 0.29), vec3<f32>(0.32, 0.62, 0.39), vec3<f32>(0.25, 0.57, 0.35), vec3<f32>(0.29, 0.59, 0.38));
+  var greens = array<vec3<f32>, 6>(vec3<f32>(0.035, 0.075, 0.022), vec3<f32>(0.045, 0.090, 0.028), vec3<f32>(0.030, 0.062, 0.020), vec3<f32>(0.060, 0.100, 0.030), vec3<f32>(0.040, 0.082, 0.032), vec3<f32>(0.055, 0.085, 0.026));
   o.col = greens[k];
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
-  return vec4<f32>(applyFog(i.col * (0.78 + 0.38 * lit(normalize(i.nrm))), i.wpos), 1.0);
+  return finish(shade(i.col, normalize(i.nrm)), i.wpos, i.pos.xy);
 }`;
 const WGSL_POINT = WGSL_GLOBAL + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec3<f32> };
@@ -141,12 +138,12 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let wp = inst.xyz + p * 1.25;
   o.pos = G.viewProj * vec4<f32>(wp, 1.0); o.wpos = wp;
   let k = u32(inst.w + 0.5);
-  var cols = array<vec3<f32>, 3>(vec3<f32>(1.0, 0.82, 0.40), vec3<f32>(0.31, 0.63, 1.0), vec3<f32>(1.0, 0.35, 0.35));
+  var cols = array<vec3<f32>, 3>(vec3<f32>(1.0, 0.65, 0.13), vec3<f32>(0.08, 0.33, 1.0), vec3<f32>(1.0, 0.10, 0.10));
   o.col = cols[min(k, 2u)];
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
-  return vec4<f32>(applyFog(i.col, i.wpos), 1.0);
+  return finish(i.col * 0.9, i.wpos, i.pos.xy);
 }`;
 
 async function makeWGPU(device, stage, atlas) {
@@ -156,7 +153,7 @@ async function makeWGPU(device, stage, atlas) {
   const ctx = canvas.getContext('webgpu');
   ctx.configure({ device, format: fmt, alphaMode: 'opaque' });
   function mkTexArray(arr, size, layers, levels) {
-    const tex = device.createTexture({ size: [size, size, layers], format: 'rgba8unorm', mipLevelCount: levels, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    const tex = device.createTexture({ size: [size, size, layers], format: 'rgba8unorm-srgb', mipLevelCount: levels, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     for (let lv = 0; lv < levels; lv++) {
       const w = size >> lv;
       for (let l = 0; l < layers; l++) device.queue.writeTexture({ texture: tex, mipLevel: lv, origin: [0, 0, l] }, arr[lv][l], { bytesPerRow: w * 4, rowsPerImage: w }, { width: w, height: w, depthOrArrayLayers: 1 });
@@ -244,7 +241,7 @@ async function makeWGPU(device, stage, atlas) {
       const swap = ctx.getCurrentTexture().createView();
       const enc = device.createCommandEncoder();
       const pass = enc.beginRenderPass({
-        colorAttachments: [{ view: msaaView, resolveTarget: swap, clearValue: { r: 0.043, g: 0.055, b: 0.075, a: 1 }, loadOp: 'clear', storeOp: 'discard' }],
+        colorAttachments: [{ view: msaaView, resolveTarget: swap, clearValue: { r: CLEAR[0], g: CLEAR[1], b: CLEAR[2], a: 1 }, loadOp: 'clear', storeOp: 'discard' }],
         depthStencilAttachment: { view: depthView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
       });
       pass.setBindGroup(0, gbg);
@@ -276,68 +273,69 @@ async function makeWGPU(device, stage, atlas) {
 // ======================================================================
 const GLS_PRE = `#version 300 es
 precision highp float;
+precision highp int;
 uniform mat4 uVP; uniform vec4 uCam; uniform vec4 uSun; uniform vec4 uFog; uniform vec4 uFog2; uniform vec4 uOrigin; uniform vec4 uMisc; uniform float uAlpha;
-float lit(vec3 n) { return 0.58 + 0.24 * max(n.y, 0.0) + 0.52 * max(dot(n, normalize(uSun.xyz)), 0.0); }
-float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y); }
-vec3 applyFog(vec3 c, vec3 w) { float d = length(w - uCam.xyz); return mix(c, uFog.rgb, clamp((d - uFog.w) / max(uFog2.x - uFog.w, 1.0), 0.0, 1.0)); }
-`;
+` + GLSL_LIGHT;
 const GL_B_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec4 aPos; layout(location=1) in vec4 aFac;
-uniform mat4 uVP; uniform vec4 uOrigin;
-out vec3 vW; out float vH; out vec4 vFac;
-void main() { vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z); vW = p; vH = p.y; vFac = aFac; gl_Position = uVP * vec4(p, 1.0); }`;
-const GL_B_FS = GLS_PRE + `
-uniform highp sampler2DArray uWalls; uniform highp sampler2DArray uRoofs;
-in vec3 vW; in float vH; in vec4 vFac; out vec4 oC;
+uniform mat4 uVP; uniform vec4 uOrigin; uniform vec4 uCam;
+out vec3 vW; out float vH; out vec4 vFac; out vec3 vRel;
 void main() {
-  vec3 n = normalize(cross(dFdx(vW), dFdy(vW))); if (!gl_FrontFacing) n = -n;
+  vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z); vW = p; vH = p.y; vFac = aFac; vRel = p - uCam.xyz;
+  uint sb = (uint(floor(aFac.z * 65535.0 + 0.5)) >> 6u) & 7u;
+  gl_Position = uVP * vec4(p + normalize(uCam.xyz - p) * (float(sb) * 0.012), 1.0);
+}`;
+const GL_B_FS = GLS_PRE + GLSL_FACADE + `
+uniform highp sampler2DArray uWalls; uniform highp sampler2DArray uRoofs;
+in vec3 vW; in float vH; in vec4 vFac; in vec3 vRel; out vec4 oC;
+void main() {
+  vec3 n = faceCamRel(normalize(cross(dFdx(vRel), dFdy(vRel))), vRel);
+  uint m = uint(floor(vFac.z * 65535.0 + 0.5));
+  int matId = int(m & 63u);
+  uint seedU = (m >> 6u) & 1023u;
+  uint kw = uint(floor(vFac.w * 65535.0 + 0.5));
+  uint kind = kw & 3u, fam = (kw >> 2u) & 7u, gf = (kw >> 5u) & 3u; float roofLine = float(kw >> 8u);
+  vec2 wuv = vFac.xy * 655.35 - vec2(16.0, 8.0);
+  vec2 fw = fwidth(wuv);
+  vec2 tP = fam == 5u ? wuv / vec2(5.0, 3.0) : wuv / 3.0;
+  vec3 cWall = textureGrad(uWalls, vec3(tP, float(clamp(matId, 0, 12))), dFdx(tP), dFdy(tP)).rgb;
+  vec2 ruv = vFac.xy * 3276.75;
+  vec2 roofP = matId >= 28 ? ruv / 4.0 : ruv / 8.0;
+  vec3 cRoof = textureGrad(uRoofs, vec3(roofP, float(clamp(matId - 12, 0, 21))), dFdx(roofP), dFdy(roofP)).rgb;
   float dth = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453);
   if (dth > uOrigin.w) discard;
-  int m = int(floor(vFac.z * 65535.0 + 0.5));
-  int matId = m & 63;
-  float seed = float((m >> 6) & 1023);
-  int kind = int(floor(vFac.w * 65535.0 + 0.5));
-  vec2 uv = vFac.xy * 3276.75;
-  vec3 base = vec3(0.60, 0.60, 0.58);
-  if (kind == 2) {
-    base = vFac.xyz;
-  } else if (kind == 1) {
-    if (matId >= 28) { base = texture(uRoofs, vec3(uv / 4.0, float(matId - 12))).rgb; }
-    else { base = texture(uRoofs, vec3(uv / 8.0, float(matId - 12))).rgb; }
-  } else {
-    float vM = uv.y - 8.0;
-    base = texture(uWalls, vec3(uv.x / 12.0, vM / 9.6, float(matId))).rgb;
-    float streak = smoothstep(0.55, 0.86, vnoise(vec2(uv.x * 1.6 + seed * 0.17, vM * 0.09 + seed * 0.31)));
-    base *= 1.0 - 0.08 * streak;
-    float splash = 1.0 - smoothstep(0.25, 1.6, vM);
-    base = mix(base, base * vec3(0.74, 0.72, 0.69), splash * 0.35);
-  }
-  oC = vec4(applyFog(base * lit(n), vW), 1.0);
+  vec3 V = normalize(-vRel);
+  vec3 rad;
+  if (kind == 2u) rad = shade(vFac.xyz, n);
+  else if (kind == 1u) rad = shade(cRoof, n);
+  else rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V);
+  oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
 const GL_C_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec4 aPos; layout(location=1) in vec4 aCol;
-uniform mat4 uVP; uniform vec4 uOrigin;
-out vec3 vW; out vec4 vCol;
-void main() { vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z); vW = p; vCol = aCol; gl_Position = uVP * vec4(p, 1.0); }`;
+uniform mat4 uVP; uniform vec4 uOrigin; uniform vec4 uCam;
+out vec3 vW; out vec4 vCol; out vec3 vRel;
+void main() { vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z); vW = p; vCol = aCol; vRel = p - uCam.xyz; gl_Position = uVP * vec4(p, 1.0); }`;
 const GL_C_FS = GLS_PRE + `
-in vec3 vW; in vec4 vCol; out vec4 oC;
+in vec3 vW; in vec4 vCol; in vec3 vRel; out vec4 oC;
 void main() {
-  vec3 n = normalize(cross(dFdx(vW), dFdy(vW))); if (!gl_FrontFacing) n = -n;
-  vec3 base = vCol.rgb; float mat = floor(vCol.a * 255.0 + 0.5);
-  if (mat > 0.5 && mat < 1.5) { float g = vnoise(vW.xz * 0.35) * 0.6 + vnoise(vW.xz * 1.3) * 0.4; base *= 0.72 + 0.56 * g; }
+  vec3 n = faceCamRel(normalize(cross(dFdx(vRel), dFdy(vRel))), vRel);
+  vec3 alb = srgb2lin(vCol.rgb); float mat = floor(vCol.a * 255.0 + 0.5);
+  if (mat > 0.5 && mat < 1.5) { float g = vnoise(vW.xz * 0.35) * 0.6 + vnoise(vW.xz * 1.3) * 0.4; alb = mix(vec3(dot(alb, vec3(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g); }
   else if (mat > 1.5 && mat < 2.5) {
     float tm = uSun.w;
-    float w = sin(vW.x * 0.055 + tm * 1.25) * sin(vW.z * 0.048 - tm * 0.95);
-    float w2 = vnoise(vW.xz * 0.12 + vec2(tm * 0.35, -tm * 0.22));
-    base = mix(base, vec3(0.30, 0.55, 0.80), 0.22 + 0.16 * w);
-    base += vec3(0.35, 0.42, 0.50) * pow(max(0.0, w2 * 0.55 + w * 0.45), 5.0) * 0.55;
-    oC = vec4(applyFog(base * (0.86 + 0.38 * max(n.y, 0.0)), vW), 1.0); return;
-  } else if (mat > 2.5 && mat < 4.5) { base *= 0.86 + 0.28 * vnoise(vW.xz * 1.8); }
-  oC = vec4(applyFog(base * lit(n), vW), 1.0);
+    vec2 rip = vec2(sin(vW.x * 0.35 + tm * 1.3) * 0.5 + vnoise(vW.xz * 0.6 + vec2(tm * 0.4, 0.0)) - 0.5,
+                    sin(vW.z * 0.29 - tm * 1.1) * 0.5 + vnoise(vW.zx * 0.7 - vec2(tm * 0.3, 0.0)) - 0.5) * 0.05;
+    vec3 nw = normalize(vec3(rip.x, 1.0, rip.y));
+    vec3 V = normalize(-vRel);
+    vec3 R = reflect(-V, nw);
+    float F = 0.02 + 0.98 * pow(1.0 - max(dot(nw, V), 0.0), 5.0);
+    vec3 rad = alb * ambient(nw) * 0.7 * (1.0 - F) + skyRad(R) * F + SUN_COL * 0.6 * pow(max(dot(R, SUN_DIR), 0.0), 400.0);
+    oC = finish(rad, vW, gl_FragCoord.xy); return;
+  } else if (mat > 2.5 && mat < 4.5) { alb *= (0.86 + 0.24 * vnoise(vW.xz * 1.8)) * (0.94 + 0.12 * vnoise(vW.xz * 0.07)); }
+  oC = finish(shade(alb, n), vW, gl_FragCoord.xy);
 }`;
 const GL_T_VS = `#version 300 es
 precision highp float;
@@ -348,10 +346,14 @@ void main() { vec3 wp = vec3(aPos.x + uMisc.x, aPos.y, aPos.z + uMisc.y); vW = w
 const GL_T_FS = GLS_PRE + `
 in vec3 vW; in vec3 vN; in float vH; out vec4 oC;
 void main() {
-  vec3 n = normalize(vN); float t = clamp((vH - 5.0) / 90.0, 0.0, 1.0);
-  vec3 base = mix(vec3(0.11, 0.13, 0.115), vec3(0.17, 0.20, 0.15), t);
-  base *= 0.82 + 0.36 * (vnoise(vW.xz * 0.06) * 0.6 + vnoise(vW.xz * 0.25) * 0.4);
-  oC = vec4(applyFog(base * lit(n), vW), 1.0);
+  vec3 n = normalize(vN);
+  float nz = vnoise(vW.xz * 0.06) * 0.6 + vnoise(vW.xz * 0.25) * 0.4;
+  float wood = clamp(smoothstep(62.0, 105.0, vH + nz * 20.0) + smoothstep(0.93, 0.80, n.y), 0.0, 1.0);
+  vec3 built = vec3(0.16, 0.155, 0.14) * (0.85 + 0.3 * nz);
+  vec2 q = vec2(vW.x * 0.8 - vW.z * 0.6, vW.x * 0.6 + vW.z * 0.8);
+  float cn = vnoise(q * 0.13) * 0.5 + vnoise(q * 0.37 + vec2(17.0, 3.0)) * 0.35 + vnoise(q * 0.9) * 0.15;
+  vec3 forest = mix(vec3(0.024, 0.044, 0.018), vec3(0.066, 0.100, 0.035), smoothstep(0.28, 0.78, cn)) * (0.8 + 0.4 * nz);
+  oC = finish(shade(mix(built, forest, wood), n), vW, gl_FragCoord.xy);
 }`;
 const GL_TREE_VS = `#version 300 es
 precision highp float;
@@ -362,13 +364,13 @@ void main() {
   float sp = floor(aInst.w / 100.0 + 0.5); float sc = aInst.w - sp * 100.0; float s = 0.55 + sc * 0.17;
   vec3 wp = aInst.xyz + aPos * s; vW = wp; vN = aNrm;
   int k = int(mod(sp, 6.0));
-  vec3 greens[6] = vec3[6](vec3(0.23,0.54,0.32), vec3(0.28,0.60,0.37), vec3(0.20,0.48,0.29), vec3(0.32,0.62,0.39), vec3(0.25,0.57,0.35), vec3(0.29,0.59,0.38));
+  vec3 greens[6] = vec3[6](vec3(0.035, 0.075, 0.022), vec3(0.045, 0.090, 0.028), vec3(0.030, 0.062, 0.020), vec3(0.060, 0.100, 0.030), vec3(0.040, 0.082, 0.032), vec3(0.055, 0.085, 0.026));
   vCol = greens[k];
   gl_Position = uVP * vec4(wp, 1.0);
 }`;
 const GL_TREE_FS = GLS_PRE + `
 in vec3 vW; in vec3 vN; in vec3 vCol; out vec4 oC;
-void main() { oC = vec4(applyFog(vCol * (0.78 + 0.38 * lit(normalize(vN))), vW), 1.0); }`;
+void main() { oC = finish(shade(vCol, normalize(vN)), vW, gl_FragCoord.xy); }`;
 const GL_POINT_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec4 aInst;
@@ -377,13 +379,13 @@ out vec3 vW; out vec3 vCol;
 void main() {
   vec3 wp = aInst.xyz + aPos * 1.25; vW = wp;
   int k = int(aInst.w + 0.5);
-  vec3 cols[3] = vec3[3](vec3(1.0,0.82,0.40), vec3(0.31,0.63,1.0), vec3(1.0,0.35,0.35));
+  vec3 cols[3] = vec3[3](vec3(1.0, 0.65, 0.13), vec3(0.08, 0.33, 1.0), vec3(1.0, 0.10, 0.10));
   vCol = cols[min(k, 2)];
   gl_Position = uVP * vec4(wp, 1.0);
 }`;
 const GL_POINT_FS = GLS_PRE + `
 in vec3 vW; in vec3 vCol; out vec4 oC;
-void main() { oC = vec4(applyFog(vCol, vW), 1.0); }`;
+void main() { oC = finish(vCol * 0.9, vW, gl_FragCoord.xy); }`;
 
 function makeWGL(stage, atlas) {
   const canvas = document.createElement('canvas');
@@ -402,7 +404,7 @@ function makeWGL(stage, atlas) {
   function texArray(arr, size, layers, levels) {
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, levels, gl.RGBA8, size, size, layers);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, levels, gl.SRGB8_ALPHA8, size, size, layers);
     for (let lv = 0; lv < levels; lv++) {
       const w = size >> lv;
       for (let l = 0; l < layers; l++) gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, lv, 0, 0, l, w, w, 1, gl.RGBA, gl.UNSIGNED_BYTE, arr[lv][l]);
@@ -483,7 +485,7 @@ function makeWGL(stage, atlas) {
     render(st) {
       const { vp, eye, now, tiles, landmarks } = st;
       gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.clearColor(0.043, 0.055, 0.075, 1); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.clearColor(CLEAR[0], CLEAR[1], CLEAR[2], 1); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
       let tris = 0;
       for (const td of tiles) {

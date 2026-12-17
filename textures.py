@@ -3,9 +3,10 @@
 Faithful port of `game-map/src/world-real/facade-material.js` (facadeTile,
 wallPattern) + `mapped/spatial.js` (hashId, buildingStyle, districtPalette) +
 `mapped/facade-grid.js` (facadeGrid, facadeWindow). Outputs a gzip-able atlas
-blob with two RGBA8 sRGB texture arrays (walls 512px x 13 layers, roofs 256px x
-22 layers) with full mip chains, plus linear average colours per layer for the
-far box LOD.
+blob with two RGBA8 sRGB texture arrays (wall surfaces 512px x 13 layers, roofs
+256px x 22 layers) with full mip chains built in linear light, plus linear average
+colours per layer for the far box LOD. Windows are not painted: the building shader
+lays them out per wall from the bay/storey coordinates baked into each vertex.
 """
 import math, re, gzip, struct
 import numpy as np
@@ -14,9 +15,9 @@ FACADE_GRID = {'size': 128, 'width': 12.0, 'height': 9.6, 'rows': 3, 'columns': 
 FACADE_SKIRT = 1.2
 
 DISTRICT_PALETTE = [
-    {'facade': '#9c5f48', 'roof': '#5f8a66', 'trim': '#cbb79a', 'pattern': 'brick', 'frame': '#e6e3da'},
+    {'facade': '#965a4b', 'roof': '#5f8a66', 'trim': '#cbb79a', 'pattern': 'brick', 'frame': '#e6e3da'},
     {'facade': '#c6bfac', 'roof': '#67896c', 'trim': '#a89f8b', 'pattern': 'tile', 'frame': '#4b504e'},
-    {'facade': '#80503f', 'roof': '#6f7a70', 'trim': '#b79f86', 'pattern': 'brick', 'frame': '#dcd9cf'},
+    {'facade': '#7a4a40', 'roof': '#6f7a70', 'trim': '#b79f86', 'pattern': 'brick', 'frame': '#dcd9cf'},
     {'facade': '#a7a59f', 'roof': '#7d807b', 'trim': '#8b8983', 'pattern': 'stone', 'frame': '#33393b'},
     {'facade': '#dcd6c8', 'roof': '#8b8e88', 'trim': '#b9a78b', 'pattern': 'stucco', 'frame': '#3c4244'},
     {'facade': '#59626a', 'roof': '#83878a', 'trim': '#3f474d', 'pattern': 'glass', 'frame': '#2a3034'},
@@ -191,40 +192,21 @@ def _wall_pattern(c, pal, size):
     elif pat == 'stucco':
         for at in range(26):
             line(hash_id('drip' + str(at)) % size, 0, 0.7, 20 + hash_id('run' + str(at)) % 60, '#5a4f3c16')
-    trim = pal['trim']
-    for row in range(FACADE_GRID['rows']):
-        line(0, _facade_window(row, 0)['y'] + 30, size, 3.0 if pat == 'glass' else 1.6, trim)
 
 
-def facade_tile(index, size=WALL_SIZE):
-    """Port of facade-material.js facadeTile(palette, index, 'color')."""
+def wall_surface(index, size=WALL_SIZE):
+    """Wall surface only (no painted windows or storey trims): the shader lays windows out per wall.
+    The tile covers 3 bays x 3 storeys (~10 m x 9 m), close to the original 12 m x 9.6 m scale."""
     pal = DISTRICT_PALETTE[index]
-    pat = pal['pattern']
     g = FACADE_GRID
     c = Canvas(size, pal['facade'])
-    for i in range(850):
-        noise = hash_id('%d,%d' % (index, i))
-        col = '#efdfb024' if noise % 3 == 0 else '#322d2616'
-        c.rect(noise % g['size'], (noise >> 14) % g['size'], (noise % 3 + 1) * 0.4, 0.4, col)
     _wall_pattern(c, pal, g['size'])
-    for row in range(g['rows']):
-        wy = _facade_window(row, 0)['y']
-        if pat == 'glass':
-            c.rect(0, wy + 1, g['size'], 20, '#4d6a73')
-        for col in range(g['columns']):
-            w = _facade_window(row, col)
-            x, y = w['x'], w['y']
-            c.rect(x, y, 18, 22, pal['frame'])
-            c.rect(x + 1.4, y + 1.6, 15.2, 18.6, ['#31474b', '#2b3c40', '#3a4c4c'][(row + col * 2 + index) % 3])
-            c.rect(x + 1.4, y + 1.6, 15.2, 5, '#68848588')
-            c.rect(x + 8.4, y + 1.6, 1.2, 18.6, pal['frame'])
-            if pat == 'brick' and col % 2 == 0:
-                post = 1.0
-                while post < 18:
-                    c.rect(x + post, y + 11, 0.5, 10, '#cfd2cc')
-                    post += 2.4
-                c.rect(x, y + 11, 18, 0.7, '#cfd2cc')
-    return c.rgb8()
+    img = c.rgb8().astype(np.float64)
+    # soft weathering at three scales instead of single-pixel specks, so a repeated tile does not read as
+    # wallpaper and close up the wall does not sparkle
+    n = _tile_noise(size, 6, 300 + index) * 0.5 + _tile_noise(size, 24, 340 + index) * 0.3 + _tile_noise(size, 96, 380 + index) * 0.2
+    img *= (0.92 + 0.14 * n)[:, :, None]
+    return np.clip(np.rint(img), 0, 255).astype(np.uint8)
 
 
 def hanok_tile(size=WALL_SIZE):
@@ -337,27 +319,24 @@ def tile_roof_tile(hexcol, size=ROOF_SIZE):
 
 
 def mip_chain(rgb8):
-    """Flip vertically (row 0 = bottom of facade / v=0) and build display-space mips.
-    Textures are sampled as raw bytes (no sRGB decode) and the far box colour is the
-    mean of the same space, so zooming between box LOD and textured mesh keeps colour."""
-    rgb = rgb8[::-1].astype(np.float64)
-    h, w, _ = rgb.shape
-    img = np.concatenate([rgb, np.full((h, w, 1), 255.0)], axis=2)  # RGBA8
+    """Flip vertically (row 0 = bottom of facade / v=0) and build mips in linear light.
+    Textures are uploaded as sRGB (the GPU decodes on sampling); averaging in linear keeps distant
+    facades from darkening, and the 1x1 level is the linear average used by the far box LOD."""
+    lin = srgb_to_lin(rgb8[::-1])
     levels = []
-    avg = None
     while True:
-        b = np.clip(np.rint(img), 0, 255).astype(np.uint8)
-        levels.append(b)
-        if img.shape[0] == 1:
-            avg = b.reshape(4)[:3].astype(np.float64) / 255.0
+        s8 = lin_to_srgb8(lin)
+        levels.append(np.concatenate([s8, np.full(s8.shape[:2] + (1,), 255, dtype=np.uint8)], axis=2))
+        if lin.shape[0] == 1:
+            avg = lin.reshape(3).astype(np.float64)
             break
-        img = (img[0::2, 0::2] + img[0::2, 1::2] + img[1::2, 0::2] + img[1::2, 1::2]) * 0.25
+        lin = (lin[0::2, 0::2] + lin[0::2, 1::2] + lin[1::2, 0::2] + lin[1::2, 1::2]) * 0.25
     return levels, avg
 
 
 def build_atlas():
     """Returns (stored_bytes_gz, raw_bytes, meta)."""
-    wall_rgb = [facade_tile(i) for i in range(12)] + [hanok_tile()]
+    wall_rgb = [wall_surface(i) for i in range(12)] + [hanok_tile()]
     roof_rgb = ([flat_roof_tile(DISTRICT_PALETTE[i]['roof'], 100 + i) for i in range(12)]
                 + [flat_roof_tile(FLAT_COLORS[i], 200 + i) for i in range(4)]
                 + [tile_roof_tile(TILE_COLORS[i]) for i in range(6)])

@@ -1,0 +1,423 @@
+// Shading shared by both GPU backends: one daylight model, one facade model, written once in WGSL and once in GLSL.
+//
+// Light follows the original LocationQuest "day" profile (lighting-profile.json):
+// sun #fff0da at 9 / pi, sky hemisphere #9dc0f5 over #a3977f at 1.1 / pi, mirrored sky at 0.5,
+// exposure 1.05, ACES filmic plus the original's custom curve (atmosphere.js), and the air colour #a3bfdf as haze.
+// Everything is computed in linear light; textures are sRGB (decoded by the GPU) and the result is encoded once.
+//
+// Facades: walls carry (bays, storeys) coordinates and a kind word (window family, ground floor, parapet) baked by
+// make_lqm.py. The shader draws the windows per bay: the same column type runs up the wall, each pane gets its own
+// curtains or blinds, glass mirrors the sky, ground floors become shop fronts, piloti or doors, and walls against a
+// neighbour stay blank. Once a bay is smaller than a few pixels everything fades to the family's mean colour, the
+// same colour the far box LOD is baked with.
+
+const lin = h => { const v = [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255); return v.map(c => c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)); };
+const mul = (a, k) => a.map(x => x * k);
+const norm = a => { const l = Math.hypot(...a); return a.map(x => x / l); };
+
+const SUN_EL = 40 * Math.PI / 180, SUN_AZ = norm([-0.35, 0.94]);   // from the south-south-west (+z is south)
+export const LIGHT = {
+  sunDir: norm([Math.cos(SUN_EL) * SUN_AZ[0], Math.sin(SUN_EL), Math.cos(SUN_EL) * SUN_AZ[1]]),
+  sun: mul(lin('#fff0da'), 9 / Math.PI),
+  hemiSky: mul(lin('#9dc0f5'), 1.1 / Math.PI), hemiGround: mul(lin('#a3977f'), 1.1 / Math.PI),
+  envSky: mul([0.22, 0.36, 0.58], 0.5), envGround: mul([0.30, 0.30, 0.26], 0.5),
+  zenith: lin('#2f70b8'), horizon: lin('#b9d3e4'), low: lin('#d9dccf'), ground: lin('#6a6a5e'),
+  haze: lin('#a3bfdf'), hazeDensity: 0.00006, exposure: 1.05,
+};
+// palette frame colours (textures.py DISTRICT_PALETTE order, then hanok)
+const FRAMES = ['#e6e3da', '#4b504e', '#dcd9cf', '#33393b', '#3c4244', '#2a3034', '#7d6a50', '#4c5c63', '#59646a', '#59605f', '#4d575b', '#555b58', '#4a3324'].map(lin);
+export const FAM_COVER = [0.22, 0.45, 0.44, 0.78, 0.06, 0.0, 0.0, 0.0];   // make_lqm.py FAM_COVER
+export const GLASS_ALB = [0.055, 0.065, 0.075];                         // make_lqm.py GLASS_ALB
+const SIGNS = [[0.62, 0.06, 0.05], [0.06, 0.16, 0.50], [0.80, 0.55, 0.05], [0.05, 0.32, 0.14], [0.82, 0.82, 0.80], [0.30, 0.07, 0.38], [0.75, 0.25, 0.03], [0.02, 0.02, 0.025]];
+
+// ---- JS port of the tone curve, for the clear colour (sky haze behind everything) ----
+function aces(c) {
+  const e = LIGHT.exposure / 0.6; c = c.map(x => x * e);
+  const mi = [[0.59719, 0.35458, 0.04823], [0.07600, 0.90834, 0.01566], [0.02840, 0.13383, 0.83777]];
+  const mo = [[1.60475, -0.53108, -0.07367], [-0.10208, 1.10813, -0.00605], [-0.00327, -0.07276, 1.07602]];
+  const mv = (m, v) => m.map(r => r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
+  let v = mv(mi, c);
+  v = v.map(x => (x * (x + 0.0245786) - 0.000090537) / (x * (0.983729 * x + 0.4329510) + 0.238081));
+  return mv(mo, v).map(x => Math.min(1, Math.max(0, x)));
+}
+export function toneMap(c) {
+  let t = aces(c);
+  t = t.map(x => x + (x * x * (3 - 2 * x) - x) * 0.48).map(x => Math.max(x - 0.005, 0) / 0.995);
+  const l = 0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2];
+  const s = Math.min(1, Math.max(0, (l - 0.02) / 0.48)), k = s * s * (3 - 2 * s);
+  const lo = [0.90, 0.98, 1.12], hi = [1.03, 1.005, 0.96];
+  t = t.map((x, i) => Math.min(1, Math.max(0, x * (lo[i] + (hi[i] - lo[i]) * k))));
+  return t.map(x => { let s2 = Math.pow(Math.max(x, 1e-6), 1 / 2.2); s2 -= Math.max(0, s2 - 0.85) * 0.37; return s2; });   // display value
+}
+export const CLEAR = toneMap(LIGHT.haze);
+
+// ---------------------------------------------------------------- WGSL
+const w3 = a => `vec3<f32>(${a.map(x => x.toFixed(5)).join(', ')})`;
+export const WGSL_LIGHT = `
+const SUN_DIR = ${w3(LIGHT.sunDir)};
+const SUN_COL = ${w3(LIGHT.sun)};
+const HEMI_SKY = ${w3(LIGHT.hemiSky)};
+const HEMI_GND = ${w3(LIGHT.hemiGround)};
+const ENV_SKY = ${w3(LIGHT.envSky)};
+const ENV_GND = ${w3(LIGHT.envGround)};
+const SKY_ZEN = ${w3(LIGHT.zenith)};
+const SKY_HOR = ${w3(LIGHT.horizon)};
+const SKY_LOW = ${w3(LIGHT.low)};
+const SKY_GRD = ${w3(LIGHT.ground)};
+const HAZE = ${w3(LIGHT.haze)};
+const HAZE_DENSITY = ${LIGHT.hazeDensity.toFixed(6)};
+const EXPOSURE = ${LIGHT.exposure.toFixed(3)};
+fn srgb2lin(c: vec3<f32>) -> vec3<f32> {
+  return select(pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+fn ambient(n: vec3<f32>) -> vec3<f32> {
+  let k = n.y * 0.5 + 0.5;
+  return mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k);
+}
+fn shade(alb: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+  return alb * (SUN_COL * max(dot(n, SUN_DIR), 0.0) + ambient(n));
+}
+// what a mirror sees: sky gradient above the horizon, a band of roofs across the street, the ground below
+fn skyRad(d: vec3<f32>) -> vec3<f32> {
+  if (d.y >= 0.0) {
+    var c = mix(SKY_HOR, SKY_ZEN, pow(d.y, 0.7));
+    c = c + SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
+    let roofs = 0.05 + 0.22 * fract(sin(floor(atan2(d.z, d.x) * 6.0) * 12.9898) * 43758.5453);
+    return select(c, mix(c, SKY_GRD, 0.8) * 0.62, d.y < roofs);
+  }
+  return mix(SKY_LOW, SKY_GRD, min(1.0, -d.y * 9.0)) * 0.62;
+}
+fn rrt(v: vec3<f32>) -> vec3<f32> {
+  let a = v * (v + 0.0245786) - 0.000090537;
+  let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+  return a / b;
+}
+fn toneMap(c0: vec3<f32>) -> vec3<f32> {
+  let mi = mat3x3<f32>(vec3<f32>(0.59719, 0.07600, 0.02840), vec3<f32>(0.35458, 0.90834, 0.13383), vec3<f32>(0.04823, 0.01566, 0.83777));
+  let mo = mat3x3<f32>(vec3<f32>(1.60475, -0.10208, -0.00327), vec3<f32>(-0.53108, 1.10813, -0.07276), vec3<f32>(-0.07367, -0.00605, 1.07602));
+  var t = clamp(mo * rrt(mi * (c0 * (EXPOSURE / 0.6))), vec3<f32>(0.0), vec3<f32>(1.0));
+  t = mix(t, t * t * (3.0 - 2.0 * t), 0.48);
+  t = max(t - vec3<f32>(0.005), vec3<f32>(0.0)) / 0.995;
+  let l = dot(t, vec3<f32>(0.2126, 0.7152, 0.0722));
+  t = clamp(t * mix(vec3<f32>(0.90, 0.98, 1.12), vec3<f32>(1.03, 1.005, 0.96), smoothstep(0.02, 0.50, l)), vec3<f32>(0.0), vec3<f32>(1.0));
+  var s = pow(max(t, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.2));
+  s = s - max(vec3<f32>(0.0), s - vec3<f32>(0.85)) * 0.37;
+  return s;   // display-encoded (gamma 2.2), as the original's curve ends
+}
+fn finish(rad: vec3<f32>, w: vec3<f32>, pix: vec2<f32>) -> vec4<f32> {
+  let d = length(w - G.camPos.xyz);
+  let f = 1.0 - exp(-d * HAZE_DENSITY);
+  let c = toneMap(mix(rad, HAZE, f));
+  // a little ordered noise so 8-bit output does not band in the haze
+  let n = fract(sin(dot(floor(pix), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
+  return vec4<f32>(c + n / 255.0, 1.0);
+}
+fn faceCamRel(n0: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
+  return select(-n0, n0, dot(n0, rel) <= 0.0);
+}`;
+
+const FRAMES_W = `array<vec3<f32>, 13>(${FRAMES.map(w3).join(', ')})`;
+const SIGNS_W = `array<vec3<f32>, 8>(${SIGNS.map(w3).join(', ')})`;
+const COVER_W = `array<f32, 8>(${FAM_COVER.map(x => x.toFixed(3)).join(', ')})`;
+
+export const WGSL_FACADE = `
+fn rectMask(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, fw: vec2<f32>) -> f32 {
+  let a = smoothstep(lo - fw, lo + fw, p);
+  let b = vec2<f32>(1.0) - smoothstep(hi - fw, hi + fw, p);
+  return a.x * a.y * b.x * b.y;
+}
+fn lineMask(x: f32, c: f32, w: f32, fw: f32) -> f32 { return 1.0 - smoothstep(w - fw, w + fw, abs(x - c)); }
+struct Win { r: vec4<f32>, typ: i32 };
+// typ 0 none, 1 window, 2 balcony, 3 ribbon, 4 curtain wall, 5 shop front, 6 piloti, 7 door, 8 stair window
+fn winLayout(fam: u32, gf: u32, bay: f32, fl: f32, sd: f32) -> Win {
+  let ct = hash21(vec2<f32>(bay * 1.37 + sd * 0.71, sd * 3.1 + 7.0));   // one type per column, all the way up
+  if (fl < 0.0 || fam >= 5u) { return Win(vec4<f32>(0.0), 0); }
+  if (fl < 1.0) {
+    if (gf == 1u) { return Win(vec4<f32>(0.04, -0.2, 0.96, 0.70), 5); }
+    if (gf == 2u) { return Win(vec4<f32>(0.07, -0.2, 0.93, 0.86), 6); }
+    if (gf == 3u && ct > 0.70) { return Win(vec4<f32>(0.37, -0.2, 0.63, 0.74), 7); }
+  }
+  if (fam == 0u) {
+    if (ct < 0.10) { return Win(vec4<f32>(0.0), 0); }
+    if (ct < 0.24) { return Win(vec4<f32>(0.37, 0.58, 0.63, 0.82), 1); }
+    if (ct < 0.56) { return Win(vec4<f32>(0.26, 0.32, 0.74, 0.80), 1); }
+    if (ct < 0.88) { return Win(vec4<f32>(0.13, 0.30, 0.87, 0.80), 1); }
+    return Win(vec4<f32>(0.41, 0.16, 0.59, 0.94), 8);
+  }
+  if (fam == 1u) {
+    if (ct < 0.16) { return Win(vec4<f32>(0.36, 0.56, 0.64, 0.80), 1); }
+    return Win(vec4<f32>(0.06, 0.08, 0.94, 0.84), 2);
+  }
+  if (fam == 2u) {
+    if (ct < 0.10) { return Win(vec4<f32>(0.0), 0); }
+    return Win(vec4<f32>(0.03, 0.30, 0.97, 0.82), 3);
+  }
+  if (fam == 3u) { return Win(vec4<f32>(-0.1, 0.22, 1.1, 1.1), 4); }
+  if (ct < 0.45) { return Win(vec4<f32>(0.08, 0.68, 0.92, 0.86), 1); }
+  return Win(vec4<f32>(0.0), 0);
+}
+// radiance of a wall fragment; uvw = (bays, storeys)
+fn facade(uvw: vec2<f32>, fwIn: vec2<f32>, wallTex: vec3<f32>, matId: i32, seedU: u32, fam: u32, gf: u32, roofLine: f32,
+          n: vec3<f32>, V: vec3<f32>) -> vec3<f32> {
+  var frames = ${FRAMES_W};
+  var signs = ${SIGNS_W};
+  var cover = ${COVER_W};
+  let sd = f32(seedU);
+  let tint = 0.9 + 0.2 * f32((seedU * 37u) % 101u) / 100.0;
+  var wallAlb = wallTex * tint;
+  let fw = max(fwIn, vec2<f32>(1e-4));
+  let vs = uvw.y;
+  if (roofLine > 0.0 && vs >= roofLine) {
+    // parapet above the roof line, with a pale concrete coping along its top
+    let cop = smoothstep(0.17 - fw.y, 0.17 + fw.y, vs - roofLine);
+    return shade(mix(wallAlb * 0.94, vec3<f32>(0.50, 0.49, 0.46), cop * 0.8), n);
+  }
+  let ao = mix(0.62, 1.0, smoothstep(-0.25, 0.45, vs));
+  let fl = floor(vs); let fv = vs - fl;
+  let bay = floor(uvw.x); let fu = uvw.x - bay;
+  let p = vec2<f32>(fu, fv);
+  // floor slabs: a lighter band at the foot of every storey
+  if (fam < 5u && fl >= 1.0) {
+    let slab = 1.0 - smoothstep(0.035 - fw.y, 0.035 + fw.y, fv);
+    wallAlb = wallAlb * (1.0 + select(0.10, 0.22, fam == 1u) * slab);
+  }
+  let farAlb = mix(wallAlb, ${w3(GLASS_ALB)}, cover[fam]);
+  let farRad = shade(farAlb, n) * ao;
+  let fade = smoothstep(0.20, 0.45, max(fw.x, fw.y));
+  if (fade >= 0.999) { return farRad; }
+
+  let w = winLayout(fam, gf, bay, fl, sd);
+  var rad = shade(wallAlb, n);
+  if (w.typ != 0) {
+    let r = w.r;
+    let frT = select(vec2<f32>(0.022, 0.03), vec2<f32>(0.012, 0.02), w.typ == 5 || w.typ == 4);
+    let outer = rectMask(p, r.xy, r.zw, fw);
+    let inner = rectMask(p, r.xy + frT, r.zw - frT, fw);
+    var mull = 0.0;
+    if (w.typ == 1 && r.z - r.x > 0.5) { mull = lineMask(fu, 0.5, 0.012, fw.x); }
+    if (w.typ == 2) { mull = max(lineMask(fu, 0.36, 0.010, fw.x), lineMask(fu, 0.64, 0.010, fw.x)); }
+    if (w.typ == 3) { mull = lineMask(fu, 0.5, 0.010, fw.x); }
+    if (w.typ == 4) { mull = max(max(lineMask(fu, 0.5, 0.010, fw.x), min(lineMask(fu, 0.0, 0.014, fw.x) + lineMask(fu, 1.0, 0.014, fw.x), 1.0)), lineMask(fv, 0.62, 0.010, fw.y)); }
+    if (w.typ == 5) { mull = lineMask(fu, 0.5, 0.008, fw.x); }
+    let glassM = inner * (1.0 - mull);
+    let frameM = clamp(outer - glassM, 0.0, 1.0);
+    let frameAlb = select(frames[matId], vec3<f32>(0.10, 0.10, 0.11), w.typ == 5);
+    // sill under ordinary windows
+    if (w.typ == 1 || w.typ == 8) {
+      let sill = rectMask(p, vec2<f32>(r.x - 0.03, r.y - 0.04), vec2<f32>(r.z + 0.03, r.y), fw);
+      rad = mix(rad, shade(vec3<f32>(0.58, 0.56, 0.52), n), sill);
+    }
+    // shop sign band above the shop front
+    if (w.typ == 5) {
+      let band = rectMask(p, vec2<f32>(0.02, 0.74), vec2<f32>(0.98, 0.95), fw);
+      let sk = u32(hash21(vec2<f32>(bay + sd * 0.13, 3.3)) * 8.0) % 8u;
+      let letters = step(0.5, hash21(floor(vec2<f32>(fu * 26.0, fv * 30.0)) + vec2<f32>(bay, sd))) * rectMask(p, vec2<f32>(0.16, 0.80), vec2<f32>(0.70, 0.89), fw);
+      let signAlb = mix(signs[sk], vec3<f32>(0.85, 0.84, 0.80), letters * 0.85);
+      rad = mix(rad, shade(signAlb, n) + signAlb * 0.10, band);
+    }
+    // glass: a room behind it, curtains or blinds per pane, the sky and the street mirrored on top
+    let ph = hash21(vec2<f32>(bay + sd * 0.37, fl * 1.7 + sd * 0.11));
+    let k = fract(ph * 5.7);
+    var coverC = 0.0;
+    if (k > 0.35) { coverC = 0.9; }
+    if (k > 0.62) { coverC = select(0.0, 0.9, fv > r.y + (r.w - r.y) * (0.25 + 0.6 * fract(ph * 17.0))); }
+    if (k > 0.82) { coverC = 0.45; }
+    let cloth = mix(vec3<f32>(0.62, 0.55, 0.44), vec3<f32>(0.78, 0.77, 0.72), fract(ph * 13.0));
+    var interior = mix(vec3<f32>(0.034, 0.036, 0.040) * (0.7 + 0.6 * fract(ph * 29.0)), cloth * 0.20, coverC);
+    if (w.typ == 5) { interior = vec3<f32>(0.20, 0.17, 0.13) * (0.6 + 0.8 * fract(ph * 7.0)); }
+    if (w.typ == 8) { interior = vec3<f32>(0.10, 0.10, 0.095); }
+    let ng = normalize(n + (vec3<f32>(fract(ph * 31.0), 0.5, fract(ph * 47.0)) - 0.5) * 0.04);
+    let R = reflect(-V, ng);
+    let F = 0.06 + 0.94 * pow(1.0 - max(dot(ng, V), 0.0), 5.0);
+    var glassRad = interior * (1.0 - F) + skyRad(R) * mix(F, 1.0, select(0.16, 0.26, w.typ == 4)) + SUN_COL * 0.25 * pow(max(dot(R, SUN_DIR), 0.0), 300.0);
+    // the head of the opening shades the top of the pane
+    glassRad = glassRad * (1.0 - 0.35 * (1.0 - smoothstep(0.0, 0.18, (r.w - fv) / max(r.w - r.y, 0.01))));
+    if (w.typ == 2) {
+      // balcony: a frosted panel and handrail across the lower third
+      let rail = rectMask(p, vec2<f32>(r.x, r.y), vec2<f32>(r.z, r.y + 0.30), fw);
+      glassRad = mix(glassRad, shade(vec3<f32>(0.42, 0.44, 0.45), n) * 0.85, rail * 0.8);
+      glassRad = mix(glassRad, shade(vec3<f32>(0.62, 0.62, 0.60), n), lineMask(fv, r.y + 0.30, 0.012, fw.y));
+    }
+    if (w.typ == 5 && hash21(vec2<f32>(bay * 3.1 + sd, 9.7)) < 0.18) {
+      // a closed shutter
+      glassRad = shade(vec3<f32>(0.34, 0.35, 0.36) * (0.86 + 0.14 * step(0.5, fract(fv * 28.0))), n);
+    }
+    if (w.typ == 6) {
+      // piloti: the dark parking bay under the building, its ceiling catching a little light
+      glassRad = ambient(n) * mix(vec3<f32>(0.05), vec3<f32>(0.16), smoothstep(0.72, 0.86, fv));
+    }
+    if (w.typ == 7) { glassRad = shade(vec3<f32>(0.10, 0.075, 0.055), n); }
+    rad = mix(rad, shade(frameAlb, n), frameM);
+    rad = mix(rad, glassRad, glassM);
+  }
+  return mix(rad * ao, farRad, fade);
+}`;
+
+export const WGSL_HASH = `
+fn hash21(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453); }
+fn vnoise(p: vec2<f32>) -> f32 {
+  let i = floor(p); let f = fract(p); let u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2<f32>(1.0, 0.0)), u.x), mix(hash21(i + vec2<f32>(0.0, 1.0)), hash21(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
+}`;
+
+// ---------------------------------------------------------------- GLSL (mechanical counterpart of the WGSL above)
+const g3 = a => `vec3(${a.map(x => x.toFixed(5)).join(', ')})`;
+export const GLSL_LIGHT = `
+const vec3 SUN_DIR = ${g3(LIGHT.sunDir)};
+const vec3 SUN_COL = ${g3(LIGHT.sun)};
+const vec3 HEMI_SKY = ${g3(LIGHT.hemiSky)};
+const vec3 HEMI_GND = ${g3(LIGHT.hemiGround)};
+const vec3 ENV_SKY = ${g3(LIGHT.envSky)};
+const vec3 ENV_GND = ${g3(LIGHT.envGround)};
+const vec3 SKY_ZEN = ${g3(LIGHT.zenith)};
+const vec3 SKY_HOR = ${g3(LIGHT.horizon)};
+const vec3 SKY_LOW = ${g3(LIGHT.low)};
+const vec3 SKY_GRD = ${g3(LIGHT.ground)};
+const vec3 HAZE = ${g3(LIGHT.haze)};
+const float HAZE_DENSITY = ${LIGHT.hazeDensity.toFixed(6)};
+const float EXPOSURE = ${LIGHT.exposure.toFixed(3)};
+float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y); }
+vec3 srgb2lin(vec3 c) { return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, vec3(lessThanEqual(c, vec3(0.04045)))); }
+vec3 ambient(vec3 n) { float k = n.y * 0.5 + 0.5; return mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k); }
+vec3 shade(vec3 alb, vec3 n) { return alb * (SUN_COL * max(dot(n, SUN_DIR), 0.0) + ambient(n)); }
+vec3 skyRad(vec3 d) {
+  if (d.y >= 0.0) {
+    vec3 c = mix(SKY_HOR, SKY_ZEN, pow(d.y, 0.7));
+    c += SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
+    float roofs = 0.05 + 0.22 * fract(sin(floor(atan(d.z, d.x) * 6.0) * 12.9898) * 43758.5453);
+    return d.y < roofs ? mix(c, SKY_GRD, 0.8) * 0.62 : c;
+  }
+  return mix(SKY_LOW, SKY_GRD, min(1.0, -d.y * 9.0)) * 0.62;
+}
+vec3 rrt(vec3 v) { vec3 a = v * (v + 0.0245786) - 0.000090537; vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081; return a / b; }
+vec3 toneMap(vec3 c0) {
+  mat3 mi = mat3(vec3(0.59719, 0.07600, 0.02840), vec3(0.35458, 0.90834, 0.13383), vec3(0.04823, 0.01566, 0.83777));
+  mat3 mo = mat3(vec3(1.60475, -0.10208, -0.00327), vec3(-0.53108, 1.10813, -0.07276), vec3(-0.07367, -0.00605, 1.07602));
+  vec3 t = clamp(mo * rrt(mi * (c0 * (EXPOSURE / 0.6))), 0.0, 1.0);
+  t = mix(t, t * t * (3.0 - 2.0 * t), 0.48);
+  t = max(t - 0.005, 0.0) / 0.995;
+  float l = dot(t, vec3(0.2126, 0.7152, 0.0722));
+  t = clamp(t * mix(vec3(0.90, 0.98, 1.12), vec3(1.03, 1.005, 0.96), smoothstep(0.02, 0.50, l)), 0.0, 1.0);
+  vec3 s = pow(max(t, vec3(1e-6)), vec3(1.0 / 2.2));
+  return s - max(vec3(0.0), s - 0.85) * 0.37;
+}
+vec4 finish(vec3 rad, vec3 w, vec2 pix) {
+  float d = length(w - uCam.xyz);
+  float f = 1.0 - exp(-d * HAZE_DENSITY);
+  vec3 c = toneMap(mix(rad, HAZE, f));
+  float n = fract(sin(dot(floor(pix), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+  return vec4(c + n / 255.0, 1.0);
+}
+vec3 faceCamRel(vec3 n0, vec3 rel) { return dot(n0, rel) <= 0.0 ? n0 : -n0; }
+`;
+
+export const GLSL_FACADE = `
+const vec3 FRAMES[13] = vec3[13](${FRAMES.map(g3).join(', ')});
+const vec3 SIGNS[8] = vec3[8](${SIGNS.map(g3).join(', ')});
+const float COVER[8] = float[8](${FAM_COVER.map(x => x.toFixed(3)).join(', ')});
+float rectMask(vec2 p, vec2 lo, vec2 hi, vec2 fw) { vec2 a = smoothstep(lo - fw, lo + fw, p); vec2 b = 1.0 - smoothstep(hi - fw, hi + fw, p); return a.x * a.y * b.x * b.y; }
+float lineMask(float x, float c, float w, float fw) { return 1.0 - smoothstep(w - fw, w + fw, abs(x - c)); }
+void winLayout(uint fam, uint gf, float bay, float fl, float sd, out vec4 r, out int typ) {
+  float ct = hash21(vec2(bay * 1.37 + sd * 0.71, sd * 3.1 + 7.0));
+  r = vec4(0.0); typ = 0;
+  if (fl < 0.0 || fam >= 5u) return;
+  if (fl < 1.0) {
+    if (gf == 1u) { r = vec4(0.04, -0.2, 0.96, 0.70); typ = 5; return; }
+    if (gf == 2u) { r = vec4(0.07, -0.2, 0.93, 0.86); typ = 6; return; }
+    if (gf == 3u && ct > 0.70) { r = vec4(0.37, -0.2, 0.63, 0.74); typ = 7; return; }
+  }
+  if (fam == 0u) {
+    if (ct < 0.10) return;
+    if (ct < 0.24) { r = vec4(0.37, 0.58, 0.63, 0.82); typ = 1; return; }
+    if (ct < 0.56) { r = vec4(0.26, 0.32, 0.74, 0.80); typ = 1; return; }
+    if (ct < 0.88) { r = vec4(0.13, 0.30, 0.87, 0.80); typ = 1; return; }
+    r = vec4(0.41, 0.16, 0.59, 0.94); typ = 8; return;
+  }
+  if (fam == 1u) {
+    if (ct < 0.16) { r = vec4(0.36, 0.56, 0.64, 0.80); typ = 1; return; }
+    r = vec4(0.06, 0.08, 0.94, 0.84); typ = 2; return;
+  }
+  if (fam == 2u) { if (ct < 0.10) return; r = vec4(0.03, 0.30, 0.97, 0.82); typ = 3; return; }
+  if (fam == 3u) { r = vec4(-0.1, 0.22, 1.1, 1.1); typ = 4; return; }
+  if (ct < 0.45) { r = vec4(0.08, 0.68, 0.92, 0.86); typ = 1; }
+}
+vec3 facade(vec2 uvw, vec2 fwIn, vec3 wallTex, int matId, uint seedU, uint fam, uint gf, float roofLine, vec3 n, vec3 V) {
+  float sd = float(seedU);
+  float tint = 0.9 + 0.2 * float((seedU * 37u) % 101u) / 100.0;
+  vec3 wallAlb = wallTex * tint;
+  vec2 fw = max(fwIn, vec2(1e-4));
+  float vs = uvw.y;
+  if (roofLine > 0.0 && vs >= roofLine) {
+    float cop = smoothstep(0.17 - fw.y, 0.17 + fw.y, vs - roofLine);
+    return shade(mix(wallAlb * 0.94, vec3(0.50, 0.49, 0.46), cop * 0.8), n);
+  }
+  float ao = mix(0.62, 1.0, smoothstep(-0.25, 0.45, vs));
+  float fl = floor(vs), fv = vs - fl;
+  float bay = floor(uvw.x), fu = uvw.x - bay;
+  vec2 p = vec2(fu, fv);
+  if (fam < 5u && fl >= 1.0) {
+    float slab = 1.0 - smoothstep(0.035 - fw.y, 0.035 + fw.y, fv);
+    wallAlb *= 1.0 + (fam == 1u ? 0.22 : 0.10) * slab;
+  }
+  vec3 farAlb = mix(wallAlb, ${g3(GLASS_ALB)}, COVER[fam]);
+  vec3 farRad = shade(farAlb, n) * ao;
+  float fade = smoothstep(0.20, 0.45, max(fw.x, fw.y));
+  if (fade >= 0.999) return farRad;
+  vec4 r; int typ;
+  winLayout(fam, gf, bay, fl, sd, r, typ);
+  vec3 rad = shade(wallAlb, n);
+  if (typ != 0) {
+    vec2 frT = (typ == 5 || typ == 4) ? vec2(0.012, 0.02) : vec2(0.022, 0.03);
+    float outer = rectMask(p, r.xy, r.zw, fw);
+    float inner = rectMask(p, r.xy + frT, r.zw - frT, fw);
+    float mull = 0.0;
+    if (typ == 1 && r.z - r.x > 0.5) mull = lineMask(fu, 0.5, 0.012, fw.x);
+    if (typ == 2) mull = max(lineMask(fu, 0.36, 0.010, fw.x), lineMask(fu, 0.64, 0.010, fw.x));
+    if (typ == 3) mull = lineMask(fu, 0.5, 0.010, fw.x);
+    if (typ == 4) mull = max(max(lineMask(fu, 0.5, 0.010, fw.x), min(lineMask(fu, 0.0, 0.014, fw.x) + lineMask(fu, 1.0, 0.014, fw.x), 1.0)), lineMask(fv, 0.62, 0.010, fw.y));
+    if (typ == 5) mull = lineMask(fu, 0.5, 0.008, fw.x);
+    float glassM = inner * (1.0 - mull);
+    float frameM = clamp(outer - glassM, 0.0, 1.0);
+    vec3 frameAlb = typ == 5 ? vec3(0.10, 0.10, 0.11) : FRAMES[matId];
+    if (typ == 1 || typ == 8) {
+      float sill = rectMask(p, vec2(r.x - 0.03, r.y - 0.04), vec2(r.z + 0.03, r.y), fw);
+      rad = mix(rad, shade(vec3(0.58, 0.56, 0.52), n), sill);
+    }
+    if (typ == 5) {
+      float band = rectMask(p, vec2(0.02, 0.74), vec2(0.98, 0.95), fw);
+      uint sk = uint(hash21(vec2(bay + sd * 0.13, 3.3)) * 8.0) % 8u;
+      float letters = step(0.5, hash21(floor(vec2(fu * 26.0, fv * 30.0)) + vec2(bay, sd))) * rectMask(p, vec2(0.16, 0.80), vec2(0.70, 0.89), fw);
+      vec3 signAlb = mix(SIGNS[sk], vec3(0.85, 0.84, 0.80), letters * 0.85);
+      rad = mix(rad, shade(signAlb, n) + signAlb * 0.10, band);
+    }
+    float ph = hash21(vec2(bay + sd * 0.37, fl * 1.7 + sd * 0.11));
+    float k = fract(ph * 5.7);
+    float coverC = 0.0;
+    if (k > 0.35) coverC = 0.9;
+    if (k > 0.62) coverC = fv > r.y + (r.w - r.y) * (0.25 + 0.6 * fract(ph * 17.0)) ? 0.9 : 0.0;
+    if (k > 0.82) coverC = 0.45;
+    vec3 cloth = mix(vec3(0.62, 0.55, 0.44), vec3(0.78, 0.77, 0.72), fract(ph * 13.0));
+    vec3 interior = mix(vec3(0.034, 0.036, 0.040) * (0.7 + 0.6 * fract(ph * 29.0)), cloth * 0.20, coverC);
+    if (typ == 5) interior = vec3(0.20, 0.17, 0.13) * (0.6 + 0.8 * fract(ph * 7.0));
+    if (typ == 8) interior = vec3(0.10, 0.10, 0.095);
+    vec3 ng = normalize(n + (vec3(fract(ph * 31.0), 0.5, fract(ph * 47.0)) - 0.5) * 0.04);
+    vec3 R = reflect(-V, ng);
+    float F = 0.06 + 0.94 * pow(1.0 - max(dot(ng, V), 0.0), 5.0);
+    vec3 glassRad = interior * (1.0 - F) + skyRad(R) * mix(F, 1.0, typ == 4 ? 0.26 : 0.16) + SUN_COL * 0.25 * pow(max(dot(R, SUN_DIR), 0.0), 300.0);
+    glassRad *= 1.0 - 0.35 * (1.0 - smoothstep(0.0, 0.18, (r.w - fv) / max(r.w - r.y, 0.01)));
+    if (typ == 2) {
+      float rail = rectMask(p, vec2(r.x, r.y), vec2(r.z, r.y + 0.30), fw);
+      glassRad = mix(glassRad, shade(vec3(0.42, 0.44, 0.45), n) * 0.85, rail * 0.8);
+      glassRad = mix(glassRad, shade(vec3(0.62, 0.62, 0.60), n), lineMask(fv, r.y + 0.30, 0.012, fw.y));
+    }
+    if (typ == 5 && hash21(vec2(bay * 3.1 + sd, 9.7)) < 0.18) glassRad = shade(vec3(0.34, 0.35, 0.36) * (0.86 + 0.14 * step(0.5, fract(fv * 28.0))), n);
+    if (typ == 6) glassRad = ambient(n) * mix(vec3(0.05), vec3(0.16), smoothstep(0.72, 0.86, fv));
+    if (typ == 7) glassRad = shade(vec3(0.10, 0.075, 0.055), n);
+    rad = mix(rad, shade(frameAlb, n), frameM);
+    rad = mix(rad, glassRad, glassM);
+  }
+  return mix(rad * ao, farRad, fade);
+}
+`;

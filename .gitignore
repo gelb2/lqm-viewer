@@ -2,3 +2,4 @@ node_modules/
 seoul.lqm
 *.png
 *.log
+__pycache__/

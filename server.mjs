@@ -1,9 +1,11 @@
 import { createServer } from 'node:http';
 import { createReadStream, statSync } from 'node:fs';
-import { join, normalize, extname, resolve } from 'node:path';
+import { join, normalize, extname, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = resolve('C:/workspace/lqm-viewer');
-const PORT = 43970;
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)));
+const PORT = Number(process.env.PORT) || 43970;
+const PACK_FILE = process.env.LQM_PACK ? resolve(process.env.LQM_PACK) : null;   // serve another pack as /seoul.lqm
 const log = [];
 let logSeq = 0;
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.lqm': 'application/octet-stream' };
@@ -18,8 +20,8 @@ const server = createServer((req, res) => {
   if (pathname === '/log/reset') { log.length = 0; logSeq = 0; res.writeHead(200); return res.end('ok'); }
   if (pathname === '/favicon.ico') { res.writeHead(204); return res.end(); }
   const rel = pathname === '/' ? 'index.html' : normalize(pathname).replace(/^([\\/])+/, '');
-  const file = join(ROOT, rel);
-  if (!file.startsWith(ROOT) || !statSync(file, { throwIfNoEntry: false })?.isFile()) { res.writeHead(404); return res.end('not found'); }
+  const file = PACK_FILE && rel === 'seoul.lqm' ? PACK_FILE : join(ROOT, rel);
+  if (!(file === PACK_FILE || file.startsWith(ROOT)) || !statSync(file, { throwIfNoEntry: false })?.isFile()) { res.writeHead(404); return res.end('not found'); }
   const size = statSync(file).size;
   const type = MIME[extname(file)] || 'application/octet-stream';
   if (pathname.endsWith('.lqm')) {
