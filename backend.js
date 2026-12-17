@@ -1,7 +1,6 @@
 // Rendering backends: WebGPU/WGSL (primary) and WebGL2/GLSL ES 3.00 (automatic fallback).
 import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances, staticCone, staticOcta } from './pack.js';
-import { materialLibWGSL, materialLibGLSL } from './materials.js';
 const CONE_V = staticCone(), OCTA_V = staticOcta();
 // ======================================================================
 // WebGPU / WGSL backend
@@ -32,34 +31,45 @@ fn ditherDiscard(p: vec2<f32>, alpha: f32) {
   let dth = fract(sin(dot(floor(p), vec2<f32>(12.9898, 78.233))) * 43758.5453);
   if (dth > alpha) { discard; }
 }`;
-const WGSL_BUILDING = WGSL_GLOBAL + materialLibWGSL() + `
+const WGSL_BUILDING = WGSL_GLOBAL + `
+@group(0) @binding(1) var tWalls: texture_2d_array<f32>;
+@group(0) @binding(2) var tRoofs: texture_2d_array<f32>;
+@group(0) @binding(3) var atlasSamp: sampler;
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) h: f32, @location(2) fac: vec4<f32> };
 @vertex fn vs(@location(0) q: vec4<f32>, @location(1) fac: vec4<f32>) -> VSOut {
   var o: VSOut;
   let p = vec3<f32>(T.origin.x + q.x * T.origin.z, q.y * 1024.0, T.origin.y + q.z * T.origin.z);
-  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.h = p.y; o.fac = fac;
+  o.pos = G.viewProj * vec4<f32>(p, 1.0); o.wpos = p; o.h = q.y * 1024.0; o.fac = fac;
   return o;
 }
 @fragment fn fs(i: VSOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
   var n = normalize(cross(dpdx(i.wpos), dpdy(i.wpos)));
   if (!ff) { n = -n; }
-  let fw = vec2<f32>(fwidth(i.fac.x), fwidth(i.fac.y)) * 3276.75;
   ditherDiscard(i.pos.xy, T.origin.w);
   let m = u32(i.fac.z * 65535.0 + 0.5);
   let matId = i32(m & 63u);
-  let seed = i32((m >> 6u) & 1023u);
+  let seed = f32((m >> 6u) & 1023u);
   let kind = i32(i.fac.w * 65535.0 + 0.5);
   let uv = i.fac.xy * 3276.75;
+  // sample both arrays in uniform control flow (explicit gradients); select by kind below
+  let wallP = vec2<f32>(uv.x / 12.0, (uv.y - 8.0) / 9.6);
+  let cWall = textureSampleGrad(tWalls, atlasSamp, wallP, clamp(matId, 0, 12), dpdx(wallP), dpdy(wallP)).rgb;
+  let isTile = matId >= 28;
+  let roofP = select(uv / 8.0, uv / 4.0, isTile);
+  let roofL = clamp(matId - 12, 0, 21);
+  let cRoof = textureSampleGrad(tRoofs, atlasSamp, roofP, roofL, dpdx(roofP), dpdy(roofP)).rgb;
   var base = vec3<f32>(0.60, 0.60, 0.58);
-  if (matId == 63) {
-    let th = clamp(i.h / 70.0, 0.0, 1.0);
-    base = mix(vec3<f32>(0.36, 0.40, 0.46), vec3<f32>(0.78, 0.83, 0.90), th);
-    base = mix(vec3<f32>(0.42, 0.44, 0.47), base, 0.72 + 0.28 * hash21(i.wpos.xz * 0.05 + vec2<f32>(f32(seed) * 0.13, 0.0)));
-    if (n.y > 0.7) { base = base * 0.82; }
+  if (kind == 2) {
+    base = i.fac.xyz;
   } else if (kind == 1) {
-    base = mat_roof(matId, uv, seed, fw);
+    base = cRoof;
   } else {
-    base = mat_facade(matId, uv, seed, fw);
+    let vM = uv.y - 8.0;
+    base = cWall;
+    let streak = smoothstep(0.55, 0.86, vnoise(vec2<f32>(uv.x * 1.6 + seed * 0.17, vM * 0.09 + seed * 0.31)));
+    base = base * (1.0 - 0.08 * streak);
+    let splash = 1.0 - smoothstep(0.25, 1.6, vM);
+    base = mix(base, base * vec3<f32>(0.74, 0.72, 0.69), splash * 0.35);
   }
   return vec4<f32>(applyFog(base * lit(n), i.wpos), 1.0);
 }`;
@@ -139,17 +149,35 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   return vec4<f32>(applyFog(i.col, i.wpos), 1.0);
 }`;
 
-async function makeWGPU(device, stage) {
+async function makeWGPU(device, stage, atlas) {
   const canvas = document.createElement('canvas');
   stage.appendChild(canvas);
   const fmt = navigator.gpu.getPreferredCanvasFormat();
   const ctx = canvas.getContext('webgpu');
   ctx.configure({ device, format: fmt, alphaMode: 'opaque' });
-  const globalBGL = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
+  function mkTexArray(arr, size, layers, levels) {
+    const tex = device.createTexture({ size: [size, size, layers], format: 'rgba8unorm', mipLevelCount: levels, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    for (let lv = 0; lv < levels; lv++) {
+      const w = size >> lv;
+      for (let l = 0; l < layers; l++) device.queue.writeTexture({ texture: tex, mipLevel: lv, origin: [0, 0, l] }, arr[lv][l], { bytesPerRow: w * 4, rowsPerImage: w }, { width: w, height: w, depthOrArrayLayers: 1 });
+    }
+    return tex.createView({ dimension: '2d-array', baseMipLevel: 0, mipLevelCount: levels, baseArrayLayer: 0, arrayLayerCount: layers });
+  }
+  const wallsView = mkTexArray(atlas.walls, atlas.wallSize, atlas.wallLayers, atlas.wallLevels);
+  const roofsView = mkTexArray(atlas.roofs, atlas.roofSize, atlas.roofLayers, atlas.roofLevels);
+  const atlasSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 4 });
+  const globalBGL = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+    { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+    { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+  ] });
   const tileBGL = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [globalBGL, tileBGL] });
   const gubo = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const gbg = device.createBindGroup({ layout: globalBGL, entries: [{ binding: 0, resource: { buffer: gubo } }] });
+  const gbg = device.createBindGroup({ layout: globalBGL, entries: [
+    { binding: 0, resource: { buffer: gubo } }, { binding: 1, resource: wallsView }, { binding: 2, resource: roofsView }, { binding: 3, resource: atlasSamp },
+  ] });
   const mk = (code, vbl) => device.createRenderPipeline({
     layout, vertex: { module: device.createShaderModule({ code }), entryPoint: 'vs', buffers: vbl },
     fragment: { module: device.createShaderModule({ code }), entryPoint: 'fs', targets: [{ format: fmt }] },
@@ -261,28 +289,31 @@ layout(location=0) in vec4 aPos; layout(location=1) in vec4 aFac;
 uniform mat4 uVP; uniform vec4 uOrigin;
 out vec3 vW; out float vH; out vec4 vFac;
 void main() { vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z); vW = p; vH = p.y; vFac = aFac; gl_Position = uVP * vec4(p, 1.0); }`;
-const GL_B_FS = GLS_PRE + materialLibGLSL() + `
+const GL_B_FS = GLS_PRE + `
+uniform highp sampler2DArray uWalls; uniform highp sampler2DArray uRoofs;
 in vec3 vW; in float vH; in vec4 vFac; out vec4 oC;
 void main() {
   vec3 n = normalize(cross(dFdx(vW), dFdy(vW))); if (!gl_FrontFacing) n = -n;
-  vec2 fw = vec2(fwidth(vFac.x), fwidth(vFac.y)) * 3276.75;
   float dth = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453);
   if (dth > uOrigin.w) discard;
   int m = int(floor(vFac.z * 65535.0 + 0.5));
   int matId = m & 63;
-  int seed = (m >> 6) & 1023;
+  float seed = float((m >> 6) & 1023);
   int kind = int(floor(vFac.w * 65535.0 + 0.5));
   vec2 uv = vFac.xy * 3276.75;
   vec3 base = vec3(0.60, 0.60, 0.58);
-  if (matId == 63) {
-    float th = clamp(vH / 70.0, 0.0, 1.0);
-    base = mix(vec3(0.36, 0.40, 0.46), vec3(0.78, 0.83, 0.90), th);
-    base = mix(vec3(0.42, 0.44, 0.47), base, 0.72 + 0.28 * hash21(vW.xz * 0.05 + vec2(float(seed) * 0.13, 0.0)));
-    if (n.y > 0.7) base *= 0.82;
+  if (kind == 2) {
+    base = vFac.xyz;
   } else if (kind == 1) {
-    base = mat_roof(matId, uv, seed, fw);
+    if (matId >= 28) { base = texture(uRoofs, vec3(uv / 4.0, float(matId - 12))).rgb; }
+    else { base = texture(uRoofs, vec3(uv / 8.0, float(matId - 12))).rgb; }
   } else {
-    base = mat_facade(matId, uv, seed, fw);
+    float vM = uv.y - 8.0;
+    base = texture(uWalls, vec3(uv.x / 12.0, vM / 9.6, float(matId))).rgb;
+    float streak = smoothstep(0.55, 0.86, vnoise(vec2(uv.x * 1.6 + seed * 0.17, vM * 0.09 + seed * 0.31)));
+    base *= 1.0 - 0.08 * streak;
+    float splash = 1.0 - smoothstep(0.25, 1.6, vM);
+    base = mix(base, base * vec3(0.74, 0.72, 0.69), splash * 0.35);
   }
   oC = vec4(applyFog(base * lit(n), vW), 1.0);
 }`;
@@ -354,7 +385,7 @@ const GL_POINT_FS = GLS_PRE + `
 in vec3 vW; in vec3 vCol; out vec4 oC;
 void main() { oC = vec4(applyFog(vCol, vW), 1.0); }`;
 
-function makeWGL(stage) {
+function makeWGL(stage, atlas) {
   const canvas = document.createElement('canvas');
   stage.appendChild(canvas);
   const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
@@ -368,6 +399,25 @@ function makeWGL(stage) {
     return { p, u };
   }
   const PB = prog(GL_B_VS, GL_B_FS), PC = prog(GL_C_VS, GL_C_FS), PT = prog(GL_T_VS, GL_T_FS), PTR = prog(GL_TREE_VS, GL_TREE_FS), PP = prog(GL_POINT_VS, GL_POINT_FS);
+  function texArray(arr, size, layers, levels) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, levels, gl.RGBA8, size, size, layers);
+    for (let lv = 0; lv < levels; lv++) {
+      const w = size >> lv;
+      for (let l = 0; l < layers; l++) gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, lv, 0, 0, l, w, w, 1, gl.RGBA, gl.UNSIGNED_BYTE, arr[lv][l]);
+    }
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    return t;
+  }
+  const wallsTex = texArray(atlas.walls, atlas.wallSize, atlas.wallLayers, atlas.wallLevels);
+  const roofsTex = texArray(atlas.roofs, atlas.roofSize, atlas.roofLayers, atlas.roofLevels);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D_ARRAY, wallsTex);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D_ARRAY, roofsTex);
+  gl.useProgram(PB.p); gl.uniform1i(PB.u.uWalls, 1); gl.uniform1i(PB.u.uRoofs, 2);
   const coneBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, coneBuf); gl.bufferData(gl.ARRAY_BUFFER, CONE_V, gl.STATIC_DRAW);
   const octaBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, octaBuf); gl.bufferData(gl.ARRAY_BUFFER, OCTA_V, gl.STATIC_DRAW);
   const buf = (target, data) => { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; };
@@ -470,14 +520,14 @@ function makeWGL(stage) {
 }
 
 let R = null; // active backend
-export async function pickBackend(stage) {
+export async function pickBackend(stage, atlas) {
   if (navigator.gpu) {
     try {
       const ad = (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) || (await navigator.gpu.requestAdapter());
-      if (ad) { const dev = await ad.requestDevice(); return await makeWGPU(dev, stage); }
+      if (ad) { const dev = await ad.requestDevice(); return await makeWGPU(dev, stage, atlas); }
     } catch (e) { console.warn('WebGPU 초기화 실패, WebGL2로 전환:', e); }
   }
-  return makeWGL(stage);
+  return makeWGL(stage, atlas);
 }
 
 

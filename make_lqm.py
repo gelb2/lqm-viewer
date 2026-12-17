@@ -2,6 +2,7 @@ import sys, os, gzip, json, struct, math, time, zlib, hashlib, re
 sys.stdout.reconfigure(encoding="utf-8")
 import numpy as np
 import mapbox_earcut as earcut
+import textures as TX
 
 SRC = r"C:/workspace\LocationQuest\game-map\public\cities\seoul\tiles"
 OUT = r"C:/workspace\lqm-viewer\seoul.lqm"
@@ -45,153 +46,12 @@ def triangulate(rings):
     tris = earcut.triangulate_float64(v, np.asarray(ends, dtype=np.uint32))
     return flat, tris.astype(np.int32)
 
-class MeshBuilder:
-    def __init__(self, pal, half, scale=0):
-        self.pal = pal; self.half = half; self.scale = scale; self.chunks = []; self._new()
-    def _new(self):
-        self.x = []; self.y = []; self.z = []; self.idx = []; self.nverts = 0
-    def add(self, xs, ys, zs, tris):
-        xs = np.asarray(xs); ys = np.asarray(ys); zs = np.asarray(zs); tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
-        if len(xs) == 0 or len(tris) == 0: return
-        base = self.nverts
-        if base + len(xs) > CHUNK_V:
-            self.flush(); base = 0
-        self.x.append(xs); self.y.append(ys); self.z.append(zs)
-        self.idx.append((tris + base).astype(np.uint16).ravel())
-        self.nverts += len(xs)
-    def add_poly(self, rings, yoff, terrain):
-        flat, tris = triangulate(rings)
-        if len(tris) == 0: return
-        pts = np.asarray(flat)
-        ys = terrain.at(pts[:, 0], pts[:, 1]) + yoff
-        self.add(pts[:, 0], ys, pts[:, 1], tris)
-    def flush(self):
-        if not self.x: self._new(); return
-        x = np.concatenate(self.x); y = np.concatenate(self.y); z = np.concatenate(self.z); idx = np.concatenate(self.idx)
-        n = len(x)
-        pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
-        fac = np.stack([np.zeros(n, dtype=np.uint16), np.zeros(n, dtype=np.uint16), np.full(n, 63, dtype=np.uint16), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
-        data = np.concatenate([pos, fac], axis=1).astype("<u2").tobytes() + idx.astype("<u2").tobytes()
-        self.chunks.append((1, self.pal, len(x), len(idx), data, self.scale))
-        self._new()
-    def finish(self):
-        self.flush(); return self.chunks
-
-def building_boxes(items, terrain):
-    """leaf-local boxes relative to tile centre: (x0,x1,z0,z1,base,top)."""
-    out = []
-    for it in items:
-        r = it.get("ring")
-        if not r: continue
-        outer = clean_ring(r)
-        if len(outer) < 3: continue
-        pt = it.get("point") or outer[0]
-        base = float(terrain.at(pt[0], pt[1])) - 0.3
-        h = float(it.get("heightM") or 0)
-        if not (h > 0): h = 6.0
-        h = min(h, 300.0); top = base + h
-        xs = [p[0] for p in outer]; zs = [p[1] for p in outer]
-        x0, x1, z0, z1 = min(xs), max(xs), min(zs), max(zs)
-        if x1 - x0 < 0.5 or z1 - z0 < 0.5: continue
-        out.append((x0, x1, z0, z1, base, top))
-    return out
-
-def box_mesh(boxes, half, scale=0):
-    mb = MeshBuilder(1, half, scale)
-    for (x0, x1, z0, z1, base, top) in boxes:
-        vx = np.array([x0, x1, x1, x0, x0, x1, x1, x0], dtype=np.float64)
-        vz = np.array([z0, z0, z1, z1, z0, z0, z1, z1], dtype=np.float64)
-        vy = np.array([base, base, base, base, top, top, top, top])
-        tris = np.array([[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7],[4,5,6],[4,6,7]], dtype=np.int32)
-        mb.add(vx, vy, vz, tris)
-    return mb.finish()
-
 def quant_lin(v):
     return np.clip(np.rint(np.asarray(v, dtype=np.float64) / 0.05), 0, 65535).astype(np.uint16)
 
-# Material ids shared with materials.js (WALL 0..10, ROOF 16..21, BOX 63).
-WALL_CONCRETE_TILE, WALL_BRICK_RED, WALL_BRICK_BROWN, WALL_STONE, WALL_STUCCO = 0, 1, 2, 3, 4
-WALL_GLASS, WALL_TOWER, WALL_PANEL, WALL_HANOK, WALL_BRICK_DARK, WALL_CONCRETE_BOARD = 5, 6, 7, 8, 9, 10
-ROOF_FLAT, ROOF_GREEN, ROOF_SLATE, ROOF_GIWA, ROOF_METAL, ROOF_TERRACOTTA = 16, 17, 18, 19, 20, 21
-BOX_MAT = 63
-
-def h32(*parts):
-    return int.from_bytes(hashlib.md5("|".join(str(p) for p in parts).encode()).digest()[:4], "little")
-
-def pick_materials(it):
-    """Choose (wall material, roof material, seed, roof shape) from source attributes."""
-    key = str(it.get("id") or it.get("sourceId") or it.get("name") or "")
-    seed = h32(key, "seed") % 1024
-    def pick(tag, arr): return arr[h32(key, tag) % len(arr)]
-    role = it.get("role") or ""
-    use = it.get("use") or ""
-    st = it.get("structure") or ""
-    roof = it.get("roof") or "flat"
-    h = float(it.get("heightM") or 0) or 6.0
-    floors = int(it.get("floors") or 0)
-    if floors <= 0: floors = max(1, int(round(h / 3.2)))
-    year = int(it.get("year") or 0)
-
-    if roof == "hanok":
-        wall = WALL_HANOK
-    elif role == "apartments" and floors >= 10:
-        wall = WALL_TOWER
-    elif role == "parking" or re.search("\uc8fc\ucc28|\uc790\ub3d9\ucc28|\ucc3d\uace0|\uacf5\uc7a5", use):
-        wall = WALL_PANEL
-    elif role == "hospital":
-        wall = WALL_STONE
-    elif re.search("\ucca0\uace8|\ud310\ub12c", st) and floors <= 2 and not re.search("\ucca0\uadfc", st):
-        wall = WALL_PANEL
-    elif "\ub2e8\ub3c5\uc8fc\ud0dd" in use:
-        if year >= 2003: wall = pick("w1", [WALL_STUCCO, WALL_STONE, WALL_STUCCO, WALL_BRICK_BROWN])
-        elif re.search("\ube14[\ub7ed\ub85d]|\ubaa9", st) or (year and year < 1982): wall = pick("w2", [WALL_STUCCO, WALL_STUCCO, WALL_BRICK_RED])
-        else: wall = pick("w3", [WALL_BRICK_RED, WALL_BRICK_BROWN, WALL_BRICK_RED, WALL_CONCRETE_TILE])
-    elif "\uacf5\ub3d9\uc8fc\ud0dd" in use:
-        wall = pick("w4", [WALL_STUCCO, WALL_STONE, WALL_STUCCO]) if year >= 2005 else pick("w5", [WALL_BRICK_RED, WALL_BRICK_BROWN, WALL_CONCRETE_TILE])
-    elif re.search("\uadfc\ub9b0|\uc5c5\ubb34|\ud310\ub9e4|\uc758\ub8cc|\uc219\ubc15|\uad50\uc721|\uc885\uad50|\ubb38\ud654", use):
-        if year >= 2010 and floors >= 4: wall = pick("w6", [WALL_GLASS, WALL_PANEL, WALL_STONE])
-        elif year >= 1998: wall = pick("w7", [WALL_STONE, WALL_CONCRETE_TILE, WALL_PANEL, WALL_STUCCO])
-        else: wall = pick("w8", [WALL_CONCRETE_TILE, WALL_BRICK_BROWN, WALL_CONCRETE_TILE, WALL_BRICK_RED, WALL_STONE])
-    elif "\ubcbd\ub3cc" in st:
-        wall = pick("w9", [WALL_BRICK_RED, WALL_BRICK_BROWN, WALL_BRICK_DARK])
-    elif "\ubaa9" in st:
-        wall = pick("w10", [WALL_STUCCO, WALL_BRICK_BROWN])
-    elif "\uc11d" in st:
-        wall = WALL_STONE
-    elif re.search("\ucca0\uace8|\uac15\uad6c\uc870|\uacbd\ub7c9", st):
-        wall = WALL_PANEL if floors >= 3 else pick("w11", [WALL_PANEL, WALL_CONCRETE_BOARD])
-    elif re.search("\ube14\ub85d|\uc870\uc801", st):
-        wall = pick("w12", [WALL_STUCCO, WALL_CONCRETE_TILE, WALL_BRICK_BROWN])
-    elif "\ucca0\uadfc" in st or "\ucf58\ud06c\ub9ac\ud2b8" in st:
-        if role == "house" or (h <= 12 and floors <= 3):
-            wall = pick("w13", [WALL_BRICK_RED, WALL_STUCCO, WALL_BRICK_BROWN, WALL_BRICK_DARK, WALL_CONCRETE_TILE])
-        elif floors >= 8:
-            wall = pick("w14", [WALL_CONCRETE_TILE, WALL_STUCCO, WALL_GLASS, WALL_PANEL, WALL_STONE])
-        elif role in ("retail", "commercial") or floors >= 5:
-            wall = pick("w15", [WALL_CONCRETE_TILE, WALL_STONE, WALL_STUCCO, WALL_BRICK_BROWN])
-        else:
-            wall = pick("w16", [WALL_CONCRETE_TILE, WALL_STUCCO, WALL_CONCRETE_BOARD, WALL_BRICK_BROWN])
-    else:
-        if role == "house" or h <= 9:
-            wall = pick("w17", [WALL_BRICK_RED, WALL_STUCCO, WALL_BRICK_BROWN, WALL_CONCRETE_TILE, WALL_BRICK_DARK])
-        else:
-            wall = pick("w18", [WALL_CONCRETE_TILE, WALL_STUCCO, WALL_CONCRETE_BOARD, WALL_BRICK_BROWN, WALL_STONE])
-
-    if roof == "hanok":
-        shape = "hip"; roof_mat = ROOF_GIWA
-    elif roof == "pitched":
-        shape = "gable"; roof_mat = pick("rf1", [ROOF_SLATE, ROOF_TERRACOTTA, ROOF_SLATE, ROOF_GIWA])
-    else:
-        shape = "flat"
-        if wall == WALL_TOWER or (role == "apartments" and floors >= 8):
-            roof_mat = ROOF_GREEN if h32(key, "rf2") % 4 == 0 else ROOF_FLAT
-        else:
-            roof_mat = ROOF_FLAT
-    return wall, roof_mat, seed, shape
-
 class FacadeBuilder:
     """Near-building mesh: 16B interleaved vertex (pos unorm16x4 + facade unorm16x4).
-    facade = (u m / 0.05, v m / 0.05, matId | seed<<6, kind: 0 wall / 1 roof)."""
+    facade = (u m / 0.05, v m / 0.05, matId | seed<<6, kind: 0 wall / 1 roof / 2 box LOD rgb)."""
     def __init__(self, half=480.0):
         self.half = half; self.chunks = []; self._new()
     def _new(self):
@@ -222,7 +82,36 @@ class FacadeBuilder:
     def finish(self):
         self.flush(); return self.chunks
 
-def _roof_frame(outer):
+class ColorBoxBuilder:
+    """Far box LOD: same 16B vertex layout; facade = (linear avg wall/roof rgb, kind=2)."""
+    def __init__(self, half, scale=0):
+        self.half = half; self.scale = scale; self.chunks = []; self._new()
+    def _new(self):
+        self.x = []; self.y = []; self.z = []; self.rgb = []; self.idx = []; self.n = 0
+    def add(self, xs, ys, zs, rgbs, tris):
+        xs = np.asarray(xs); ys = np.asarray(ys); zs = np.asarray(zs); rgbs = np.asarray(rgbs, dtype=np.float64)
+        tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+        if len(xs) == 0 or len(tris) == 0: return
+        if self.n + len(xs) > CHUNK_V:
+            self.flush(); base = 0
+        else: base = self.n
+        self.x.append(xs); self.y.append(ys); self.z.append(zs); self.rgb.append(rgbs)
+        self.idx.append((tris + base).astype(np.uint16).ravel())
+        self.n += len(xs)
+    def flush(self):
+        if not self.x: self._new(); return
+        x = np.concatenate(self.x); y = np.concatenate(self.y); z = np.concatenate(self.z); rgb = np.concatenate(self.rgb)
+        idx = np.concatenate(self.idx); n = len(x)
+        pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
+        c16 = np.clip(np.rint(rgb * 65535.0), 0, 65535).astype(np.uint16)
+        fac = np.stack([c16[:, 0], c16[:, 1], c16[:, 2], np.full(n, 2, dtype=np.uint16)], axis=1).astype("<u2")
+        data = np.concatenate([pos, fac], axis=1).astype("<u2").tobytes() + idx.astype("<u2").tobytes()
+        self.chunks.append((1, 1, n, len(idx), data, self.scale))
+        self._new()
+    def finish(self):
+        self.flush(); return self.chunks
+
+def _frame(outer):
     pts = outer; n = len(pts)
     best = 0.0; bi = 0
     for i in range(n):
@@ -237,51 +126,118 @@ def _roof_frame(outer):
     ns = [p[0] * nx + p[1] * nz for p in pts]
     return tx, tz, nx, nz, min(ts), max(ts), min(ns), max(ns)
 
-def add_roof(fb, outer, h, top, shape, wall_mat, roof_mat, seed):
-    fr = _roof_frame(outer)
-    if not fr: return False
+def resolve_building(it):
+    """Style (original buildingStyle), roof layer/geometry and seed for a building."""
+    ring = it.get("ring")
+    if not ring: return None
+    outer = clean_ring(ring)
+    if len(outer) < 3: return None
+    holes = [clean_ring(h) for h in (it.get("holes") or []) if h and len(h) >= 4]
+    rid = str(it.get("id") or "")
+    style = TX.building_style(it)
+    roof = it.get("roof") or "flat"
+    home = TX.low_home(it)
+    tone = TX.hash_id("roof" + rid)
+    seed = TX.hash_id("seed" + rid) % 1024
+    wall_layer = TX.WALL_HANOK if roof == "hanok" else style
+    shape = "flat"; rise = 0.0; fr = None
+    if roof == "hanok": shape = "hip"
+    elif roof == "pitched": shape = "gable"
+    if shape != "flat":
+        fr = _frame(outer)
+        if holes or fr is None:
+            shape = "flat"
+        else:
+            tx, tz, nx, nz, t0, t1, n0, n1 = fr
+            w = t1 - t0; d = n1 - n0
+            if w < 1.2 or d < 1.2:
+                shape = "flat"
+            elif shape == "gable":
+                rise = min(2.8, d * 0.235 + 0.12)
+            else:
+                rise = min(2.6, d * 0.42 + 0.25)
+    if shape == "flat":
+        if home: roof_mid = 12 + TX.ROOF_FLAT_HOME + (tone % 4)
+        else: roof_mid = 12 + TX.ROOF_FLAT_PAL + style
+    else:
+        if roof == "hanok": ti = 0
+        elif home: ti = 5 if (tone % 4) < 2 else 3 + (tone % 2)
+        else: ti = TX.hash_id(rid) % 3
+        roof_mid = 12 + TX.ROOF_TILE + ti
+    return {"outer": outer, "holes": holes, "style": style, "wall_layer": wall_layer, "roof_mid": roof_mid,
+            "seed": seed, "shape": shape, "rise": rise, "frame": fr}
+
+def building_boxes(items, terrain, wall_avg, roof_avg):
+    """leaf-local boxes relative to tile centre: (x0,x1,z0,z1,base,top, wall_linear_rgb, roof_linear_rgb)."""
+    out = []
+    for it in items:
+        info = resolve_building(it)
+        if not info: continue
+        outer = info["outer"]
+        pt = it.get("point") or outer[0]
+        ground = float(terrain.at(pt[0], pt[1]))
+        bY = it.get("baseY")
+        baseY = float(bY) if bY is not None else ground
+        h = float(it.get("heightM") or 0)
+        if not (h > 0): h = 6.0
+        h = min(h, 300.0)
+        xs = [p[0] for p in outer]; zs = [p[1] for p in outer]
+        x0, x1, z0, z1 = min(xs), max(xs), min(zs), max(zs)
+        if x1 - x0 < 0.5 or z1 - z0 < 0.5: continue
+        wrgb = wall_avg[info["wall_layer"]]
+        rrgb = roof_avg[info["roof_mid"] - 12]
+        out.append((x0, x1, z0, z1, baseY - 0.3, baseY + h, wrgb, rrgb))
+    return out
+
+def box_mesh(boxes, half, scale=0):
+    bb = ColorBoxBuilder(half, scale)
+    for (x0, x1, z0, z1, base, top, wrgb, rrgb) in boxes:
+        xs = np.array([x0, x1, x1, x0, x0, x1, x1, x0, x0, x1, x1, x0], dtype=np.float64)
+        zs = np.array([z0, z0, z1, z1, z0, z0, z1, z1, z0, z0, z1, z1], dtype=np.float64)
+        ys = np.array([base, base, base, base, top, top, top, top, top, top, top, top], dtype=np.float64)
+        rgbs = np.array([wrgb] * 8 + [rrgb] * 4, dtype=np.float64)
+        tris = np.array([[0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7], [8, 9, 10], [8, 10, 11]], dtype=np.int64)
+        bb.add(xs, ys, zs, rgbs, tris)
+    return bb.finish()
+
+def add_roof(fb, info, outer, baseY, storey_h, roof_y, top_y):
+    fr = _frame(outer)
+    if fr is None: return False
     tx, tz, nx, nz, t0, t1, n0, n1 = fr
-    w = t1 - t0; d = n1 - n0
-    if w < 1.2 or d < 1.2: return False
+    shape = info["shape"]; w = t1 - t0; d = n1 - n0
     nc = (n0 + n1) * 0.5
-    def world(t, n):
-        return (t * tx + n * nx, t * tz + n * nz)
+    rise = info["rise"]
+    wall_mat = info["wall_layer"]; roof_mat = info["roof_mid"]; seed = info["seed"]
+    def world(t, n): return (t * tx + n * nx, t * tz + n * nz)
+    def vm(y): return ((y - baseY) / storey_h) * 3.2 + 8.0
     xs = []; ys = []; zs = []; us = []; vs = []; tris = []
     def emit(verts, itris):
         o = len(xs)
         for (t, n, y, uu, vv) in verts:
             x, z = world(t, n)
             xs.append(x); zs.append(z); ys.append(y); us.append(uu); vs.append(vv)
-        for tr in itris:
-            tris.append((o + tr[0], o + tr[1], o + tr[2]))
+        for tr in itris: tris.append((o + tr[0], o + tr[1], o + tr[2]))
 
     if shape == "gable":
         ov = min(0.42, 0.12 * d + 0.18); ot = 0.16
-        rise = min(2.8, d * 0.235 + 0.12)
         te0, te1 = t0 - ot, t1 + ot
         nlo, nhi = n0 - ov, n1 + ov
         uL = w + 2 * ot
         vL = math.hypot(nc - nlo, rise)
-        emit([(te0, nlo, top, 0.0, 0.0), (te1, nlo, top, uL, 0.0), (te1, nc, top + rise, uL, vL), (te0, nc, top + rise, 0.0, vL)],
-             [(0, 1, 2), (0, 2, 3)])
-        emit([(te1, nhi, top, 0.0, 0.0), (te0, nhi, top, uL, 0.0), (te0, nc, top + rise, uL, vL), (te1, nc, top + rise, 0.0, vL)],
-             [(0, 1, 2), (0, 2, 3)])
+        emit([(te0, nlo, roof_y, 0.0, 0.0), (te1, nlo, roof_y, uL, 0.0), (te1, nc, top_y, uL, vL), (te0, nc, top_y, 0.0, vL)], [(0, 1, 2), (0, 2, 3)])
+        emit([(te1, nhi, roof_y, 0.0, 0.0), (te0, nhi, roof_y, uL, 0.0), (te0, nc, top_y, uL, vL), (te1, nc, top_y, 0.0, vL)], [(0, 1, 2), (0, 2, 3)])
         fb.add(xs, ys, zs, us, vs, np.array(tris, dtype=np.int64), roof_mat, seed, 1)
-        # gable end walls (wall material, continued above the wall top)
-        gx = []; gy = []; gz = []; gu = []; gv = []
+        # gable end walls continue the facade texture above the eave
         for t_end in (t0, t1):
-            o = len(gx)
-            for (t, n, y, uu, vv) in ((t_end, n0, top, 0.0, h), (t_end, n1, top, d, h), (t_end, nc, top + rise, d * 0.5, h + rise)):
+            gx = []; gy = []; gz = []; gu = []; gv = []
+            for (t, n, y, uu) in ((t_end, n0, roof_y, 0.0), (t_end, n1, roof_y, d), (t_end, nc, top_y, d * 0.5)):
                 x, z = world(t, n)
-                gx.append(x); gz.append(z); gy.append(y); gu.append(uu); gv.append(vv)
-            emit_tris = [(o, o + 1, o + 2)]
-            fb.add(gx[o:], gy[o:], gz[o:], gu[o:], gv[o:], np.array(emit_tris, dtype=np.int64), wall_mat, seed, 0)
-            gx = gx[:o]; gy = gy[:o]; gz = gz[:o]; gu = gu[:o]; gv = gv[:o]
+                gx.append(x); gz.append(z); gy.append(y); gu.append(uu); gv.append(vm(y))
+            fb.add(gx, gy, gz, gu, gv, np.array([(0, 1, 2)], dtype=np.int64), wall_mat, seed, 0)
         return True
 
-    # hip roof (hanok giwa): four slopes to a short ridge
+    # hip roof (hanok giwa)
     ov = min(0.65, 0.16 * d + 0.30)
-    rise = min(2.6, d * 0.42 + 0.25)
     inset = min(w * 0.30, d * 0.85)
     te0, te1 = t0 - ov, t1 + ov
     nlo, nhi = n0 - ov, n1 + ov
@@ -290,57 +246,70 @@ def add_roof(fb, outer, h, top, shape, wall_mat, roof_mat, seed):
     nL = d + 2 * ov
     vL = math.hypot(nc - nlo, rise)
     vH = math.hypot(inset, rise)
-    emit([(te0, nlo, top, 0.0, 0.0), (te1, nlo, top, uL, 0.0), (r1[0], r1[1], top + rise, uL, vL), (r0[0], r0[1], top + rise, 0.0, vL)],
-         [(0, 1, 2), (0, 2, 3)])
-    emit([(te1, nhi, top, 0.0, 0.0), (te0, nhi, top, uL, 0.0), (r0[0], r0[1], top + rise, uL, vL), (r1[0], r1[1], top + rise, 0.0, vL)],
-         [(0, 1, 2), (0, 2, 3)])
-    emit([(te0, nlo, top, 0.0, 0.0), (te0, nhi, top, nL, 0.0), (r0[0], r0[1], top + rise, nL * 0.5, vH)], [(0, 1, 2)])
-    emit([(te1, nlo, top, 0.0, 0.0), (te1, nhi, top, nL, 0.0), (r1[0], r1[1], top + rise, nL * 0.5, vH)], [(0, 1, 2)])
+    emit([(te0, nlo, roof_y, 0.0, 0.0), (te1, nlo, roof_y, uL, 0.0), (r1[0], r1[1], top_y, uL, vL), (r0[0], r0[1], top_y, 0.0, vL)], [(0, 1, 2), (0, 2, 3)])
+    emit([(te1, nhi, roof_y, 0.0, 0.0), (te0, nhi, roof_y, uL, 0.0), (r0[0], r0[1], top_y, uL, vL), (r1[0], r1[1], top_y, 0.0, vL)], [(0, 1, 2), (0, 2, 3)])
+    emit([(te0, nlo, roof_y, 0.0, 0.0), (te0, nhi, roof_y, nL, 0.0), (r0[0], r0[1], top_y, nL * 0.5, vH)], [(0, 1, 2)])
+    emit([(te1, nlo, roof_y, 0.0, 0.0), (te1, nhi, roof_y, nL, 0.0), (r1[0], r1[1], top_y, nL * 0.5, vH)], [(0, 1, 2)])
     fb.add(xs, ys, zs, us, vs, np.array(tris, dtype=np.int64), roof_mat, seed, 1)
     return True
 
 def building_mesh_near(items, terrain):
     fb = FacadeBuilder(480.0)
     for it in items:
-        r = it.get("ring")
-        if not r: continue
-        outer = clean_ring(r)
-        if len(outer) < 3: continue
-        holes = [clean_ring(h) for h in (it.get("holes") or []) if h and len(h) >= 4]
+        info = resolve_building(it)
+        if not info: continue
+        outer = info["outer"]; holes = info["holes"]
+        wall_mat = info["wall_layer"]; roof_mat = info["roof_mid"]; seed = info["seed"]
         pt = it.get("point") or outer[0]
-        base = float(terrain.at(pt[0], pt[1])) - 0.3
+        ground = float(terrain.at(pt[0], pt[1]))
+        bY = it.get("baseY")
+        baseY = float(bY) if bY is not None else ground
         h = float(it.get("heightM") or 0)
         if not (h > 0): h = 6.0
-        h = min(h, 300.0); top = base + h
-        wall_mat, roof_mat, seed, shape = pick_materials(it)
+        h = min(h, 300.0)
+        rise = info["rise"]
+        h_wall = max(1.0, h - rise)
+        floors = it.get("floors") or 0
+        count = floors if (floors > 0 and (2.4 < h_wall / floors < 5.2)) else max(1, round(h_wall / 3.2))
+        storey_h = h_wall / count
+        roof_y = baseY + h_wall
+        top_y = baseY + h
+        bottom = min(baseY - TX.FACADE_SKIRT, ground - 0.3)
+        vb = ((bottom - baseY) / storey_h) * 3.2 + 8.0
+        vt = ((roof_y - baseY) / storey_h) * 3.2 + 8.0
         rings = [outer] + holes
-        offs = []; n_tot = 0
-        for rg in rings: offs.append(n_tot); n_tot += len(rg)
-        if n_tot * 2 + 8 > CHUNK_V: fb.flush()
-        vx = []; vy = []; vz = []; vu = []; vv = []
+        vx = []; vy = []; vz = []; vu = []; vv = []; tris = []
+        def flush_walls():
+            nonlocal vx, vy, vz, vu, vv, tris
+            if vx:
+                fb.add(vx, vy, vz, vu, vv, np.array(tris, dtype=np.int64), wall_mat, seed, 0)
+            vx = []; vy = []; vz = []; vu = []; vv = []; tris = []
         for rg in rings:
-            acc = 0.0
-            for i, (px, pz) in enumerate(rg):
-                if i > 0: acc += math.hypot(px - rg[i - 1][0], pz - rg[i - 1][1])
-                vx.append(px); vy.append(base); vz.append(pz); vu.append(acc); vv.append(0.0)
-                vx.append(px); vy.append(top); vz.append(pz); vu.append(acc); vv.append(h)
-        tris = []
-        for rg, off in zip(rings, offs):
             n = len(rg)
             for i in range(n):
-                a = off + i; b = off + (i + 1) % n
-                tris.append((2 * a, 2 * b, 2 * b + 1)); tris.append((2 * a, 2 * b + 1, 2 * a + 1))
-        flat, cap = triangulate(rings)
-        roof_done = False
-        if shape != "flat":
-            roof_done = add_roof(fb, outer, h, top, shape, wall_mat, roof_mat, seed)
-        fb.add(vx, vy, vz, vu, vv, np.array(tris, dtype=np.int64), wall_mat, seed, 0)
-        if not roof_done and len(cap):
-            cx = []; cy = []; cz = []; cu = []; cv = []
-            for (qx, qz) in flat:
-                cx.append(qx); cy.append(top); cz.append(qz); cu.append(qx); cv.append(qz)
-            ct = [(int(t[0]), int(t[1]), int(t[2])) for t in cap.reshape(-1, 3)]
-            fb.add(cx, cy, cz, cu, cv, np.array(ct, dtype=np.int64), roof_mat, seed, 1)
+                ax, az = rg[i]; bx2, bz = rg[(i + 1) % n]
+                span = math.hypot(bx2 - ax, bz - az)
+                if span < 0.08: continue
+                if len(vx) + 4 > CHUNK_V - 8: flush_walls()
+                o = len(vx)
+                vx += [ax, bx2, bx2, ax]; vz += [az, bz, bz, az]
+                vy += [bottom, bottom, roof_y, roof_y]
+                vu += [0.0, span, span, 0.0]; vv += [vb, vb, vt, vt]
+                tris += [(o, o + 1, o + 2), (o, o + 2, o + 3)]
+        flush_walls()
+        if info["shape"] == "flat":
+            flat, cap = triangulate(rings)
+            if len(cap):
+                cx = [p[0] for p in flat]; cz = [p[1] for p in flat]; cy = [roof_y] * len(flat)
+                ct = [(int(t[0]), int(t[1]), int(t[2])) for t in cap.reshape(-1, 3)]
+                fb.add(cx, cy, cz, list(cx), list(cz), np.array(ct, dtype=np.int64), roof_mat, seed, 1)
+        else:
+            if not add_roof(fb, info, outer, baseY, storey_h, roof_y, top_y):
+                flat, cap = triangulate(rings)
+                if len(cap):
+                    cx = [p[0] for p in flat]; cz = [p[1] for p in flat]; cy = [roof_y] * len(flat)
+                    ct = [(int(t[0]), int(t[1]), int(t[2])) for t in cap.reshape(-1, 3)]
+                    fb.add(cx, cy, cz, list(cx), list(cz), np.array(ct, dtype=np.int64), roof_mat, seed, 1)
     return fb.finish()
 
 def build_grounds(d, terrain):
@@ -593,6 +562,9 @@ def build_leaf_payload(d, terrain, boxes, tx, tz):
     return parts
 
 t0 = time.time()
+atlas_stored, atlas_raw, atlas_meta = TX.build_atlas()
+WALL_AVG = atlas_meta['wall_avg']; ROOF_AVG = atlas_meta['roof_avg']
+print('atlas raw %.2fMB stored %.2fMB' % (len(atlas_raw)/1e6, len(atlas_stored)/1e6))
 dirs = sorted(dd for dd in os.listdir(SRC) if os.path.isdir(os.path.join(SRC, dd)))
 leaf_entries = []   # (level, tx, tz, payload, partCount)
 leaf_terrain = {}   # (tx,tz) -> Terrain
@@ -604,9 +576,9 @@ for ti, td in enumerate(dirs):
         if f.endswith(".json.gz"): layers[f.split("-")[0]] = json.load(gzip.open(os.path.join(p, f)))["data"]
     terrain = Terrain(layers["elevation"])
     tx, tz = [int(x) for x in td.split("_")]
-    boxes = building_boxes((layers.get("structures") or {}).get("buildings") or [], terrain)
+    boxes = building_boxes((layers.get("structures") or {}).get("buildings") or [], terrain, WALL_AVG, ROOF_AVG)
     leaf_terrain[(tx, tz)] = terrain
-    leaf_boxes_world[(tx, tz)] = [(tx * 960 + 480 + x0, tx * 960 + 480 + x1, tz * 960 + 480 + z0, tz * 960 + 480 + z1, base, top) for (x0, x1, z0, z1, base, top) in boxes]
+    leaf_boxes_world[(tx, tz)] = [(tx * 960 + 480 + x0, tx * 960 + 480 + x1, tz * 960 + 480 + z0, tz * 960 + 480 + z1, base, top) for (x0, x1, z0, z1, base, top, _wr, _rr) in boxes]
     parts = build_leaf_payload(layers, terrain, boxes, tx, tz)
     payload, pc = pack_payload(parts, 0, tx, tz)
     leaf_entries.append((0, tx, tz, payload, pc))
@@ -640,8 +612,12 @@ for rawLen, storedLen, codec in block_meta:
 dir_off = PAGE
 table_off = dir_off + len(dir_buf); table_off += (-table_off) % 16
 data_start = table_off + len(table_buf); data_start += (-data_start) % BLK   # block aligned!
-file_bytes = data_start + len(block_meta) * BLK
+blocks_end = data_start + len(block_meta) * BLK
+atlas_off = blocks_end + (-blocks_end) % PAGE
+atlas_stored_len = len(atlas_stored)
+file_bytes = atlas_off + atlas_stored_len
 header = struct.pack("<8sIIIIIIIIQQII", b"LQM1\0\0\0\0", 1, PAGE, BLK, len(entries), dir_off, len(dir_buf), table_off, len(table_buf), data_start, file_bytes, 960, 0)
+header += struct.pack("<QQQB7x", atlas_off, atlas_stored_len, len(atlas_raw), 1)
 header = header.ljust(PAGE, b"\0")
 with open(OUT, "wb") as f:
     f.write(header); f.write(dir_buf)
@@ -653,5 +629,7 @@ with open(OUT, "wb") as f:
         f.write(b); pos += storedLen
         nxt = data_start + (i + 1) * BLK
         if nxt > pos: f.write(b"\0" * (nxt - pos)); pos = nxt
-raw_total = sum(m[0] for m in block_meta); comp_total = sum(m[1] for m in block_meta)
-print(f"PACK {OUT} {file_bytes/1e6:.2f} MB entries={len(entries)} (L0=156 L1..={len(entries)-156}) blocks={len(block_meta)} raw {raw_total/1e6:.2f}MB stored {comp_total/1e6:.2f}MB build {time.time()-t0:.1f}s")
+    f.write(b"\0" * (atlas_off - pos))
+    f.write(atlas_stored)
+raw_total = sum(m[0] for m in block_meta) + len(atlas_raw); comp_total = sum(m[1] for m in block_meta) + atlas_stored_len
+print(f"PACK {OUT} {file_bytes/1e6:.2f} MB entries={len(entries)} (L0=156 L1..={len(entries)-156}) blocks={len(block_meta)} raw {raw_total/1e6:.2f}MB stored {comp_total/1e6:.2f}MB (atlas raw {len(atlas_raw)/1e6:.2f}MB stored {atlas_stored_len/1e6:.2f}MB) build {time.time()-t0:.1f}s")

@@ -28,6 +28,7 @@ export async function loadPackInfo() {
     entryCount: dv.getUint32(20, true), dirOff: dv.getUint32(24, true), dirBytes: dv.getUint32(28, true),
     tableOff: dv.getUint32(32, true), tableBytes: dv.getUint32(36, true),
     dataStart: Number(dv.getBigUint64(40, true)), fileBytes: Number(dv.getBigUint64(48, true)),
+    atlas: { off: Number(dv.getBigUint64(64, true)), stored: Number(dv.getBigUint64(72, true)), raw: Number(dv.getBigUint64(80, true)), codec: dv.getUint8(88) },
   };
   const meta = new Uint8Array(await (await fetch(PACK, { headers: { Range: `bytes=${header.dirOff}-${header.tableOff + header.tableBytes - 1}` } })).arrayBuffer());
   const mdv = new DataView(meta.buffer);
@@ -54,6 +55,30 @@ export async function loadPackInfo() {
     table.push({ rawLen: mdv.getUint32(p, true), storedLen: mdv.getUint32(p + 4, true), codec: mdv.getUint8(p + 8) });
   }
   return { header, dir, leaves, table };
+}
+
+// Facade texture atlas: two RGBA8 sRGB texture arrays (walls + roofs) with full mip chains.
+export async function loadAtlas(header) {
+  const a = header.atlas;
+  const buf = new Uint8Array(await (await fetch(PACK, { headers: { Range: `bytes=${a.off}-${a.off + a.stored - 1}` } })).arrayBuffer());
+  const raw = a.codec === 1 ? new Uint8Array(await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()) : buf;
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (new TextDecoder().decode(raw.subarray(0, 4)) !== 'LQA1') throw new Error('아틀라스 형식 오류');
+  const wallSize = dv.getUint32(4, true), wallLayers = dv.getUint32(8, true), roofSize = dv.getUint32(12, true), roofLayers = dv.getUint32(16, true);
+  const wallLevels = dv.getUint32(20, true), roofLevels = dv.getUint32(24, true);
+  let off = 28;
+  const walls = [], roofs = [];
+  for (let lv = 0; lv < wallLevels; lv++) {
+    const w = wallSize >> lv, row = [];
+    for (let l = 0; l < wallLayers; l++) { row.push(raw.subarray(off, off + w * w * 4)); off += w * w * 4; }
+    walls.push(row);
+  }
+  for (let lv = 0; lv < roofLevels; lv++) {
+    const w = roofSize >> lv, row = [];
+    for (let l = 0; l < roofLayers; l++) { row.push(raw.subarray(off, off + w * w * 4)); off += w * w * 4; }
+    roofs.push(row);
+  }
+  return { wallSize, wallLayers, roofSize, roofLayers, wallLevels, roofLevels, walls, roofs };
 }
 
 export function makeBlockReader(header, table) {

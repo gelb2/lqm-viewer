@@ -1,7 +1,7 @@
 ﻿// LQM viewer shell: Solid reactive state + pure immutable world reducer + command executor + GPU backends.
 import { createSignal, createMemo, createEffect, createRoot } from 'solid-js';
 import { v3, perspective, lookAt, matMul } from './math.js';
-import { loadPackInfo, makeBlockReader, parseParts, setStatsListener, fetchRaw, PACK, TILE } from './pack.js';
+import { loadPackInfo, loadAtlas, makeBlockReader, parseParts, setStatsListener, fetchRaw, PACK, TILE } from './pack.js';
 import { FOV, INIT, HOME_T, HOME_O, makeInitialState, reduce, advance, camPos, camDist, scaleCounts } from './state.js';
 import { pickBackend } from './backend.js';
 
@@ -33,18 +33,19 @@ function sweep(s) {
 }
 
 (async function main() {
+  // telemetry listener first so the atlas fetch is counted in the HUD byte total
+  const [telemetry, setTelemetry] = createSignal({ bytes: 0, requests: 0 });
+  setStatsListener(delta => setTelemetry(t => ({ bytes: t.bytes + delta, requests: t.requests + 1 })));
   const packInfo = await loadPackInfo();
+  const atlas = await loadAtlas(packInfo.header);
   const reader = makeBlockReader(packInfo.header, packInfo.table);
-  const R = await pickBackend(stage);
+  const R = await pickBackend(stage, atlas);
   const canvas = R.canvas;
 
   // ---------------- Solid state ----------------
   const [state, setState] = createSignal(makeInitialState(packInfo));
-  const [telemetry, setTelemetry] = createSignal({ bytes: 0, requests: 0 });
   const [drawTris, setDrawTris] = createSignal(0);
   const [logText, setLogText] = createSignal('');
-
-  setStatsListener(delta => setTelemetry(t => ({ bytes: t.bytes + delta, requests: t.requests + 1 })));
 
   function runCommand(cmd) {
     if (cmd.type === 'loadLandmarks') {
