@@ -247,6 +247,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let ruv = i.fac.xy * 3276.75;                              // metres (+640)
   let roofP = select(ruv / 8.0, ruv / 4.0, matId >= 28);
   let cRoof = textureSampleGrad(tRoofs, atlasSamp, roofP, clamp(matId - 12, 0, 21), dpdx(roofP), dpdy(roofP)).rgb;
+  let paneFade = smoothstep(0.30, 0.85, max(fwidth(i.wpos.x + i.wpos.z) / 4.0, fwidth(i.wpos.y) / 3.3));
   let unresolved = smoothstep(1.5,5.0,length(fwidth(i.rel)));
   let mask = fract(52.9829189 * fract(dot(floor(i.pos.xy), vec2<f32>(0.06711056, 0.00583715))));
   if (mask < T.misc.w || mask >= T.origin.w) { discard; }
@@ -257,23 +258,31 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   else if (kind == 1u) { rad = shade(cRoof, n); }
   else { rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V); }
   // World-anchored window clusters survive the switch from boxes to facades.
-  if (LAMPS > 0.001 && abs(n.y) < 0.6) {
-    let far = smoothstep(180.0,710.0,length(i.rel));
+  if ((kind == 2u || LAMPS > 0.001) && abs(n.y) < 0.6) {
     let uv = vec2<f32>(i.wpos.x + i.wpos.z, i.wpos.y) / vec2<f32>(4.0,3.3);
     let seed = hash21(floor(uv));
     let delta = abs(fract(uv) - vec2<f32>(0.5));
     let pane = 1.0 - smoothstep(0.15,0.39,max(delta.x,delta.y*1.36));
-    let lit = smoothstep(0.64,0.72,seed);
-    let hue = mix(vec3<f32>(1.0,0.63,0.30),vec3<f32>(0.60,0.81,1.0),step(0.88,seed));
-    // Subpixel windows merge into a neighbourhood glow instead of sparkling on pan.
-    let rooms = hue * (0.018 * LAMPS + lit * switchOn(LAMPS, (1.0 - seed) / 0.36) * (pane * 1.05 + 0.05));
-    let block = vec3<f32>(0.046,0.029,0.015) * (0.5 + vnoise(i.wpos.xz / 26.0));
-    let cluster = uv * 0.29;
-    let groupSeed = hash21(floor(cluster));
-    let off = fract(cluster) - vec2<f32>(0.5);
-    let spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
-    let windows = block * LAMPS + spot * switchOn(LAMPS, (1.0 - groupSeed) / 0.52) * mix(vec3<f32>(1.3,0.74,0.29), vec3<f32>(0.67,0.9,1.1),step(0.86,groupSeed));
-    rad = rad + far * mix(rooms, windows, unresolved);
+    // Keep the same window grid on proxy walls by day. Average subpixel panes to avoid shimmer.
+    if (kind == 2u) {
+      let coverage = mix(pane, 0.22, paneFade);
+      let glass = rad * vec3<f32>(0.23, 0.31, 0.38) + (HEMI_SKY + ENV_SKY) * 0.065;
+      rad = mix(rad, glass, coverage * mix(0.96 - 0.21 * seed, 0.85, paneFade));
+    }
+    if (LAMPS > 0.001) {
+      let far = smoothstep(180.0,710.0,length(i.rel));
+      let lit = smoothstep(0.64,0.72,seed);
+      let hue = mix(vec3<f32>(1.0,0.63,0.30),vec3<f32>(0.60,0.81,1.0),step(0.88,seed));
+      // Subpixel windows merge into a neighbourhood glow instead of sparkling on pan.
+      let rooms = hue * (0.018 * LAMPS + lit * switchOn(LAMPS, (1.0 - seed) / 0.36) * (pane * 1.05 + 0.05));
+      let block = vec3<f32>(0.046,0.029,0.015) * (0.5 + vnoise(i.wpos.xz / 26.0));
+      let cluster = uv * 0.29;
+      let groupSeed = hash21(floor(cluster));
+      let off = fract(cluster) - vec2<f32>(0.5);
+      let spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
+      let windows = block * LAMPS + spot * switchOn(LAMPS, (1.0 - groupSeed) / 0.52) * mix(vec3<f32>(1.3,0.74,0.29), vec3<f32>(0.67,0.9,1.1),step(0.86,groupSeed));
+      rad = rad + far * mix(rooms, windows, unresolved);
+    }
   }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
@@ -1012,6 +1021,7 @@ void main() {
   vec2 ruv = vFac.xy * 3276.75;
   vec2 roofP = matId >= 28 ? ruv / 4.0 : ruv / 8.0;
   vec3 cRoof = textureGrad(uRoofs, vec3(roofP, float(clamp(matId - 12, 0, 21))), dFdx(roofP), dFdy(roofP)).rgb;
+  float paneFade = smoothstep(0.30, 0.85, max(fwidth(vW.x + vW.z) / 4.0, fwidth(vW.y) / 3.3));
   float unresolved = smoothstep(1.5,5.0,length(fwidth(vRel)));
   float mask = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
   if (mask < uAlpha || mask >= uOrigin.w) discard;
@@ -1022,23 +1032,31 @@ void main() {
   else if (kind == 1u) rad = shade(cRoof, n);
   else rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V);
   // World-anchored window clusters survive the switch from boxes to facades.
-  if (LAMPS > 0.001 && abs(n.y) < 0.6) {
-    float distant = smoothstep(180.0,710.0,length(vRel));
+  if ((kind == 2u || LAMPS > 0.001) && abs(n.y) < 0.6) {
     vec2 uv = vec2(vW.x + vW.z, vW.y) / vec2(4.0,3.3);
     float seed = hash21(floor(uv));
     vec2 delta = abs(fract(uv) - vec2(0.5));
     float pane = 1.0 - smoothstep(0.15,0.39,max(delta.x,delta.y*1.36));
-    float lit = smoothstep(0.64,0.72,seed);
-    vec3 hue = mix(vec3(1.0,0.63,0.30),vec3(0.60,0.81,1.0),step(0.88,seed));
-    // Subpixel windows merge into a neighbourhood glow instead of sparkling on pan.
-    vec3 rooms = hue * (0.018 * LAMPS + lit * switchOn(LAMPS, (1.0 - seed) / 0.36) * (pane * 1.05 + 0.05));
-    vec3 block = vec3(0.046,0.029,0.015) * (0.5 + vnoise(vW.xz / 26.0));
-    vec2 cluster = uv * 0.29;
-    float groupSeed = hash21(floor(cluster));
-    vec2 off = fract(cluster) - vec2(0.5);
-    float spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
-    vec3 windows = block * LAMPS + spot * switchOn(LAMPS, (1.0 - groupSeed) / 0.52) * mix(vec3(1.3,0.74,0.29), vec3(0.67,0.9,1.1),step(0.86,groupSeed));
-    rad = rad + distant * mix(rooms, windows, unresolved);
+    // Keep the same window grid on proxy walls by day. Average subpixel panes to avoid shimmer.
+    if (kind == 2u) {
+      float coverage = mix(pane, 0.22, paneFade);
+      vec3 glass = rad * vec3(0.23, 0.31, 0.38) + (HEMI_SKY + ENV_SKY) * 0.065;
+      rad = mix(rad, glass, coverage * mix(0.96 - 0.21 * seed, 0.85, paneFade));
+    }
+    if (LAMPS > 0.001) {
+      float distant = smoothstep(180.0,710.0,length(vRel));
+      float lit = smoothstep(0.64,0.72,seed);
+      vec3 hue = mix(vec3(1.0,0.63,0.30),vec3(0.60,0.81,1.0),step(0.88,seed));
+      // Subpixel windows merge into a neighbourhood glow instead of sparkling on pan.
+      vec3 rooms = hue * (0.018 * LAMPS + lit * switchOn(LAMPS, (1.0 - seed) / 0.36) * (pane * 1.05 + 0.05));
+      vec3 block = vec3(0.046,0.029,0.015) * (0.5 + vnoise(vW.xz / 26.0));
+      vec2 cluster = uv * 0.29;
+      float groupSeed = hash21(floor(cluster));
+      vec2 off = fract(cluster) - vec2(0.5);
+      float spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
+      vec3 windows = block * LAMPS + spot * switchOn(LAMPS, (1.0 - groupSeed) / 0.52) * mix(vec3(1.3,0.74,0.29), vec3(0.67,0.9,1.1),step(0.86,groupSeed));
+      rad = rad + distant * mix(rooms, windows, unresolved);
+    }
   }
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;

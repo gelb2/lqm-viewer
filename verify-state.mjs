@@ -1,6 +1,6 @@
 // Pure reducer/state-machine tests (no browser, no GPU, no network).
 import assert from 'node:assert/strict';
-import { makeInitialState, reduce, advance, camPos, screenGround, FOV } from './state.js';
+import { makeInitialState, reduce, advance, camDist, camPos, screenGround, FOV } from './state.js';
 import { perspective, lookAt, matMul, offsetToSpherical, sphericalToOffset } from './math.js';
 
 const entry = { key: '0_-12_0', level: 0, tx: -12, tz: 0, tileMeters: 960, originX: -11520, originZ: 0, centerX: -11040, centerZ: 480, qRange: 1280, firstBlock: 0, blockCount: 1, payloadBytes: 1, flags: 1 };
