@@ -167,7 +167,7 @@ const WGSL_BUILDING = WGSL_GLOBAL + WGSL_FACADE + `
 @group(0) @binding(1) var tWalls: texture_2d_array<f32>;
 @group(0) @binding(2) var tRoofs: texture_2d_array<f32>;
 @group(0) @binding(3) var atlasSamp: sampler;
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) h: f32, @location(2) fac: vec4<f32>, @location(3) rel: vec3<f32> };
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) h: f32, @location(2) fac: vec4<f32>, @location(3) rel: vec3<f32>, @location(4) occ: vec3<f32> };
 @vertex fn vs(@location(0) q: vec4<f32>, @location(1) fac: vec4<f32>) -> VSOut {
   var o: VSOut;
   let p = vec3<f32>(T.origin.x + q.x * T.origin.z, q.y * 1024.0, T.origin.y + q.z * T.origin.z);
@@ -176,6 +176,8 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let sb = (u32(fac.z * 65535.0 + 0.5) >> 6u) & 7u;
   let pz = p + normalize(G.camPos.xyz - p) * (f32(sb) * 0.012);
   o.pos = G.viewProj * vec4<f32>(pz, 1.0); o.wpos = p; o.h = q.y * 1024.0; o.fac = fac; o.rel = p - G.camPos.xyz;
+  let oc = u32(q.w * 65535.0 + 0.5);
+  o.occ = vec3<f32>(f32(oc & 63u) / 63.0, f32((oc >> 6u) & 31u) / 31.0, f32(oc >> 11u) + 1.0);
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
@@ -198,6 +200,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let unresolved = smoothstep(1.5,5.0,length(fwidth(i.rel)));
   let mask = fract(52.9829189 * fract(dot(floor(i.pos.xy), vec2<f32>(0.06711056, 0.00583715))));
   if (mask < T.misc.w || mask >= T.origin.w) { discard; }
+  OCC = wallOcc(i.occ, wuv.y, kind == 0u);
   let V = normalize(-i.rel);
   var rad: vec3<f32>;
   if (kind == 2u) { rad = shade(i.fac.xyz, n) + WIN_GLOW * 0.5 * (1.0 - abs(n.y)); }
@@ -911,15 +914,17 @@ const GL_B_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec4 aPos; layout(location=1) in vec4 aFac;
 uniform mat4 uVP; uniform vec4 uOrigin; uniform vec4 uCam;
-out vec3 vW; out float vH; out vec4 vFac; out vec3 vRel;
+out vec3 vW; out float vH; out vec4 vFac; out vec3 vRel; out vec3 vOcc;
 void main() {
   vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z); vW = p; vH = p.y; vFac = aFac; vRel = p - uCam.xyz;
+  uint oc = uint(floor(aPos.w * 65535.0 + 0.5));
+  vOcc = vec3(float(oc & 63u) / 63.0, float((oc >> 6u) & 31u) / 31.0, float(oc >> 11u) + 1.0);
   uint sb = (uint(floor(aFac.z * 65535.0 + 0.5)) >> 6u) & 7u;
   gl_Position = uVP * vec4(p + normalize(uCam.xyz - p) * (float(sb) * 0.012), 1.0);
 }`;
 const GL_B_FS = GLS_PRE + GLSL_FACADE + `
 uniform highp sampler2DArray uWalls; uniform highp sampler2DArray uRoofs;
-in vec3 vW; in float vH; in vec4 vFac; in vec3 vRel; out vec4 oC;
+in vec3 vW; in float vH; in vec4 vFac; in vec3 vRel; in vec3 vOcc; out vec4 oC;
 void main() {
   vec3 n = faceCamRel(normalize(cross(dFdx(vRel), dFdy(vRel))), vRel);
   uint m = uint(floor(vFac.z * 65535.0 + 0.5));
@@ -937,6 +942,7 @@ void main() {
   float unresolved = smoothstep(1.5,5.0,length(fwidth(vRel)));
   float mask = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
   if (mask < uAlpha || mask >= uOrigin.w) discard;
+  OCC = wallOcc(vOcc, wuv.y, kind == 0u);
   vec3 V = normalize(-vRel);
   vec3 rad;
   if (kind == 2u) rad = shade(vFac.xyz, n) + WIN_GLOW * 0.5 * (1.0 - abs(n.y));

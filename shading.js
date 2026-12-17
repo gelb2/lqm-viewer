@@ -189,16 +189,26 @@ export const clearOf = L => toneMap(L.haze, L.exposure);   // the colour behind 
 
 // ---------------------------------------------------------------- WGSL
 const w3 = a => `vec3<f32>(${a.map(x => x.toFixed(5)).join(', ')})`;
+// Baked occlusion (make_lqm.py AO): AO_K of the hidden sky is really lost, though never more than leaves AO_FLOOR of
+// it (light comes back off the walls across the street, more than once in a narrow one); deep in a street canyon the
+// sun seldom reaches either, so SUN_K of it also dims the sun (a stand-in for the shadows there are none of).
+export const AO_K = 0.75, AO_FLOOR = 0.45, SUN_K = 0.3;
 export const WGSL_LIGHT = `
 fn srgb2lin(c: vec3<f32>) -> vec3<f32> {
   return select(pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
 }
+// how much of the sky the surface being shaded does not see (baked for building walls and roofs; 0 elsewhere)
+var<private> OCC: f32 = 0.0;
 fn ambient(n: vec3<f32>) -> vec3<f32> {
   let k = n.y * 0.5 + 0.5;
-  return mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k) + FILL;
+  return (mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k) + FILL) * max(1.0 - ${AO_K.toFixed(3)} * OCC, ${AO_FLOOR.toFixed(3)});
+}
+// a building vertex's baked occlusion: at the base, at the top, and the height in storeys where it opens up
+fn wallOcc(occ: vec3<f32>, storeys: f32, wall: bool) -> f32 {
+  return select(occ.x, mix(occ.x, occ.y, smoothstep(0.0, occ.z, storeys)), wall);
 }
 fn shade(alb: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-  return alb * (SUN_COL * max(dot(n, SUN_DIR), 0.0) + ambient(n));
+  return alb * (SUN_COL * max(dot(n, SUN_DIR), 0.0) * (1.0 - ${SUN_K.toFixed(3)} * OCC) + ambient(n));
 }
 // what a mirror sees: sky gradient above the horizon, a band of roofs across the street, the ground below
 fn skyRad(d: vec3<f32>) -> vec3<f32> {
@@ -462,8 +472,10 @@ float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453
 float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y); }
 vec3 srgb2lin(vec3 c) { return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, vec3(lessThanEqual(c, vec3(0.04045)))); }
-vec3 ambient(vec3 n) { float k = n.y * 0.5 + 0.5; return mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k) + FILL; }
-vec3 shade(vec3 alb, vec3 n) { return alb * (SUN_COL * max(dot(n, SUN_DIR), 0.0) + ambient(n)); }
+float OCC = 0.0;
+vec3 ambient(vec3 n) { float k = n.y * 0.5 + 0.5; return (mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k) + FILL) * max(1.0 - ${AO_K.toFixed(3)} * OCC, ${AO_FLOOR.toFixed(3)}); }
+float wallOcc(vec3 occ, float storeys, bool wall) { return wall ? mix(occ.x, occ.y, smoothstep(0.0, occ.z, storeys)) : occ.x; }
+vec3 shade(vec3 alb, vec3 n) { return alb * (SUN_COL * max(dot(n, SUN_DIR), 0.0) * (1.0 - ${SUN_K.toFixed(3)} * OCC) + ambient(n)); }
 // the air: the colour distant things fade to, brighter and warmer towards the sun; the sky meets it at the horizon
 vec3 airCol(vec3 d) {
   float mu = dot(normalize(vec3(d.x, 0.0, d.z) + vec3(0.0, 1e-4, 0.0)), normalize(vec3(SUN_DIR.x, 0.0, SUN_DIR.z)));

@@ -115,13 +115,13 @@ def tint_of(seed):
     return 0.9 + 0.2 * ((int(seed) * 37) % 101) / 100.0
 
 class FacadeBuilder:
-    """Near-building mesh: 16B interleaved vertex (pos unorm16x4 + facade unorm16x4).
+    """Near-building mesh: 16B interleaved vertex (pos unorm16x4 + facade unorm16x4); pos.w is the sky-visibility code.
     facade = (u, v, matId | seed<<6, kind word) with u/v already quantised by the caller."""
     def __init__(self, half=480.0):
         self.half = half; self.chunks = []; self._new()
     def _new(self):
-        self.x = []; self.y = []; self.z = []; self.u = []; self.v = []; self.attr = []; self.kind = []; self.idx = []; self.n = 0
-    def add(self, xs, ys, zs, qu, qv, tris, mat_id, seed, kind):
+        self.x = []; self.y = []; self.z = []; self.u = []; self.v = []; self.attr = []; self.kind = []; self.ao = []; self.idx = []; self.n = 0
+    def add(self, xs, ys, zs, qu, qv, tris, mat_id, seed, kind, ao=0):
         xs = np.asarray(xs); ys = np.asarray(ys); zs = np.asarray(zs)
         tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
         if len(xs) == 0 or len(tris) == 0: return
@@ -130,6 +130,7 @@ class FacadeBuilder:
         else: base = self.n
         self.x.append(xs); self.y.append(ys); self.z.append(zs)
         self.u.append(np.asarray(qu, dtype=np.uint16)); self.v.append(np.asarray(qv, dtype=np.uint16))
+        self.ao.append(np.broadcast_to(np.asarray(ao, dtype=np.uint16), (len(xs),)).copy())
         m16 = int(mat_id) | ((int(seed) & 1023) << 6)
         self.attr.append(np.full(len(xs), m16, dtype=np.uint16))
         self.kind.append(np.full(len(xs), int(kind), dtype=np.uint16))
@@ -140,7 +141,7 @@ class FacadeBuilder:
         x = np.concatenate(self.x); y = np.concatenate(self.y); z = np.concatenate(self.z)
         u = np.concatenate(self.u); v = np.concatenate(self.v); attr = np.concatenate(self.attr); kind = np.concatenate(self.kind)
         idx = np.concatenate(self.idx); n = len(x)
-        pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
+        pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.concatenate(self.ao)], axis=1).astype("<u2")
         fac = np.stack([u, v, attr, kind], axis=1).astype("<u2")
         data = np.concatenate([pos, fac], axis=1).astype("<u2").tobytes() + idx.astype("<u2").tobytes()
         self.chunks.append((1, 0, n, len(idx), data, 0))
@@ -423,12 +424,145 @@ def party_walls(geoms):
         out.append(res)
     return out
 
-def building_mesh_near(items, terrain):
+# ---- how much sky each wall and roof sees (baked ambient occlusion) ----
+# The tile and AO_EXT round it (the neighbouring tiles' buildings included, so tile edges do not show) are laid onto a
+# 1 m height field: terrain, and every footprint at its roof height. From each wall, 0.5 m out, the horizon is found
+# in 13 directions across the half space in front of it (16 steps out to ~125 m, the wall's own building left out),
+# and the sky it leaves, cosine-weighted, is measured at AO_LEVELS metres above the ground in front of the wall (on a
+# slope the wall's base can lie metres under it). That profile is fitted
+# as mix(a0, a1, smoothstep(0, Hs, storeys)) and packed into the vertex's spare pos.w as occlusion (1 - visibility):
+# bits 0-5 the base's (x63), 6-10 the top's (x31), 11-15 Hs - 1 in storeys. Roofs keep one value (centre, 16
+# directions round). 0 is open sky, so walls and roofs baked without it stay as they were.
+AO_RES, AO_EXT = 1.0, 600.0
+AO_N = int(2 * AO_EXT / AO_RES)
+AO_DIRS = np.radians(np.linspace(-78.0, 78.0, 13))
+AO_STEPS = 1.38 ** np.arange(16)
+AO_LEVELS = np.array([0.5, 2.0, 4.0, 7.0, 11.0, 16.0, 24.0, 35.0, 50.0, 75.0, 110.0])
+
+def ao_neighbours(tx, tz):
+    """(footprint ring in this tile's frame, top) of the buildings of the eight tiles round this one."""
+    out = []
+    for dx in (-1, 0, 1):
+        for dz in (-1, 0, 1):
+            if dx == 0 and dz == 0: continue
+            p = os.path.join(SRC, f"{tx + dx}_{tz + dz}")
+            if not os.path.isdir(p): continue
+            layers = {}
+            for f in os.listdir(p):
+                k = f.split("-")[0]
+                if f.endswith(".json.gz") and k in ("structures", "elevation"):
+                    layers[k] = json.load(gzip.open(os.path.join(p, f)))["data"]
+            if "structures" not in layers or "elevation" not in layers: continue
+            layers = drop_landmark_buildings(filter_sensitive_layers(layers, tx + dx, tz + dz))
+            ter = Terrain(layers["elevation"])
+            for it in (layers["structures"] or {}).get("buildings") or []:
+                g = building_geometry(it, ter)
+                if not g: continue
+                ring = [(x + dx * 960.0, z + dz * 960.0) for x, z in g["info"]["outer"]]
+                if min(max(abs(x), abs(z)) for x, z in ring) > AO_EXT: continue
+                out.append((ring, g["roof_y"] + 0.5 * (g["top_y"] - g["roof_y"])))
+    return out
+
+def ao_field(geoms, terrain, extra):
+    from PIL import Image, ImageDraw
+    xs = (np.arange(AO_N) + 0.5) * AO_RES - AO_EXT
+    X, Z = np.meshgrid(xs, xs)
+    H = terrain.at(X, Z).astype(np.float32)
+    shapes = [(g["info"]["outer"], g["roof_y"] + 0.5 * (g["top_y"] - g["roof_y"]), i + 1) for i, g in enumerate(geoms) if g]
+    shapes += [(ring, top, len(geoms) + 1 + j) for j, (ring, top) in enumerate(extra)]
+    tops = np.zeros(len(geoms) + len(extra) + 1, np.float32)
+    img = Image.new("I", (AO_N, AO_N), 0); dr = ImageDraw.Draw(img)
+    for ring, top, gid in sorted(shapes, key=lambda t: t[1]):
+        tops[gid] = top
+        dr.polygon([((x + AO_EXT) / AO_RES, (z + AO_EXT) / AO_RES) for x, z in ring], fill=gid)
+    I = np.asarray(img, dtype=np.int32)
+    return np.where(I > 0, np.maximum(tops[I], H), H), I
+
+def _ao_look(F, x, z):
+    ix = np.clip(((x + AO_EXT) / AO_RES).astype(np.int32), 0, AO_N - 1)
+    iz = np.clip(((z + AO_EXT) / AO_RES).astype(np.int32), 0, AO_N - 1)
+    return F[iz, ix]
+
+def ao_walls(H, I, w, base, storey, height, terrain):
+    """w: (building index, mid x, mid z, outward normal x, z) per wall -> occlusion codes."""
+    if len(w) == 0: return np.zeros(0, np.uint16)
+    own = w[:, 0].astype(np.int32) + 1
+    nx = w[:, 3]; nz = w[:, 4]
+    # heights count from the ground in front of the wall: on a slope the base can lie metres under it
+    gw = np.maximum(base, terrain.at(w[:, 1] + nx * 0.6, w[:, 2] + nz * 0.6))
+    c, s = np.cos(AO_DIRS), np.sin(AO_DIRS)
+    dx = nx[:, None] * c - nz[:, None] * s; dz = nx[:, None] * s + nz[:, None] * c
+    px = (w[:, 1] + nx * 0.5)[:, None, None] + dx[:, :, None] * AO_STEPS
+    pz = (w[:, 2] + nz * 0.5)[:, None, None] + dz[:, :, None] * AO_STEPS
+    hs = np.where(_ao_look(I, px, pz) == own[:, None, None], -1e4, _ao_look(H, px, pz))
+    wt = np.cos(AO_DIRS)
+    vis = np.empty((len(w), len(AO_LEVELS)))
+    for k, lv in enumerate(AO_LEVELS):
+        h = np.arctan(np.maximum(np.max((hs - (gw[:, None, None] + lv)) / AO_STEPS, axis=2), 0.0))
+        vis[:, k] = (((np.pi / 4 - h / 2 - np.sin(2 * h) / 4) / (np.pi / 4)) * wt).sum(1) / wt.sum()
+    # fit mix(a0, a1, smoothstep(0, Hs, storeys)) over the levels the wall reaches
+    lift = (gw - base)[:, None]
+    st = (lift + AO_LEVELS[None, :]) / storey[:, None]
+    use = (lift + AO_LEVELS[None, :] <= np.maximum(height[:, None], lift + 0.5)).astype(np.float64)
+    best = None
+    for Hs in range(1, 33):
+        t = np.clip(st / Hs, 0, 1); S = t * t * (3 - 2 * t)
+        A0 = (1 - S) * use; A1 = S * use; y = vis * use
+        a00 = (A0 * A0).sum(1); a01 = (A0 * A1).sum(1); a11 = (A1 * A1).sum(1); b0 = (A0 * y).sum(1); b1 = (A1 * y).sum(1)
+        det = a00 * a11 - a01 * a01; ok = np.abs(det) > 1e-6; dd = np.where(ok, det, 1.0)
+        mean = y.sum(1) / use.sum(1)
+        a0 = np.clip(np.where(ok, (b0 * a11 - b1 * a01) / dd, mean), 0, 1)
+        a1 = np.clip(np.where(ok, (b1 * a00 - b0 * a01) / dd, mean), 0, 1)
+        err = ((a0[:, None] * (1 - S) + a1[:, None] * S - vis) ** 2 * use).sum(1)
+        if best is None: best = [err, a0, a1, np.full(len(w), Hs)]
+        else:
+            m = err < best[0]
+            best = [np.where(m, v, b) for v, b in zip([err, a0, a1, np.full(len(w), Hs)], best)]
+    _, a0, a1, hs_ = best
+    o0 = np.clip(np.rint((1 - a0) * 63), 0, 63).astype(np.int64); o1 = np.clip(np.rint((1 - a1) * 31), 0, 31).astype(np.int64)
+    return (o0 | (o1 << 6) | ((hs_.astype(np.int64) - 1) << 11)).astype(np.uint16)
+
+def ao_roofs(H, x, z, y):
+    a = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+    px = x[:, None, None] + np.cos(a)[None, :, None] * AO_STEPS; pz = z[:, None, None] + np.sin(a)[None, :, None] * AO_STEPS
+    e = np.max((_ao_look(H, px, pz) - (y[:, None, None] + 0.3)) / AO_STEPS, axis=2)
+    vis = (np.cos(np.arctan(np.maximum(e, 0.0))) ** 2).mean(1)
+    o0 = np.clip(np.rint((1 - vis) * 63), 0, 63).astype(np.int64); o1 = np.clip(np.rint((1 - vis) * 31), 0, 31).astype(np.int64)
+    return (o0 | (o1 << 6)).astype(np.uint16)
+
+def building_mesh_near(items, terrain, tx=None, tz=None):
     fb = FacadeBuilder(480.0)
     geoms = [building_geometry(it, terrain) for it in items]
     party = party_walls(geoms)
     stats = {"edges": 0, "party": 0}
-    for g, pw in zip(geoms, party):
+    # sky visibility of every wall (keyed by building, ring, edge) and roof
+    wall_ao, roof_ao = {}, {}
+    if tx is not None:
+        H, I = ao_field(geoms, terrain, ao_neighbours(tx, tz))
+        keys, rows = [], []
+        for gi, g in enumerate(geoms):
+            if g is None: continue
+            for ri, rg in enumerate([g["info"]["outer"]] + g["info"]["holes"]):
+                n = len(rg)
+                # outward: the right of each edge on a positively wound outer ring; into the courtyard for a hole
+                area = sum(rg[k][0] * rg[(k + 1) % n][1] - rg[(k + 1) % n][0] * rg[k][1] for k in range(n))
+                sgn = 1.0 if (area > 0) == (ri == 0) else -1.0
+                for k in range(n):
+                    ax, az = rg[k]; bx2, bz = rg[(k + 1) % n]
+                    span = math.hypot(bx2 - ax, bz - az)
+                    if span < 0.08: continue
+                    keys.append((gi, ri, k)); rows.append((gi, (ax + bx2) / 2, (az + bz) / 2, sgn * (bz - az) / span, -sgn * (bx2 - ax) / span))
+        if rows:
+            w = np.array(rows); gi = w[:, 0].astype(int)
+            codes = ao_walls(H, I, w, np.array([geoms[i]["baseY"] for i in gi]), np.array([geoms[i]["storey_h"] for i in gi]),
+                             np.array([geoms[i]["roof_y"] - geoms[i]["baseY"] for i in gi]), terrain)
+            wall_ao = dict(zip(keys, codes.tolist()))
+        live = [i for i, g in enumerate(geoms) if g]
+        if live:
+            cx = np.array([np.mean([p[0] for p in geoms[i]["info"]["outer"]]) for i in live])
+            cz = np.array([np.mean([p[1] for p in geoms[i]["info"]["outer"]]) for i in live])
+            roof_ao = dict(zip(live, ao_roofs(H, cx, cz, np.array([geoms[i]["roof_y"] for i in live])).tolist()))
+    for gi, (g, pw) in enumerate(zip(geoms, party)):
         if g is None: continue
         info = g["info"]; outer = info["outer"]; holes = info["holes"]
         wall_mat = info["wall_layer"]; roof_mat = info["roof_mid"]; seed = info["seed"]
@@ -442,28 +576,28 @@ def building_mesh_near(items, terrain):
         def vst(y): return (y - baseY) / storey_h
         roofline = int(round(vst(roof_y))) if parapet > 0 else 0
         wall_top = roof_y + parapet
-        vx = []; vy = []; vz = []; qu = []; qv = []; tris = []; kinds = []
-        def quad(ax, az, bx2, bz, y0, y1, u0, u1, v0, v1, kw):
+        vx = []; vy = []; vz = []; qu = []; qv = []; tris = []; kinds = []; va = []
+        def quad(ax, az, bx2, bz, y0, y1, u0, u1, v0, v1, kw, ao=0):
             o = len(vx)
-            vx.extend([ax, bx2, bx2, ax]); vz.extend([az, bz, bz, az]); vy.extend([y0, y0, y1, y1])
+            vx.extend([ax, bx2, bx2, ax]); vz.extend([az, bz, bz, az]); vy.extend([y0, y0, y1, y1]); va.extend([ao] * 4)
             qu.extend(quant_wall([u0, u1, u1, u0], WALL_U0)); qv.extend(quant_wall([v0, v0, v1, v1], WALL_V0))
             tris.extend([(o, o + 1, o + 2), (o, o + 2, o + 3)]); kinds.append(kw)
         def flush():
             # one add() per kind word so the packed kind stays per-vertex
-            nonlocal vx, vy, vz, qu, qv, tris, kinds
+            nonlocal vx, vy, vz, qu, qv, tris, kinds, va
             for kw in sorted(set(kinds)):
                 sel = [q for q, k in enumerate(kinds) if k == kw]
-                ix = []; ex = []; ey = []; ez = []; eu = []; ev = []
+                ix = []; ex = []; ey = []; ez = []; eu = []; ev = []; ea = []
                 for q in sel:
                     o = len(ex)
                     for c in range(4):
                         src = q * 4 + c
-                        ex.append(vx[src]); ey.append(vy[src]); ez.append(vz[src]); eu.append(qu[src]); ev.append(qv[src])
+                        ex.append(vx[src]); ey.append(vy[src]); ez.append(vz[src]); eu.append(qu[src]); ev.append(qv[src]); ea.append(va[src])
                     ix.extend([(o, o + 1, o + 2), (o, o + 2, o + 3)])
-                fb.add(ex, ey, ez, eu, ev, np.array(ix, dtype=np.int64), wall_mat, seed, kw)
-            vx = []; vy = []; vz = []; qu = []; qv = []; tris = []; kinds = []
+                fb.add(ex, ey, ez, eu, ev, np.array(ix, dtype=np.int64), wall_mat, seed, kw, ea)
+            vx = []; vy = []; vz = []; qu = []; qv = []; tris = []; kinds = []; va = []
         rings = [(outer, pw)] + [(h, None) for h in holes]
-        for rg, rpw in rings:
+        for ri, (rg, rpw) in enumerate(rings):
             n = len(rg)
             for k in range(n):
                 ax, az = rg[k]; bx2, bz = rg[(k + 1) % n]
@@ -481,10 +615,11 @@ def building_mesh_near(items, terrain):
                     split = min(max(epw[0], bottom), roof_y); flush_wall = epw[1]
                 # the wall runs on above the roof as a parapet; the shader knows the roof line from the kind word
                 # a flush party wall is covered by the neighbour's own wall: drawing both would only z-fight
+                ao = wall_ao.get((gi, ri, k), 0)
                 if split > bottom + 0.05 and not flush_wall:
-                    quad(ax, az, bx2, bz, bottom, split, 0.0, u1, vst(bottom), vst(split), kind_word(0, FAM_BLANK, 0, roofline))
+                    quad(ax, az, bx2, bz, bottom, split, 0.0, u1, vst(bottom), vst(split), kind_word(0, FAM_BLANK, 0, roofline), ao)
                 if wall_top > split + 0.05:
-                    quad(ax, az, bx2, bz, split, wall_top, 0.0, u1, vst(split), vst(wall_top), kind_word(0, efam, gf, roofline))
+                    quad(ax, az, bx2, bz, split, wall_top, 0.0, u1, vst(split), vst(wall_top), kind_word(0, efam, gf, roofline), ao)
         flush()
         rings_only = [outer] + holes
         if flat_roof or not add_roof(fb, info, outer, baseY, storey_h, roof_y, top_y):
@@ -492,7 +627,7 @@ def building_mesh_near(items, terrain):
             if len(cap):
                 cx = [p[0] for p in flat]; cz = [p[1] for p in flat]; cy = [roof_y] * len(flat)
                 ct = [(int(t[0]), int(t[1]), int(t[2])) for t in cap.reshape(-1, 3)]
-                fb.add(cx, cy, cz, quant_roof(cx), quant_roof(cz), np.array(ct, dtype=np.int64), roof_mat, seed, kind_word(1))
+                fb.add(cx, cy, cz, quant_roof(cx), quant_roof(cz), np.array(ct, dtype=np.int64), roof_mat, seed, kind_word(1), roof_ao.get(gi, 0))
     PARTY_STATS[0] += stats["edges"]; PARTY_STATS[1] += stats["party"]
     return fb.finish()
 PARTY_STATS = [0, 0]
@@ -2107,7 +2242,7 @@ def build_leaf_payload(d, terrain, boxes, tx, tz):
     parts.extend(build_trees(d, terrain, tx, tz))
     parts.extend(build_points(d, terrain, tx, tz))
     b = (d.get("structures") or {}).get("buildings") or []
-    parts.extend(building_mesh_near(b, terrain))
+    parts.extend(building_mesh_near(b, terrain, tx, tz))
     # building detail scales (mip chain): 1 = most buildings, 2 = larger, 3 = landmark-scale boxes only
     for (sc, minA, minH) in ((1, 50.0, 12.0), (2, 200.0, 24.0), (3, 700.0, 40.0)):
         kept = [bx for bx in boxes if (bx[1] - bx[0]) * (bx[3] - bx[2]) >= minA or (bx[5] - bx[4]) >= minH]
