@@ -10,11 +10,51 @@ import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE
 // by landmark, the street glow on the paving by 24 m patch
 const LAMP_HEAD = id => `(6.0 * lampOn(STREET_ON, ${id}))`, LIT_K = '0.6',
   FLOOD = o => `(vec3(1.4, 1.064, 0.672) * switchOn(FLOOD_ON, hash21(${o}.xz * 0.013)))`,
-  STREET = p => `(vec3(0.45, 0.36, 0.252) * lampOn(STREET_ON, hash21(floor(${p}.xz / 24.0))))`;
+  STREET = p => `(vec3(0.45, 0.36, 0.252) * lampOn(STREET_ON, hash21(floor(${p}.xz / 24.0))))`,
+  // the sodium light on a carriageway, as the terrain shader puts it on the roads painted in its plan (the same 30 m
+  // patches and noise), so a road built as a mesh, a bridge deck above all, reads at night as the road it joins
+  ROAD = p => `(vec3(1.0, 0.54, 0.19) * lampOn(STREET_ON, hash21(floor(${p}.xz / 30.0))) * (0.052 + 0.22 * pow(vnoise(${p}.xz * 0.06) * 0.6 + vnoise(${p}.xz * 0.25) * 0.4, 2.0)))`;
 // the light when the viewer passes none: the clock's start (?time=day|dusk|night, else the morning)
 const DEFAULT_LIGHT = lightAt(START[(/[?&]time=(day|dusk|night)\b/.exec(globalThis.location?.search || '') || [0, 'dawn'])[1]]);
 const PROPS = buildPropMeshes();
 const PROP_VCOUNT = PROPS.data.length / 9;
+// Bridge night palettes (make_lqm.py BRIDGE_PALETTE): warm white, cool white, gold, blue, violet, cyan, teal-green,
+// amber, (8: a rainbow drifting along the deck), red
+const BRIDGE_PAL = [[1.0, 0.80, 0.58], [0.78, 0.88, 1.0], [1.0, 0.68, 0.28], [0.22, 0.48, 1.0], [0.62, 0.34, 1.0],
+  [0.25, 0.88, 1.0], [0.28, 1.0, 0.62], [1.0, 0.52, 0.18], [1.0, 1.0, 1.0], [1.0, 0.22, 0.16]];
+// The light of bridge structure (materials 11 girder, 12 pier, 13 arch) after dark, added to its daylight shading:
+// aux = (height within the part 0..1, palette). Girders carry a line of LEDs along their top edge over a soft wash;
+// piers are lit up from the waterline and the deck's underside glows over them; arch ribs are floodlit. Each bridge
+// comes on as a whole, at its own moment as the street lights do. fwv: fwidth(aux.x), taken in uniform control flow.
+// W: WGSL or GLSL.
+const bridgeLight = W => {
+  const v3 = W ? 'vec3<f32>' : 'vec3', f = W ? 'f32' : 'float', L = W ? 'let' : 'float', V = W ? 'let' : 'vec3';
+  const pal = BRIDGE_PAL.map((c, i) => `${i ? 'else ' : ''}if (id < ${i}.5) { c = ${v3}(${c.map(x => x.toFixed(2)).join(', ')}); }`).join(' ');
+  return `${W ? 'fn bridgeLight(alb: vec3<f32>, n: vec3<f32>, w: vec3<f32>, aux: vec2<f32>, fwv: f32, mat: f32) -> vec3<f32>' : 'vec3 bridgeLight(vec3 alb, vec3 n, vec3 w, vec2 aux, float fwv, float mat)'} {
+  ${L} id = aux.y; ${L} v = aux.x;
+  ${W ? 'var c = vec3<f32>(1.0);' : 'vec3 c = vec3(1.0);'}
+  ${pal}
+  if (id > 7.5 && id < 8.5) { c = 0.5 + 0.5 * cos(6.2832 * (fract((w.x * 0.6 + w.z * 0.8) * 0.0025 - G_TIME * 0.02) + ${v3}(0.0, 0.33, 0.67))); }
+  ${L} on = switchOn(STREET_ON, 0.05 + 0.6 * fract(id * 0.37 + floor(w.x / 400.0) * 0.13 + floor(w.z / 400.0) * 0.29));
+  if (on <= 0.0) { return ${v3}(0.0); }
+  if (mat < 11.5) {
+    // girder: the LED line, its mean once it is thinner than a pixel, and a wash over the face below it
+    ${L} fw = max(fwv, 1e-4);
+    ${L} line = smoothstep(0.80 - fw, 0.80 + fw, v) * (1.0 - smoothstep(0.90 - fw, 0.90 + fw, v));
+    // out of reach of a pixel, the line still reads as a line of light across the river
+    ${L} led = mix(line, 0.30, smoothstep(0.05, 0.25, fw));
+    return (c * (3.6 * led) + alb * c * (0.9 * v * v)) * on;
+  }
+  if (mat < 12.5) {
+    // pier: uplights at the foot, fading up the shaft; the underside of the deck catches it
+    ${V} up = mix(${v3}(1.0, 0.86, 0.66), c, 0.65);
+    return alb * (up * 1.9 * exp(-2.2 * v) + c * 0.9 * max(-n.y, 0.0) * step(0.99, v)) * on;
+  }
+  // arch: floodlit, brighter towards the crown
+  return alb * mix(${v3}(1.0, 0.9, 0.8), c, 0.5) * (2.4 + 2.4 * v) * on;
+}
+`;
+};
 const f3 = (v, t) => `vec3${t}(${v.map(x => x.toFixed(4)).join(', ')})`;
 const arrW = (name, rows) => `var ${name} = array<vec3<f32>, ${rows.length}>(${rows.map(r => f3(r, '<f32>')).join(', ')});`;
 const arrG = (name, rows) => `vec3 ${name}[${rows.length}] = vec3[${rows.length}](${rows.map(r => f3(r, '')).join(', ')});`;
@@ -238,13 +278,17 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   return finish(rad, i.wpos, i.pos.xy);
 }`;
 const WGSL_COLORED = WGSL_GLOBAL + WGSL_WATER + `
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec4<f32>, @location(2) rel: vec3<f32>, @location(3) nrm: vec3<f32> };
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec4<f32>, @location(2) rel: vec3<f32>, @location(3) nrm: vec3<f32>, @location(4) aux: vec2<f32> };
+${bridgeLight(true).replaceAll('G_TIME', 'G.sun.w')}
 @vertex fn vs(@location(0) q: vec4<f32>, @location(1) col: vec4<f32>) -> VSOut {
   var o: VSOut;
   let p = vec3<f32>(T.origin.x + q.x * T.origin.z, q.y * 1024.0, T.origin.y + q.z * T.origin.z);
   let nw = u32(q.w * 65535.0 + 0.5);
   var nrm = vec3<f32>(0.0);
-  if (nw != 0u) {
+  // bridge structure: the word holds palette and height within the part, not a normal
+  let bridge = col.a * 255.0 > 10.5;
+  o.aux = select(vec2<f32>(0.0), vec2<f32>(f32(nw & 255u) / 255.0, f32(nw >> 8u)), bridge);
+  if (nw != 0u && !bridge) {
     let nx = f32(nw & 255u) / 127.5 - 1.0;
     let nz = f32((nw >> 8u) & 255u) / 127.5 - 1.0;
     nrm = vec3<f32>(nx, sqrt(max(0.0001, 1.0 - nx * nx - nz * nz)), nz);
@@ -260,6 +304,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   var alb = srgb2lin(i.col.rgb);
   let mat = floor(i.col.a * 255.0 + 0.5);
   let floorWidth = fwidth(i.wpos.y);
+  let fwAux = fwidth(i.aux.x);
   if (mat == 8.0) {
     let glass = smoothstep(0.1, 0.24, fract(i.wpos.y / 3.1)) * (1.0 - smoothstep(0.65, 0.83, fract(i.wpos.y / 3.1)));
     alb = alb * mix(vec3<f32>(1.0), vec3<f32>(0.51, 0.62, 0.72), mix(glass, 0.55, smoothstep(0.5, 2.8, floorWidth)));
@@ -268,15 +313,23 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     alb = mix(vec3<f32>(dot(alb, vec3<f32>(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g);
   } else if (mat > 1.5 && mat < 2.5) {
     return finish(waterRad(alb, i.wpos.xz, i.rel, max(fw2.x, fw2.y), G.sun.w), i.wpos, i.pos.xy);
-  } else if (mat > 2.5 && mat < 4.5) {
+  } else if ((mat > 2.5 && mat < 4.5) || (mat > 9.5 && mat < 10.5)) {
+    // asphalt and paving; a bridge deck (10) is the road it carries, lit as the roads are
     alb = alb * (0.86 + 0.24 * vnoise(i.wpos.xz * 1.8)) * (0.94 + 0.12 * vnoise(i.wpos.xz * 0.07));
   } else if (mat > 5.5 && mat < 6.5) {
     // concrete: weathering in vertical runs, slightly darker low down
     alb = alb * (0.84 + 0.24 * vnoise(i.wpos.xz * 0.9 + vec2<f32>(0.0, i.wpos.y * 0.15))) * (0.9 + 0.1 * vnoise(i.wpos.xz * 0.05));
-  } else if (mat > 9.5 && mat < 10.5) {
-    // bridge deck: asphalt under rows of sodium lamps, lit more strongly than the 24 m street-glow patches
-    alb = alb * (0.86 + 0.24 * vnoise(i.wpos.xz * 1.8)) * (0.94 + 0.12 * vnoise(i.wpos.xz * 0.07));
-    return finish(shade(alb, n) + alb * ${STREET('i.wpos')} * 3.4 * (0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0)), i.wpos, i.pos.xy);
+  } else if (mat > 10.5) {
+    // bridge structure: concrete (steel for the arch) by day, its lights after dark
+    var day: vec3<f32>;
+    if (mat > 12.5) {
+      let R = reflect(normalize(i.rel), n);
+      day = shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0);
+    } else {
+      alb = alb * (0.84 + 0.24 * vnoise(i.wpos.xz * 0.9 + vec2<f32>(0.0, i.wpos.y * 0.15))) * (0.9 + 0.1 * vnoise(i.wpos.xz * 0.05));
+      day = shade(alb, n);
+    }
+    return finish(day + bridgeLight(alb, n, i.wpos, i.aux, fwAux, mat), i.wpos, i.pos.xy);
   } else if (mat > 8.5 && mat < 9.5) {
     // bridge lamp head: grey metal in daylight, sodium-warm lamp after the street lights come on
     let on = lampOn(STREET_ON, hash21(floor(i.wpos.xz / 24.0)));
@@ -285,7 +338,8 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let R = reflect(normalize(i.rel), n);
     return finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
   }
-  return finish(shade(alb, n) + alb * ${STREET('i.wpos')} * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 2.5 && mat < 4.5), i.wpos, i.pos.xy);
+  let road = (mat > 2.5 && mat < 3.5) || (mat > 9.5 && mat < 10.5);
+  return finish(shade(alb, n) + select(alb * ${STREET('i.wpos')} * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 3.5 && mat < 4.5), ${ROAD('i.wpos')}, road), i.wpos, i.pos.xy);
 }`;
 // Landmarks: positions relative to the chunk centre (T.origin.xyz) in units of its half-extent (T.misc.xyz), smooth
 // normals from the original models, two-sided (the originals draw both sides), a sun glint on metal and glass.
@@ -992,36 +1046,41 @@ const GL_C_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec4 aPos; layout(location=1) in vec4 aCol;
 uniform mat4 uVP; uniform vec4 uOrigin; uniform vec4 uCam;
-out vec3 vW; out vec4 vCol; out vec3 vRel; out vec3 vNrm;
+out vec3 vW; out vec4 vCol; out vec3 vRel; out vec3 vNrm; out vec2 vAux;
 void main() {
   vec3 p = vec3(uOrigin.x + aPos.x * uOrigin.z, aPos.y * 1024.0, uOrigin.y + aPos.z * uOrigin.z);
   uint nw = uint(aPos.w * 65535.0 + 0.5);
   vec3 nrm = vec3(0.0);
-  if (nw != 0u) {
+  bool bridge = aCol.a * 255.0 > 10.5;
+  vAux = bridge ? vec2(float(nw & 255u) / 255.0, float(nw >> 8u)) : vec2(0.0);
+  if (nw != 0u && !bridge) {
     float nx = float(nw & 255u) / 127.5 - 1.0, nz = float((nw >> 8u) & 255u) / 127.5 - 1.0;
     nrm = vec3(nx, sqrt(max(0.0001, 1.0 - nx * nx - nz * nz)), nz);
   }
   vW = p; vCol = aCol; vRel = p - uCam.xyz; vNrm = nrm; gl_Position = uVP * vec4(p - uCam.xyz, 1.0);
 }`;
 const GL_C_FS = GLS_PRE + GLSL_WATER + `
-in vec3 vW; in vec4 vCol; in vec3 vRel; in vec3 vNrm; out vec4 oC;
+in vec3 vW; in vec4 vCol; in vec3 vRel; in vec3 vNrm; in vec2 vAux; out vec4 oC;
+${bridgeLight(false).replaceAll('G_TIME', 'uSun.w')}
 void main() {
   vec3 n = faceCamRel(normalize(cross(dFdx(vRel), dFdy(vRel))), vRel);
   if (dot(vNrm, vNrm) > 0.25) n = faceCamRel(normalize(vNrm), vRel);
   vec2 fw2 = fwidth(vW.xz);
   vec3 alb = srgb2lin(vCol.rgb); float mat = floor(vCol.a * 255.0 + 0.5);
-  float floorWidth = fwidth(vW.y);
+  float floorWidth = fwidth(vW.y), fwAux = fwidth(vAux.x);
   if (mat == 8.0) {
     float glass = smoothstep(0.1, 0.24, fract(vW.y / 3.1)) * (1.0 - smoothstep(0.65, 0.83, fract(vW.y / 3.1)));
     alb *= mix(vec3(1.0), vec3(0.51, 0.62, 0.72), mix(glass, 0.55, smoothstep(0.5, 2.8, floorWidth)));
   } else if (mat > 0.5 && mat < 1.5) { float g = vnoise(vW.xz * 0.35) * 0.6 + vnoise(vW.xz * 1.3) * 0.4; alb = mix(vec3(dot(alb, vec3(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g); }
   else if (mat > 1.5 && mat < 2.5) {
     oC = finish(waterRad(alb, vW.xz, vRel, max(fw2.x, fw2.y), uSun.w), vW, gl_FragCoord.xy); return;
-  } else if (mat > 2.5 && mat < 4.5) { alb *= (0.86 + 0.24 * vnoise(vW.xz * 1.8)) * (0.94 + 0.12 * vnoise(vW.xz * 0.07)); }
+  } else if ((mat > 2.5 && mat < 4.5) || (mat > 9.5 && mat < 10.5)) { alb *= (0.86 + 0.24 * vnoise(vW.xz * 1.8)) * (0.94 + 0.12 * vnoise(vW.xz * 0.07)); }
   else if (mat > 5.5 && mat < 6.5) { alb *= (0.84 + 0.24 * vnoise(vW.xz * 0.9 + vec2(0.0, vW.y * 0.15))) * (0.9 + 0.1 * vnoise(vW.xz * 0.05)); }
-  else if (mat > 9.5 && mat < 10.5) {
-    alb *= (0.86 + 0.24 * vnoise(vW.xz * 1.8)) * (0.94 + 0.12 * vnoise(vW.xz * 0.07));
-    oC = finish(shade(alb, n) + alb * ${STREET('vW')} * 3.4 * (0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0)), vW, gl_FragCoord.xy); return;
+  else if (mat > 10.5) {
+    vec3 day;
+    if (mat > 12.5) { vec3 R = reflect(normalize(vRel), n); day = shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0); }
+    else { alb *= (0.84 + 0.24 * vnoise(vW.xz * 0.9 + vec2(0.0, vW.y * 0.15))) * (0.9 + 0.1 * vnoise(vW.xz * 0.05)); day = shade(alb, n); }
+    oC = finish(day + bridgeLight(alb, n, vW, vAux, fwAux, mat), vW, gl_FragCoord.xy); return;
   }
   else if (mat > 8.5 && mat < 9.5) {
     float on = lampOn(STREET_ON, hash21(floor(vW.xz / 24.0)));
@@ -1031,7 +1090,8 @@ void main() {
     vec3 R = reflect(normalize(vRel), n);
     oC = finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), vW, gl_FragCoord.xy); return;
   }
-  oC = finish(shade(alb, n) + alb * ${STREET('vW')} * ((mat > 2.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0), vW, gl_FragCoord.xy);
+  bool road = (mat > 2.5 && mat < 3.5) || (mat > 9.5 && mat < 10.5);
+  oC = finish(shade(alb, n) + (road ? ${ROAD('vW')} : alb * ${STREET('vW')} * ((mat > 3.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0)), vW, gl_FragCoord.xy);
 }`;
 const GL_T_VS = `#version 300 es
 precision highp float;

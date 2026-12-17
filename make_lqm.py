@@ -837,7 +837,33 @@ BANK_COL = (0.55, 0.53, 0.49)         # stone and concrete revetment
 CONCRETE = (0.62, 0.61, 0.58); CONCRETE_DK = (0.47, 0.46, 0.44); DECK_COL = (0.30, 0.31, 0.32)
 STEEL_GREY = (0.40, 0.42, 0.44); LAMP_GREY = (0.62, 0.63, 0.64); ARCH_RED = (0.62, 0.10, 0.08); LANE_W = (0.84, 0.84, 0.80); LANE_Y = (0.86, 0.66, 0.16)
 M_GRASS, M_WATER, M_ASPHALT, M_PAVED, M_PAINT, M_CONCRETE, M_STEEL = 1, 2, 3, 4, 5, 6, 7
-M_LAMP, M_BRIDGE = 9, 10                   # bridge lamp head (glows at night), bridge deck (lamp-lit asphalt)
+M_LAMP, M_BRIDGE = 9, 10                   # bridge lamp head (glows at night), bridge deck (asphalt, lit like the roads)
+# Bridge structure, lit at night in the bridge's own colours: girder faces (an LED line along the top edge), piers,
+# their caps and the deck's underside (uplights from the waterline), arch ribs (floodlit). Their vertices carry, in the
+# word that holds a packed normal elsewhere, the bridge's palette * 256 + the height within the part (0 foot, 255 top).
+M_GIRDER, M_PIER, M_ARCH = 11, 12, 13
+BRIDGE_MATS = (M_BRIDGE, M_GIRDER, M_PIER, M_ARCH)
+# Night palettes (backend.js BRIDGE_PAL): 0 warm white, 1 cool white, 2 gold, 3 blue, 4 violet, 5 cyan, 6 teal-green,
+# 7 amber, 8 rainbow drifting along the deck, 9 red. After how Seoul's Han river bridges are lit, roughly.
+BRIDGE_PALETTE = {
+    "반포대교": 8, "잠수교": 8, "한강대교": 2, "동작대교": 4, "성수대교": 3, "동호대교": 5, "마포대교": 1,
+    "원효대교": 6, "한남대교": 7, "잠실대교": 3, "올림픽대교": 2, "청담대교": 4, "영동대교": 7, "양화대교": 1,
+    "서강대교": 9, "가양대교": 4, "성산대교": 0, "천호대교": 6, "광진교": 3, "방화대교": 5, "행주대교": 0,
+    "월드컵대교": 1, "암사대교": 5, "강동대교": 7, "구리암사대교": 5,
+}
+
+def bridge_palette(name):
+    """A bridge's night palette: by name where Seoul lights it so, else warm or cool white by the name."""
+    if name in BRIDGE_PALETTE: return BRIDGE_PALETTE[name]
+    return zlib.crc32((name or "").encode("utf-8")) & 1
+
+def tag_bridge(cm, i0, pal, lo, hi):
+    """Marks the vertices from i0 on as bridge structure of palette `pal`: lo, hi give each its part's foot and top
+    (numbers, or functions of x, z)."""
+    for i in range(i0, cm.n):
+        a = lo(cm.x[i], cm.z[i]) if callable(lo) else lo; b = hi(cm.x[i], cm.z[i]) if callable(hi) else hi
+        v = 1.0 if b - a < 1e-3 else min(1.0, max(0.0, (cm.y[i] - a) / (b - a)))
+        cm.nw[i] = (pal << 8) | int(round(v * 255))
 
 def clip_square(ring, h=TILE_HALF):
     """Sutherland-Hodgman clip of a ring to the tile square. Returns the ring and, per edge, whether it lies on the cut."""
@@ -1220,12 +1246,15 @@ def build_bridges(cm, items, terrain, bodies):
         length = smax - smin
         big = road and length > 250.0
         thick = 2.6 if big else (1.6 if road and length > 60.0 else 0.8)
+        pal = bridge_palette(it.get("name") or "") if road else 0
         cr, cut = clip_square(ring)
         if len(cr) >= 3:
             # deck and soffit in slabs across the axis, so each vertex can take the profile's height
             for slab in deck_slabs(cr, c, ax, smin, smax):
                 cm.surface([slab], Y, DECK_COL if road else (0.50, 0.49, 0.46), M_BRIDGE if road else M_PAVED)
-                cm.surface([slab], lambda x, z: Y(x, z) - thick, CONCRETE_DK, M_CONCRETE)
+                i0 = cm.n
+                cm.surface([slab], lambda x, z: Y(x, z) - thick, CONCRETE_DK, M_PIER)
+                tag_bridge(cm, i0, pal, 0.0, 0.0)
             m = len(cr)
             for k in range(m):
                 if cut[k]: continue
@@ -1240,7 +1269,9 @@ def build_bridges(cm, items, terrain, bodies):
                     x1, z1 = xa + (xb - xa) * (q + 1) / n, za + (zb - za) * (q + 1) / n
                     y0, y1 = Y(x0, z0), Y(x1, z1)
                     # girder face
-                    cm.quad3((x0, y0 - thick, z0), (x1, y1 - thick, z1), (x1, y1, z1), (x0, y0, z0), CONCRETE if big else CONCRETE_DK, M_CONCRETE)
+                    i0 = cm.n
+                    cm.quad3((x0, y0 - thick, z0), (x1, y1 - thick, z1), (x1, y1, z1), (x0, y0, z0), CONCRETE if big else CONCRETE_DK, M_GIRDER)
+                    tag_bridge(cm, i0, pal, lambda x, z: Y(x, z) - thick, Y)
                     if not side: continue
                     if road:
                         cm.quad3((x0, y0, z0), (x1, y1, z1), (x1, y1 + 0.95, z1), (x0, y0 + 0.95, z0), CONCRETE, M_CONCRETE)
@@ -1288,17 +1319,24 @@ def build_bridges(cm, items, terrain, bodies):
                 gy = terrain.at([p[0] for p in pts], [p[1] for p in pts]); lv = water_at(bodies, pts)
                 if np.all(under - gy < 2.2): continue
                 cap = 1.6 if big else 0.9
-                cm.box(mx, mz, nx, nz, w - 0.4, 2.4 if big else 1.4, under - cap, under, CONCRETE, M_CONCRETE)
+                # the pier's foot: the water, or the ground where it stands on the bank
+                base = float(np.nanmin(np.where(np.isnan(lv), gy, np.minimum(gy, lv))))
+                i0 = cm.n
+                cm.box(mx, mz, nx, nz, w - 0.4, 2.4 if big else 1.4, under - cap, under, CONCRETE, M_PIER)
                 for (px, pz), g, l in zip(pts, gy, lv):
                     foot = min(float(g), l if not np.isnan(l) else 1e9) - 1.0
                     if under - cap - foot < 0.5: continue
                     r = 1.5 if big else (0.9 if road else 0.35)
-                    cm.column(px, pz, r, foot, under - cap, CONCRETE, M_CONCRETE, 8, 1.6 if big else 1.0, ax[0], ax[1])
+                    cm.column(px, pz, r, foot, under - cap, CONCRETE, M_PIER, 8, 1.6 if big else 1.0, ax[0], ax[1])
                     if not np.isnan(l):
                         # pile cap at the waterline: what makes a pier read as standing in the river
-                        cm.column(px, pz, r * 1.9, l - 0.5, l + 0.9, CONCRETE_DK, M_CONCRETE, 8, 1.5 if big else 1.0, ax[0], ax[1])
+                        cm.column(px, pz, r * 1.9, l - 0.5, l + 0.9, CONCRETE_DK, M_PIER, 8, 1.5 if big else 1.0, ax[0], ax[1])
+                tag_bridge(cm, i0, pal, base, under)
         if arch_c is not None and max(abs(c[0] + ax[0] * arch_c), abs(c[1] + ax[1] * arch_c)) <= TILE_HALF:
-            build_arch(cm, ring, c, ax, arch_c, Y(c[0] + ax[0] * arch_c, c[1] + ax[1] * arch_c), arch)
+            i0 = cm.n
+            ay = Y(c[0] + ax[0] * arch_c, c[1] + ax[1] * arch_c)
+            build_arch(cm, ring, c, ax, arch_c, ay, arch)
+            tag_bridge(cm, i0, pal, ay, ay + arch["rise"] + 1.6)
 
 def deck_slabs(ring, c, ax, smin, smax, step=8.0):
     """The deck outline cut across its axis into slabs at most `step` long."""
@@ -1398,9 +1436,9 @@ def build_arch(cm, ring, c, ax, sc, y, a):
         for i in range(seg + 1):
             u = -1.0 + 2.0 * i / seg
             pts.append(P(sc + u * span / 2, t, y + 0.6 + rise * (1.0 - u * u)))
-        for p, q in zip(pts, pts[1:]): cm.beam(p, q, 0.95, col, 4, M_STEEL)
+        for p, q in zip(pts, pts[1:]): cm.beam(p, q, 0.95, col, 4, M_ARCH)
         # tie girder along the deck edge
-        cm.beam(P(sc - span / 2, t, y + 0.3), P(sc + span / 2, t, y + 0.3), 0.7, col, 4, M_STEEL)
+        cm.beam(P(sc - span / 2, t, y + 0.3), P(sc + span / 2, t, y + 0.3), 0.7, col, 4, M_ARCH)
         ribs.append((t, pts))
         # crossed hangers
         nh = 14
@@ -1411,7 +1449,7 @@ def build_arch(cm, ring, c, ax, sc, y, a):
                 v = max(-1.0, min(1.0, u + du))
                 cm.beam(top, P(sc + v * span / 2, t, y + 0.9), 0.07, (0.85, 0.85, 0.82), 4, M_STEEL)
     for i in range(4, seg - 3, 3):
-        cm.beam(ribs[0][1][i], ribs[1][1][i], 0.45, col, 4, M_STEEL)
+        cm.beam(ribs[0][1][i], ribs[1][1][i], 0.45, col, 4, M_ARCH)
 
 # ---------------------------------------------------------------- trees and street furniture
 # Instances keep the 8-byte layout (x, z, y as u16, then two bytes), sorted so each kind is one contiguous run:
@@ -2202,15 +2240,17 @@ def overview_tile(layers, terrain, parts, payload, tx, tz, boxes):
     grid = np.frombuffer(parts[0][4], dtype="<u2", count=81*81, offset=8).reshape(81, 81)[::4, ::4]
     coarse = [(0, 0, grid.size, 0, struct.pack("<II", 21, 21) + grid.tobytes() + ground_plan(layers, tx, tz, 128))]
     coarse.append((6, 0, 128, 0, city_cover(parts, boxes)))
-    # Reuse the surveyed water levels and deduplicated deck tops from the detailed mesh.
+    # Reuse the surveyed water levels and the bridges from the detailed mesh: a bridge is a landmark seen from across
+    # the river, so its deck, girders, piers and arch stay; lane paint, rails, lamp posts and lamps (thinner than a
+    # pixel out here) go.
     for part in parts:
         if part[0] != 5:
             continue
         _, _, n, count, data = part
         colors = np.frombuffer(data, dtype="u1", count=n*4, offset=n*8).reshape(-1,4)
         indices = np.frombuffer(data, dtype="<u2", count=count, offset=n*12).reshape(-1,3)
-        deck = (colors[:,3] == M_ASPHALT) & (colors[:,0] == round(DECK_COL[0]*255))
-        selected = indices[(deck | (colors[:,3] == M_WATER))[indices[:,0]]]
+        keep = np.isin(colors[:,3], BRIDGE_MATS + (M_WATER, M_PAVED))
+        selected = indices[keep[indices[:,0]]]
         if len(selected):
             vertices, remap = np.unique(selected.ravel(), return_inverse=True)
             positions = np.frombuffer(data, dtype="<u2", count=n*4).reshape(-1,4)
