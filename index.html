@@ -21,7 +21,8 @@
   #compassTxt { position: absolute; bottom: -19px; left: 50%; transform: translateX(-50%); color: #c3d2e2; font-size: 11px; white-space: nowrap; text-shadow: 0 1px 2px #000; }
   #scalebar { position: absolute; left: calc(16px + env(safe-area-inset-left)); bottom: calc(16px + env(safe-area-inset-bottom)); z-index: 5; color: #c3d2e2; font-size: 11px; text-shadow: 0 1px 2px #000; pointer-events: none; }
   #scalebar i { display: block; height: 2px; background: #dbe6f3; margin-top: 2px; box-shadow: 0 0 2px #000; }
-  #credit { position: absolute; right: calc(8px + env(safe-area-inset-right)); bottom: calc(8px + env(safe-area-inset-bottom)); z-index: 5; color: #fff; font-size: 10px; background: rgba(16,22,33,.65); padding: 2px 5px; border-radius: 3px; text-decoration: none; touch-action: manipulation; }
+  #credit { position: absolute; right: calc(8px + env(safe-area-inset-right)); bottom: calc(8px + env(safe-area-inset-bottom)); z-index: 5; color: #fff; font-size: 10px; line-height: 1.25; background: rgba(16,22,33,.65); padding: 2px 5px; border-radius: 3px; display: flex; flex-direction: column; align-items: flex-end; gap: 1px; text-align: right; touch-action: manipulation; }
+  #credit a { color: #fff; text-decoration: none; }
   #msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 6; padding: 8px 12px; border-radius: 8px; background: rgba(14,18,25,.78); color: #dbe6f3; font-size: 12px; pointer-events: none; }
   #msg:empty { display: none; }
   @media (max-width: 700px) {
@@ -36,7 +37,7 @@
 </head>
 <body>
 <div id="stage">
-  <a id="credit" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">&copy; OpenStreetMap</a>
+  <div id="credit"><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">&copy; OpenStreetMap</a><span>3D data baked from LocationQuest</span></div>
   <div class="mapctl">
     <button id="c-in" title="확대" aria-label="확대">+</button>
     <button id="c-out" title="축소" aria-label="축소">−</button>

@@ -3,6 +3,12 @@
 LocationQuest(서울 156타일 레이어 JSON)에서 3D 지오메트리를 빌드 타임에 구워 전용 메시 팩(`seoul.lqm`)으로 저장하고,
 브라우저가 HTTP Range 요청으로 필요한 블록만 읽어 렌더링하는 3D 지도 뷰어입니다. 3D 라이브러리 의존성 없음(Three.js 제거).
 
+## 데이터 출처
+
+- **서울 3D 지도 데이터**: LocationQuest의 서울 156타일 레이어 JSON과 게임 내 랜드마크 모델을 오프라인에서 구워 `seoul.<hash>.lqm`, `landmarks.lqb`, `tree_atlas.lqa`, `leaf_atlas.lqa`로 변환한 것입니다. 건물·지형·수목·가로시설·랜드마크 지오메트리와 파사드 텍스처는 이 bake 산출물을 사용합니다.
+- **광역 지형·수계·피복**: AWS/Mapzen terrarium DEM(z11)과 OpenStreetMap(ODbL) 수계·토지피복 데이터를 `make_basemap_data.py`·`make_basemap.py`에서 구워 `basemap.bin.gz`를 만듭니다. [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
+- **라이선스**: 코드는 MIT이지만 LocationQuest에서 파생된 데이터·에셋과 OSM/DEM 데이터는 각 출처의 라이선스·이용 조건을 따릅니다.
+
 ## 실행
 
 외곽 건물은 `uv run python make_basemap.py`로 지형과 함께 생성합니다. `skyline.py`는 OSM 주거·상업·공업 구역과 아파트 단지에 건물군을 배치하고 구역의 높이·층수 태그가 없으면 용도별로 추정합니다. 개별 동 위치와 높이는 원경용 근사값입니다. `basemap.bin.gz`의 수면 인덱스 뒤에는 `SKY1`, 상세 영역 배경 인덱스 개수(u32), 건물당 16바이트의 위치·높이·크기·방향·색상 레코드가 들어갑니다. [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
