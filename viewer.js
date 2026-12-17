@@ -88,6 +88,8 @@ function sweep(s) {
       baseUbo.setAlpha(1);
     }
     const tile = { entry, baseUbo, grounds: [], buildings: [] };
+    const cover = meshes.find(m => m.kind === 6);
+    if (cover) entry.cover = R.buildCover(cover.bytes);
     for (const part of meshes) {
       if (part.kind === 0) tile.terrain = R.buildTerrain(entry, part.bytes);
       if (part.kind === 5) tile.grounds.push(R.buildColored(entry, part.bytes, part));

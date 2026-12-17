@@ -46,6 +46,17 @@ export function makeLeafPixels() {
   for (let k = 0; k < 22; k++) leaf(128 + (rnd() - 0.5) * 52, 128 + (rnd() - 0.5) * 52, rnd() * 6.2832, 17 + rnd() * 10, rnd());
   return ctx.getImageData(0, 0, S, S).data;
 }
+// One resident canopy and light map shared by both terrain resolutions.
+function unpackCover(bytes) {
+  if (bytes.length !== 128*128) throw Error('Invalid city cover');
+  const rg = new Uint8Array(bytes.length*2);
+  for (let i=0; i<bytes.length; i++) {
+    rg[2*i] = (bytes[i] >> 4)*17;
+    rg[2*i+1] = (bytes[i] & 15)*17;
+  }
+  return rg;
+}
+
 /** Box-filtered mip chain for an RGBA8 texture of any size (alpha-weighted colour so edges do not darken). */
 function mipChainRGBA(data, w0, h0 = w0) {
   const levels = [{ w: w0, h: h0, data: new Uint8Array(data) }];
@@ -181,6 +192,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let ruv = i.fac.xy * 3276.75;                              // metres (+640)
   let roofP = select(ruv / 8.0, ruv / 4.0, matId >= 28);
   let cRoof = textureSampleGrad(tRoofs, atlasSamp, roofP, clamp(matId - 12, 0, 21), dpdx(roofP), dpdy(roofP)).rgb;
+  let unresolved = smoothstep(1.5,5.0,length(fwidth(i.rel)));
   let mask = fract(52.9829189 * fract(dot(floor(i.pos.xy), vec2<f32>(0.06711056, 0.00583715))));
   if (mask < T.misc.w || mask >= T.origin.w) { discard; }
   let V = normalize(-i.rel);
@@ -188,6 +200,25 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   if (kind == 2u) { rad = shade(i.fac.xyz, n) + WIN_GLOW * 0.5 * (1.0 - abs(n.y)); }
   else if (kind == 1u) { rad = shade(cRoof, n); }
   else { rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V); }
+  // World-anchored window clusters survive the switch from boxes to facades.
+  if (LAMPS > 0.001 && abs(n.y) < 0.6) {
+    let far = smoothstep(180.0,710.0,length(i.rel));
+    let uv = vec2<f32>(i.wpos.x + i.wpos.z, i.wpos.y) / vec2<f32>(4.0,3.3);
+    let seed = hash21(floor(uv));
+    let delta = abs(fract(uv) - vec2<f32>(0.5));
+    let pane = 1.0 - smoothstep(0.15,0.39,max(delta.x,delta.y*1.36));
+    let lit = smoothstep(0.64,0.72,seed);
+    let hue = mix(vec3<f32>(1.0,0.63,0.30),vec3<f32>(0.60,0.81,1.0),step(0.88,seed));
+    // Subpixel windows merge into a neighbourhood glow instead of sparkling on pan.
+    let rooms = hue * (0.018 + lit * (pane * 1.05 + 0.05));
+    let block = vec3<f32>(0.046,0.029,0.015) * (0.5 + vnoise(i.wpos.xz / 26.0));
+    let cluster = uv * 0.29;
+    let groupSeed = hash21(floor(cluster));
+    let off = fract(cluster) - vec2<f32>(0.5);
+    let spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
+    let windows = block + spot * mix(vec3<f32>(1.3,0.74,0.29), vec3<f32>(0.67,0.9,1.1),step(0.86,groupSeed));
+    rad = rad + LAMPS * far * mix(rooms, windows, unresolved);
+  }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
 const WGSL_COLORED = WGSL_GLOBAL + WGSL_WATER + `
@@ -294,6 +325,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
 }`;
 const WGSL_TERRAIN = WGSL_GLOBAL + `
 @group(2) @binding(0) var plan: texture_2d<f32>;
+@group(2) @binding(1) var cityCover: texture_2d<f32>;
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) h: f32 };
 @vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>) -> VSOut {
   var o: VSOut;
@@ -323,7 +355,23 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let grass = vec3<f32>(0.07,0.11,0.045) * (0.76+0.48*cn);
   let paint = mix(grass, pavement, smoothstep(0.025,0.33,value));
   let albedo = mix(mix(built, forest, wood), paint*(0.88+0.24*nz), rg.r);
-  return finish(shade(albedo, n), i.wpos, i.pos.xy);
+  let site = textureSample(cityCover, boundarySampler, (i.wpos.xz - T.misc.xy) / 960.0).rg;
+  let dist = length(i.wpos - G.camPos.xyz);
+  let street = smoothstep(0.25,0.34,value) * (1.0-smoothstep(0.39,0.49,value)) * rg.r;
+  let response = 1.0 + 0.42*dot(normalize(G.camPos.xyz - i.wpos).xz, SUN_DIR.xz);
+  let canopy = smoothstep(0.0,0.73,site.r) * (1.0 - smoothstep(0.08,0.31,value)*rg.r);
+  let crowns = vec3<f32>(0.049,0.076,0.024) * GAIN * response * (0.54 + 0.92*cn);
+  var light = mix(shade(albedo,n), crowns, canopy);
+  if (STREET_ON > 0.001) {
+    let distant = smoothstep(180.0, 830.0, dist);
+    let glow = site.g*site.g;
+    let spark = glow*glow*glow;
+    let warm = vec3<f32>(1.0,0.54,0.19);
+    let lamp = mix(warm, vec3<f32>(0.66,0.83,1.0), smoothstep(0.50,0.68,nz));
+    light = light + warm * STREET_ON * street * (0.052 + 0.22*nz*nz)
+      + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*STREET_ON + 0.76*LAMPS);
+  }
+  return finish(light, i.wpos, i.pos.xy);
 }`;
 // Basemap terrain: world-space underlay with real far-field data. Vertex cover = (forest, urban, green) weights
 // baked from OSM land cover, so the same lowland/woodland shading follows real town, field and forest patches.
@@ -460,7 +508,10 @@ struct VSOut {
   else if (dth > i.info.w) { discard; }
   ${arrW('TINT', TREE_TINTS)}
   let alb = tex.rgb * 5.0 * TINT[min(u32(i.info.x), ${TREE_TINTS.length - 1}u)] * i.info.y;
-  return finish(alb * GAIN, i.wpos, i.pos.xy);
+  // Cancel the dawn direction stored in the atlas before relighting.
+  let viewXZ = normalize(G.camPos.xyz - i.wpos).xz;
+  let relight = (1.0 + 0.42*dot(viewXZ, SUN_DIR.xz)) / (1.0 + 0.42*dot(viewXZ, vec3<f32>(0.856,0.242,0.457).xz));
+  return finish(alb * GAIN * relight, i.wpos, i.pos.xy);
 }`;
 const WGSL_POINT = WGSL_GLOBAL + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32>, @location(3) @interpolate(flat) info: vec2<f32> };
@@ -631,8 +682,10 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     { binding: 11, resource: treeView }, { binding: 12, resource: treeSamp },
   ] });
   const planLayout = device.createBindGroupLayout({ entries: [
-    { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} }
+    { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+    { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: {} }
   ] });
+  const emptyCover = device.createTexture({size:[1,1], format:'rg8unorm', usage:GPUTextureUsage.TEXTURE_BINDING}).createView();
   const terrainLayout = device.createPipelineLayout({ bindGroupLayouts: [globalBGL, tileBGL, planLayout] });
   const mk = (code, vbl) => device.createRenderPipeline({
     layout: code === WGSL_TERRAIN ? terrainLayout : layout, vertex: { module: device.createShaderModule({ code: dynWGSL(code) }), entryPoint: 'vs', buffers: vbl },
@@ -699,6 +752,11 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   }
   return {
     kind: 'webgpu', canvas, resize,
+    buildCover(bytes) {
+      const tex = device.createTexture({size:[128,128], format:'rg8unorm', usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
+      device.queue.writeTexture({texture:tex}, unpackCover(bytes), {bytesPerRow:256}, [128,128]);
+      return tex.createView();
+    },
     makeUbo(e, alpha = 1) {
       const buf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       const data = new Float32Array([e.originX - MARGIN, e.originZ - MARGIN, e.qRange, alpha, e.originX, e.originZ, 0, 0]);
@@ -710,7 +768,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
       const { vdata, idx, size, plan } = decodeTerrain(e, bytes);
       const tex = device.createTexture({size:[size,size], format:'rg8unorm', usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
       device.queue.writeTexture({texture:tex}, plan, {bytesPerRow:size*2}, [size,size]);
-      const surface = device.createBindGroup({layout:planLayout, entries:[{binding:0,resource:tex.createView()}]});
+      const surface = device.createBindGroup({layout:planLayout, entries:[{binding:0,resource:tex.createView()},{binding:1,resource:e.cover ?? emptyCover}]});
       const vb = wbuf(vdata, GPUBufferUsage.VERTEX), ib = wbuf(idx, GPUBufferUsage.INDEX);
       return { type: 'terrain', surface, vb, ib, indexCount: idx.length, destroy() { tex.destroy(); vb.destroy(); ib.destroy(); } };
     },
@@ -871,6 +929,7 @@ void main() {
   vec2 ruv = vFac.xy * 3276.75;
   vec2 roofP = matId >= 28 ? ruv / 4.0 : ruv / 8.0;
   vec3 cRoof = textureGrad(uRoofs, vec3(roofP, float(clamp(matId - 12, 0, 21))), dFdx(roofP), dFdy(roofP)).rgb;
+  float unresolved = smoothstep(1.5,5.0,length(fwidth(vRel)));
   float mask = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
   if (mask < uAlpha || mask >= uOrigin.w) discard;
   vec3 V = normalize(-vRel);
@@ -878,6 +937,25 @@ void main() {
   if (kind == 2u) rad = shade(vFac.xyz, n) + WIN_GLOW * 0.5 * (1.0 - abs(n.y));
   else if (kind == 1u) rad = shade(cRoof, n);
   else rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V);
+  // World-anchored window clusters survive the switch from boxes to facades.
+  if (LAMPS > 0.001 && abs(n.y) < 0.6) {
+    float distant = smoothstep(180.0,710.0,length(vRel));
+    vec2 uv = vec2(vW.x + vW.z, vW.y) / vec2(4.0,3.3);
+    float seed = hash21(floor(uv));
+    vec2 delta = abs(fract(uv) - vec2(0.5));
+    float pane = 1.0 - smoothstep(0.15,0.39,max(delta.x,delta.y*1.36));
+    float lit = smoothstep(0.64,0.72,seed);
+    vec3 hue = mix(vec3(1.0,0.63,0.30),vec3(0.60,0.81,1.0),step(0.88,seed));
+    // Subpixel windows merge into a neighbourhood glow instead of sparkling on pan.
+    vec3 rooms = hue * (0.018 + lit * (pane * 1.05 + 0.05));
+    vec3 block = vec3(0.046,0.029,0.015) * (0.5 + vnoise(vW.xz / 26.0));
+    vec2 cluster = uv * 0.29;
+    float groupSeed = hash21(floor(cluster));
+    vec2 off = fract(cluster) - vec2(0.5);
+    float spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
+    vec3 windows = block + spot * mix(vec3(1.3,0.74,0.29), vec3(0.67,0.9,1.1),step(0.86,groupSeed));
+    rad = rad + LAMPS * distant * mix(rooms, windows, unresolved);
+  }
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
 const GL_C_VS = `#version 300 es
@@ -924,7 +1002,7 @@ uniform mat4 uVP; uniform vec4 uMisc;
 out vec3 vW; out vec3 vN; out float vH;
 void main() { vec3 wp = vec3(aPos.x + uMisc.x, aPos.y, aPos.z + uMisc.y); vW = wp; vN = aNrm; vH = aPos.y; gl_Position = uVP * vec4(wp, 1.0); }`;
 const GL_T_FS = GLS_PRE + `
-uniform highp sampler2D uPlan;
+uniform highp sampler2D uPlan, uCover;
 in vec3 vW; in vec3 vN; in float vH; out vec4 oC;
 void main() {
   vec3 n = normalize(vN);
@@ -945,7 +1023,23 @@ void main() {
   vec3 grass = vec3(0.07,0.11,0.045) * (0.76+0.48*cn);
   vec3 paint = mix(grass, pavement, smoothstep(0.025,0.33,value));
   vec3 albedo = mix(mix(built, forest, wood), paint*(0.88+0.24*nz), rg.r);
-  oC = finish(shade(albedo, n), vW, gl_FragCoord.xy);
+  vec2 site = texture(uCover, (vW.xz - uMisc.xy) / 960.0).rg;
+  float dist = length(vW - uCam.xyz);
+  float street = smoothstep(0.25,0.34,value) * (1.0-smoothstep(0.39,0.49,value)) * rg.r;
+  float response = 1.0 + 0.42*dot(normalize(uCam.xyz - vW).xz, SUN_DIR.xz);
+  float canopy = smoothstep(0.0,0.73,site.r) * (1.0 - smoothstep(0.08,0.31,value)*rg.r);
+  vec3 crowns = vec3(0.049,0.076,0.024) * GAIN * response * (0.54 + 0.92*cn);
+  vec3 light = mix(shade(albedo,n), crowns, canopy);
+  if (STREET_ON > 0.001) {
+    float distant = smoothstep(180.0, 830.0, dist);
+    float glow = site.g*site.g;
+    float spark = glow*glow*glow;
+    vec3 warm = vec3(1.0,0.54,0.19);
+    vec3 lamp = mix(warm, vec3(0.66,0.83,1.0), smoothstep(0.50,0.68,nz));
+    light = light + warm * STREET_ON * street * (0.052 + 0.22*nz*nz)
+      + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*STREET_ON + 0.76*LAMPS);
+  }
+  oC = finish(light, vW, gl_FragCoord.xy);
 }`;
 const GL_PROP_VS = (tree, near) => `#version 300 es
 precision highp float;
@@ -1162,7 +1256,10 @@ void main() {
   else if (dth > vInfo.w) discard;
   ${arrG('TINT', TREE_TINTS)}
   vec3 alb = tex.rgb * 5.0 * TINT[min(uint(vInfo.x), ${TREE_TINTS.length - 1}u)] * vInfo.y;
-  oC = finish(alb * GAIN, vW, gl_FragCoord.xy);
+  // Cancel the dawn direction stored in the atlas before relighting.
+  vec2 viewXZ = normalize(uCam.xyz - vW).xz;
+  float relight = (1.0 + 0.42*dot(viewXZ, SUN_DIR.xz)) / (1.0 + 0.42*dot(viewXZ, vec3(0.856,0.242,0.457).xz));
+  oC = finish(alb * GAIN * relight, vW, gl_FragCoord.xy);
 }`;
 
 function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
@@ -1283,8 +1380,20 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     if (P.u['uL[0]']) gl.uniform4fv(P.u['uL[0]'], lightData);
 
   }
+  function makeCover(data,size) {
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, size, size, 0, gl.RG, gl.UNSIGNED_BYTE, data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+  const emptyCover = makeCover(new Uint8Array(2),1);
   return {
     kind: 'webgl2', canvas, resize,
+    buildCover(bytes) { return makeCover(unpackCover(bytes),128); },
     makeUbo(e, alpha = 1) { return { alpha, e, setAlpha(a, start = 0) { this.alpha = a; this.start = start; }, destroy() {} }; },
     buildLandmarkSet(file) {
       let gone = false;
@@ -1422,6 +1531,9 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
           gl.activeTexture(gl.TEXTURE6);
           gl.bindTexture(gl.TEXTURE_2D, td.terrain.surface);
           gl.uniform1i(PT.u.uPlan, 6);
+          gl.activeTexture(gl.TEXTURE7);
+          gl.bindTexture(gl.TEXTURE_2D, e.cover ?? emptyCover);
+          gl.uniform1i(PT.u.uCover, 7);
           gl.bindVertexArray(td.terrain.vao); gl.drawElements(gl.TRIANGLES, td.terrain.indexCount, gl.UNSIGNED_SHORT, 0); tris += td.terrain.indexCount / 3;
         }
         if (td.ground) {

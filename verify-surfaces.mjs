@@ -14,8 +14,15 @@ const info = await loadPackInfo();
 const reader = makeBlockReader(info.header,info.table);
 const tiles = await loadOverview(info);
 assert.equal(tiles.length,info.leaves.length);
-let decks = 0;
+let decks = 0, litCells = 0, forestCells = 0;
 for (const {entry,parts,meshes} of tiles) {
+  const covers = meshes.filter(m=>m.kind===6);
+  assert.equal(covers.length,1,entry.key);
+  assert.equal(covers[0].bytes.length,128*128);
+  for (const cell of covers[0].bytes) {
+    if (cell & 15) litCells++;
+    if (cell >> 4) forestCells++;
+  }
   const part = parts.find(p=>p.kind===0);
   const raw = await reader.fetchPartBytes(entry,part);
   const full = decodeTerrain(entry,raw);
@@ -46,4 +53,6 @@ for (const {entry,parts,meshes} of tiles) {
   }
 }
 assert.ok(decks>0);
+assert.ok(litCells>0 && forestCells>0);
+console.log({litCells,forestCells});
 console.log(tiles.length+' surface pairs checked, '+decks+' asphalt vertices retained');

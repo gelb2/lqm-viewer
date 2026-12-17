@@ -89,14 +89,19 @@ fn lum(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); 
          + textureSampleLevel(scene, smp, uv + vec2<f32>(0.0, px.y), 0.0).rgb + textureSampleLevel(scene, smp, uv - vec2<f32>(0.0, px.y), 0.0).rgb;
   c = clamp(c + (c - min(nb, vec3<f32>(4.0)) * 0.25) * 0.35, vec3<f32>(0.0), vec3<f32>(1.0));
   // occlusion: depth-aware blur of the half-resolution pass
+  // Reuse the occlusion depth taps for soft light spill around bright night windows.
+  var spill = vec3<f32>(0.0);
   var ao = 0.0; var wsum = 0.0;
   for (var y = -1; y <= 1; y = y + 1) { for (var x = -1; x <= 1; x = x + 1) {
     let o = vec2<f32>(f32(x), f32(y)) * px * 2.0;
-    let w = exp(-abs(dist(uv + o) - s0.a) / (0.5 + s0.a * 0.02));
+    let tap = textureSampleLevel(scene, smp, uv + o, 0.0);
+    spill = spill + max(tap.rgb - vec3<f32>(0.36),vec3<f32>(0.0));
+    let w = exp(-abs(tap.a - s0.a) / (0.5 + s0.a * 0.02));
     ao = ao + textureSampleLevel(aoTex, smp, uv + o, 0.0).r * w; wsum = wsum + w;
   } }
   ao = ao / max(wsum, 1e-4);
   c = c * mix(1.0, ao, 0.8);
+  c = c + U.glare.w * (1.0-c) * (0.070*spill + 0.075*nb);
   // the sun: a glare round it where the sky is in sight
   if (U.sun.z > 0.0) {
     var vis = 0.0;
@@ -137,7 +142,7 @@ function uniforms(st, w, h, out) {
   const on = L.glare > 0.001 && cw > 0 && sx > -0.3 && sx < 1.3 && sy > -0.3 && sy < 1.3 ? 1 : 0;
   out.set([sx, sy, on, 0], 32);
   out.set([1 / w, 1 / h, w, h], 36);
-  out.set([...haloOf(L), 0], 40);
+  out.set([...haloOf(L), L.street], 40);
   return out;
 }
 const norm3 = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
@@ -237,14 +242,18 @@ void main() {
   vec3 c = min(s0.rgb, vec3(1.0));
   vec3 nb = texture(uScene, uv + vec2(px.x, 0.0)).rgb + texture(uScene, uv - vec2(px.x, 0.0)).rgb + texture(uScene, uv + vec2(0.0, px.y)).rgb + texture(uScene, uv - vec2(0.0, px.y)).rgb;
   c = clamp(c + (c - min(nb, vec3(4.0)) * 0.25) * 0.35, 0.0, 1.0);
+  vec3 spill = vec3(0.0);
   float ao = 0.0, wsum = 0.0;
   for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
     vec2 o = vec2(float(x), float(y)) * px * 2.0;
-    float w = exp(-abs(dist(uv + o) - s0.a) / (0.5 + s0.a * 0.02));
+    vec4 tap = texture(uScene, uv + o);
+    spill += max(tap.rgb - vec3(0.36),vec3(0.0));
+    float w = exp(-abs(tap.a - s0.a) / (0.5 + s0.a * 0.02));
     ao += texture(uAO, uv + o).r * w; wsum += w;
   }
   ao /= max(wsum, 1e-4);
   c *= mix(1.0, ao, 0.8);
+  c += uGlare.w * (1.0-c) * (0.070*spill + 0.075*nb);
   vec2 sun = vec2(uSunP.x, 1.0 - uSunP.y);
   if (uSunP.z > 0.0) {
     float vis = 0.0;

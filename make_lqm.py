@@ -2031,10 +2031,41 @@ def build_horizon(dirs):
     print("horizon %dx%d levels=%d el %.3f..%.3f raw %.2fMB" % (W, HH, len(mips), el_min, el_max, sum(len(m) for m in mips) / 1e6))
     return {'w': W, 'h': HH, 'levels': len(mips), 'elMin': el_min, 'elMax': el_max, 'mips': mips}
 
-def overview_tile(layers, terrain, parts, payload, tx, tz):
+def city_cover(parts, boxes):
+    """7.5 m cells shared by overview and detail. High nibble is canopy,
+    low nibble is a stable proxy for street and occupied building lights."""
+    from PIL import Image, ImageFilter
+    n = 128
+    canopy = np.zeros((n,n), dtype=np.float32)
+    lights = np.zeros((n,n), dtype=np.uint8)
+    def cells(x, z):
+        return np.clip(((z+480)/7.5).astype(int),0,n-1), np.clip(((x+480)/7.5).astype(int),0,n-1)
+    for kind, _, count, _, data, *_ in parts:
+        if kind not in (2,3): continue
+        x,z = np.frombuffer(data, '<u2', count=count*2).reshape(2,count) * (1280/65535) - 640
+        if kind == 2:
+            height = np.frombuffer(data, 'u1', offset=count*7) * .1
+            np.add.at(canopy, cells(x,z), np.minimum(1.6,(height/9)**2))
+        else:
+            lamps = np.frombuffer(data, 'u1', offset=count*6, count=count) == 0
+            lights[cells(x[lamps],z[lamps])] = 15
+    for x0,x1,z0,z1,base,top,*_ in boxes:
+        x,z = int(((x0+x1)*.5+480)/7.5),int(((z0+z1)*.5+480)/7.5)
+        if 0 <= x < n and 0 <= z < n:
+            # Thin low-rise districts deterministically, keep the taller sites.
+            seed = ((x*73856093) ^ (z*19349663)) % 101
+            if top-base > 14 or seed < 35:
+                lights[z,x] = max(lights[z,x], min(15, 5 + int((top-base)/9) + seed%6))
+    density = Image.fromarray(np.minimum(canopy*112,255).astype('uint8')).filter(ImageFilter.GaussianBlur(.85))
+    cover = np.minimum(15,np.rint(np.asarray(density)*.14)).astype('uint8')
+    return ((cover << 4) | lights).tobytes()
+
+
+def overview_tile(layers, terrain, parts, payload, tx, tz, boxes):
     """Resident scenery plus the detail directory, so buildings can stream independently."""
     grid = np.frombuffer(parts[0][4], dtype="<u2", count=81*81, offset=8).reshape(81, 81)[::4, ::4]
     coarse = [(0, 0, grid.size, 0, struct.pack("<II", 21, 21) + grid.tobytes() + ground_plan(layers, tx, tz, 128))]
+    coarse.append((6, 0, 128, 0, city_cover(parts, boxes)))
     # Reuse the surveyed water levels and deduplicated deck tops from the detailed mesh.
     for part in parts:
         if part[0] != 5:
@@ -2196,7 +2227,7 @@ def bake_tile(job):
         block = compressed if len(compressed) < BLK else raw
         blocks.append(block)
         sizes.append(len(block))
-    overview = overview_tile(layers, terrain, parts, payload, tx, tz)
+    overview = overview_tile(layers, terrain, parts, payload, tx, tz, boxes)
     save_cache(path, [pc, bb, len(payload), sizes, PARTY_STATS, GROUND_STATS], b"".join(blocks) + overview)
 
 
