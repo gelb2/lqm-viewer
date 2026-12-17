@@ -23,6 +23,8 @@ export const LIGHT = {
   envSky: mul([0.22, 0.36, 0.58], 0.5), envGround: mul([0.30, 0.30, 0.26], 0.5),
   zenith: lin('#2f70b8'), horizon: lin('#b9d3e4'), low: lin('#d9dccf'), ground: lin('#6a6a5e'),
   haze: lin('#a3bfdf'), hazeDensity: 0.00006, exposure: 1.05,
+  // sky dome: zenith, the pale band at the horizon, the warm light scattered round the sun, cloud shadow side
+  skyZen: lin('#3d78c0'), skyHor: lin('#c4d6e6'), halo: lin('#fff0d8'), cloudDark: lin('#8a98ab'),
 };
 // palette frame colours (textures.py DISTRICT_PALETTE order, then hanok)
 const FRAMES = ['#e6e3da', '#4b504e', '#dcd9cf', '#33393b', '#3c4244', '#2a3034', '#7d6a50', '#4c5c63', '#59646a', '#59605f', '#4d575b', '#555b58', '#4a3324'].map(lin);
@@ -80,12 +82,53 @@ fn shade(alb: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 // what a mirror sees: sky gradient above the horizon, a band of roofs across the street, the ground below
 fn skyRad(d: vec3<f32>) -> vec3<f32> {
   if (d.y >= 0.0) {
-    var c = mix(SKY_HOR, SKY_ZEN, pow(d.y, 0.7));
-    c = c + SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
+    var c = skyFull(d, G.camPos.xyz, G.sun.w, 3);
     let roofs = 0.05 + 0.22 * fract(sin(floor(atan2(d.z, d.x) * 6.0) * 12.9898) * 43758.5453);
     return select(c, mix(c, SKY_GRD, 0.8) * 0.62, d.y < roofs);
   }
   return mix(SKY_LOW, SKY_GRD, min(1.0, -d.y * 9.0)) * 0.62;
+}
+const SKY_Z = ${w3(LIGHT.skyZen)};
+const SKY_H = ${w3(LIGHT.skyHor)};
+const HALO = ${w3(LIGHT.halo)};
+const CLOUD_DK = ${w3(LIGHT.cloudDark)};
+// the air: the colour distant things fade to, brighter and warmer towards the sun; the sky meets it at the horizon
+fn airCol(d: vec3<f32>) -> vec3<f32> {
+  let mu = dot(normalize(vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(0.0, 1e-4, 0.0)), normalize(vec3<f32>(SUN_DIR.x, 0.0, SUN_DIR.z)));
+  return HAZE * (1.0 + 0.10 * mu) + HALO * 0.10 * pow(max(mu, 0.0), 6.0);
+}
+fn skyDome(d: vec3<f32>) -> vec3<f32> {
+  let y = max(d.y, 0.0); let mu = dot(d, SUN_DIR);
+  var c = mix(SKY_Z, SKY_H, exp(-y * 5.0)) * (1.0 + 0.08 * mu);
+  c = c + HALO * (0.10 * pow(max(mu, 0.0), 6.0) + 0.45 * pow(max(mu, 0.0), 90.0));
+  c = mix(c, airCol(d), exp(-y * 28.0));
+  return c;
+}
+fn fbm(p0: vec2<f32>, oct: i32) -> f32 {
+  var p = p0; var a = 0.5; var v = 0.0;
+  for (var i = 0; i < oct; i = i + 1) { v = v + a * vnoise(p); p = vec2<f32>(p.x * 1.6 - p.y * 1.2, p.x * 1.2 + p.y * 1.6) + vec2<f32>(3.1, 7.7); a = a * 0.5; }
+  return v;
+}
+// fair-weather cumulus on a layer 2.2 km up, drifting slowly; returns (colour, cover)
+fn clouds(d: vec3<f32>, cam: vec3<f32>, time: f32, oct: i32) -> vec4<f32> {
+  if (d.y < 0.01) { return vec4<f32>(0.0); }
+  let t = (2200.0 - cam.y) / d.y;
+  if (t <= 0.0) { return vec4<f32>(0.0); }
+  let p = (cam.xz + d.xz * t) / 2600.0 + vec2<f32>(time * 0.0016, time * 0.0007);
+  let n = fbm(p, oct);
+  let cov = smoothstep(0.50, 0.78, n);
+  if (cov <= 0.0) { return vec4<f32>(0.0); }
+  let lit = clamp((n - fbm(p + SUN_DIR.xz * 0.06, oct)) * 7.0 + 0.55, 0.0, 1.0);
+  let mu = max(dot(d, SUN_DIR), 0.0);
+  var c = mix(CLOUD_DK, SUN_COL * 0.30 + HEMI_SKY * 0.9, lit);
+  c = c + HALO * pow(mu, 12.0) * 0.8 * (1.0 - cov);       // silver edges towards the sun
+  let far = exp(-t / 26000.0) * smoothstep(0.01, 0.10, d.y);
+  return vec4<f32>(c, cov * far * 0.92);
+}
+fn skyFull(d: vec3<f32>, cam: vec3<f32>, time: f32, oct: i32) -> vec3<f32> {
+  if (d.y <= 0.0) { return airCol(d); }
+  let cl = clouds(d, cam, time, oct);
+  return mix(skyDome(d), cl.rgb, cl.a);
 }
 fn rrt(v: vec3<f32>) -> vec3<f32> {
   let a = v * (v + 0.0245786) - 0.000090537;
@@ -110,10 +153,10 @@ fn finish(rad: vec3<f32>, w: vec3<f32>, pix: vec2<f32>) -> vec4<f32> {
   let d = length(w - G.camPos.xyz);
   let f = 1.0 - exp(-d * HAZE_DENSITY / (1.0 + max(0.0, G.camPos.y - 900.0) / 3400.0));
   let edge = textureSampleLevel(boundary, boundarySampler, (w.xz - G.fog2.xy) * G.fog2.z, 0.0).r;
-  let c = toneMap(mix(rad, HAZE, mix(f, 1.0, smoothstep(0.0, 1.0, edge))));
+  let c = toneMap(mix(rad, airCol(w - G.camPos.xyz), mix(f, 1.0, smoothstep(0.0, 1.0, edge))));
   // a little ordered noise so 8-bit output does not band in the haze
   let n = fract(sin(dot(floor(pix), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
-  return vec4<f32>(c + n / 255.0, 1.0);
+  return vec4<f32>(c + n / 255.0, min(d, 60000.0));   // alpha: distance, for the screen-space pass (post.js)
 }
 fn faceCamRel(n0: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
   return select(-n0, n0, dot(n0, rel) <= 0.0);
@@ -285,10 +328,51 @@ float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 
 vec3 srgb2lin(vec3 c) { return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, vec3(lessThanEqual(c, vec3(0.04045)))); }
 vec3 ambient(vec3 n) { float k = n.y * 0.5 + 0.5; return mix(HEMI_GND, HEMI_SKY, k) + mix(ENV_GND, ENV_SKY, k); }
 vec3 shade(vec3 alb, vec3 n) { return alb * (SUN_COL * max(dot(n, SUN_DIR), 0.0) + ambient(n)); }
+const vec3 SKY_Z = ${g3(LIGHT.skyZen)};
+const vec3 SKY_H = ${g3(LIGHT.skyHor)};
+const vec3 HALO = ${g3(LIGHT.halo)};
+const vec3 CLOUD_DK = ${g3(LIGHT.cloudDark)};
+// the air: the colour distant things fade to, brighter and warmer towards the sun; the sky meets it at the horizon
+vec3 airCol(vec3 d) {
+  float mu = dot(normalize(vec3(d.x, 0.0, d.z) + vec3(0.0, 1e-4, 0.0)), normalize(vec3(SUN_DIR.x, 0.0, SUN_DIR.z)));
+  return HAZE * (1.0 + 0.10 * mu) + HALO * 0.10 * pow(max(mu, 0.0), 6.0);
+}
+vec3 skyDome(vec3 d) {
+  float y = max(d.y, 0.0); float mu = dot(d, SUN_DIR);
+  vec3 c = mix(SKY_Z, SKY_H, exp(-y * 5.0)) * (1.0 + 0.08 * mu);
+  c = c + HALO * (0.10 * pow(max(mu, 0.0), 6.0) + 0.45 * pow(max(mu, 0.0), 90.0));
+  c = mix(c, airCol(d), exp(-y * 28.0));
+  return c;
+}
+float fbm(vec2 p0, int oct) {
+  vec2 p = p0; float a = 0.5; float v = 0.0;
+  for (int i = 0; i < oct; i++) { v = v + a * vnoise(p); p = vec2(p.x * 1.6 - p.y * 1.2, p.x * 1.2 + p.y * 1.6) + vec2(3.1, 7.7); a = a * 0.5; }
+  return v;
+}
+// fair-weather cumulus on a layer 2.2 km up, drifting slowly; returns (colour, cover)
+vec4 clouds(vec3 d, vec3 cam, float time, int oct) {
+  if (d.y < 0.01) { return vec4(0.0); }
+  float t = (2200.0 - cam.y) / d.y;
+  if (t <= 0.0) { return vec4(0.0); }
+  vec2 p = (cam.xz + d.xz * t) / 2600.0 + vec2(time * 0.0016, time * 0.0007);
+  float n = fbm(p, oct);
+  float cov = smoothstep(0.50, 0.78, n);
+  if (cov <= 0.0) { return vec4(0.0); }
+  float lit = clamp((n - fbm(p + SUN_DIR.xz * 0.06, oct)) * 7.0 + 0.55, 0.0, 1.0);
+  float mu = max(dot(d, SUN_DIR), 0.0);
+  vec3 c = mix(CLOUD_DK, SUN_COL * 0.30 + HEMI_SKY * 0.9, lit);
+  c = c + HALO * pow(mu, 12.0) * 0.8 * (1.0 - cov);       // silver edges towards the sun
+  float far = exp(-t / 26000.0) * smoothstep(0.01, 0.10, d.y);
+  return vec4(c, cov * far * 0.92);
+}
+vec3 skyFull(vec3 d, vec3 cam, float time, int oct) {
+  if (d.y <= 0.0) { return airCol(d); }
+  vec4 cl = clouds(d, cam, time, oct);
+  return mix(skyDome(d), cl.rgb, cl.a);
+}
 vec3 skyRad(vec3 d) {
   if (d.y >= 0.0) {
-    vec3 c = mix(SKY_HOR, SKY_ZEN, pow(d.y, 0.7));
-    c += SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
+    vec3 c = skyFull(d, uCam.xyz, uSun.w, 3);
     float roofs = 0.05 + 0.22 * fract(sin(floor(atan(d.z, d.x) * 6.0) * 12.9898) * 43758.5453);
     return d.y < roofs ? mix(c, SKY_GRD, 0.8) * 0.62 : c;
   }
@@ -311,9 +395,9 @@ vec4 finish(vec3 rad, vec3 w, vec2 pix) {
   float d = length(w - uCam.xyz);
   float f = 1.0 - exp(-d * HAZE_DENSITY / (1.0 + max(0.0, uCam.y - 900.0) / 3400.0));
   float edge = textureLod(uBoundary, (w.xz - uFog2.xy) * uFog2.z, 0.0).r;
-  vec3 c = toneMap(mix(rad, HAZE, mix(f, 1.0, smoothstep(0.0, 1.0, edge))));
+  vec3 c = toneMap(mix(rad, airCol(w - uCam.xyz), mix(f, 1.0, smoothstep(0.0, 1.0, edge))));
   float n = fract(sin(dot(floor(pix), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
-  return vec4(c + n / 255.0, 1.0);
+  return vec4(c + n / 255.0, min(d, 60000.0));
 }
 vec3 faceCamRel(vec3 n0, vec3 rel) { return dot(n0, rel) <= 0.0 ? n0 : -n0; }
 `;

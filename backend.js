@@ -2,6 +2,7 @@
 import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
 import { buildPropMeshes, instanceGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_TINTS, SIGN_COLS } from './props.js';
+import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
 import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, CLEAR } from './shading.js';
 const PROPS = buildPropMeshes();
 const PROP_VCOUNT = PROPS.data.length / 9;
@@ -430,15 +431,10 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) ndc: vec2<f32> };
   let d = normalize(BG.f.xyz + BG.r.xyz * i.ndc.x + BG.u.xyz * i.ndc.y);
   let el = asin(clamp(d.y, -1.0, 1.0));
   // pure sky: the horizon silhouette is real geometry (coarse basemap + tiles); fog colour below the horizon blends
-  var rad = HAZE;
-  if (el > 0.0) {
-    rad = mix(SKY_HOR, SKY_ZEN, pow(clamp(el / 0.34, 0.0, 1.0), 0.7));
-    rad = mix(rad, HAZE, (1.0 - smoothstep(0.0, 0.10, el)) * 0.85);
-    rad = rad + SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
-  }
+  let rad = skyFull(d, G.camPos.xyz, G.sun.w, 5);
   let c = toneMap(rad);
   let n = fract(sin(dot(floor(i.pos.xy), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
-  return vec4<f32>(c + vec3<f32>(n / 255.0), 1.0);
+  return vec4<f32>(c + vec3<f32>(n / 255.0), ${SKY_DIST.toFixed(1)});
 }`;
 
 const WGSL_BASEWATER = WGSL_GLOBAL + WGSL_WATER + `
@@ -460,6 +456,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const fmt = navigator.gpu.getPreferredCanvasFormat();
   const ctx = canvas.getContext('webgpu');
   ctx.configure({ device, format: fmt, alphaMode: 'opaque' });
+  const post = POST_ON ? makePostWGPU(device, fmt) : null, sfmt = post ? post.sceneFmt : fmt;
   function mkTexArray(arr, size, layers, levels) {
     const tex = device.createTexture({ size: [size, size, layers], format: 'rgba8unorm-srgb', mipLevelCount: levels, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     for (let lv = 0; lv < levels; lv++) {
@@ -548,7 +545,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   ] });
   const mk = (code, vbl) => device.createRenderPipeline({
     layout, vertex: { module: device.createShaderModule({ code }), entryPoint: 'vs', buffers: vbl },
-    fragment: { module: device.createShaderModule({ code }), entryPoint: 'fs', targets: [{ format: fmt }] },
+    fragment: { module: device.createShaderModule({ code }), entryPoint: 'fs', targets: [{ format: sfmt }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' }, multisample: { count: 4 },
   });
@@ -562,7 +559,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const pBg = device.createRenderPipeline({
     layout,
     vertex: { module: device.createShaderModule({ code: WGSL_BG }), entryPoint: 'vs' },
-    fragment: { module: device.createShaderModule({ code: WGSL_BG }), entryPoint: 'fs', targets: [{ format: fmt }] },
+    fragment: { module: device.createShaderModule({ code: WGSL_BG }), entryPoint: 'fs', targets: [{ format: sfmt }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
     multisample: { count: 4 },
@@ -572,7 +569,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const terrainPipeline = writeDepth => device.createRenderPipeline({
     layout,
     vertex: { module: device.createShaderModule({ code: WGSL_BASEMAP }), entryPoint: 'vs', buffers: [{ arrayStride: 28, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'unorm8x4' }] }] },
-    fragment: { module: device.createShaderModule({ code: WGSL_BASEMAP }), entryPoint: 'fs', targets: [{ format: fmt }] },
+    fragment: { module: device.createShaderModule({ code: WGSL_BASEMAP }), entryPoint: 'fs', targets: [{ format: sfmt }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: writeDepth, depthCompare: writeDepth ? 'less' : 'always' },
     multisample: { count: 4 },
@@ -582,7 +579,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const pBasemapWater = device.createRenderPipeline({
     layout,
     vertex: { module: device.createShaderModule({ code: WGSL_BASEWATER }), entryPoint: 'vs', buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }] },
-    fragment: { module: device.createShaderModule({ code: WGSL_BASEWATER }), entryPoint: 'fs', targets: [{ format: fmt }] },
+    fragment: { module: device.createShaderModule({ code: WGSL_BASEWATER }), entryPoint: 'fs', targets: [{ format: sfmt }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
     multisample: { count: 4 },
@@ -603,10 +600,11 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     if (canvas.width !== w || canvas.height !== h || !msaaTex) {
       canvas.width = w; canvas.height = h;
       if (msaaTex) msaaTex.destroy(); if (depthTex) depthTex.destroy();
-      msaaTex = device.createTexture({ size: [w, h], sampleCount: 4, format: fmt, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      msaaTex = device.createTexture({ size: [w, h], sampleCount: 4, format: sfmt, usage: GPUTextureUsage.RENDER_ATTACHMENT });
       depthTex = device.createTexture({ size: [w, h], sampleCount: 4, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
       msaaView = msaaTex.createView(); depthView = depthTex.createView();
     }
+    post?.resize(w, h);
   }
   return {
     kind: 'webgpu', canvas, resize,
@@ -685,7 +683,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
       const swap = ctx.getCurrentTexture().createView();
       const enc = device.createCommandEncoder();
       const pass = enc.beginRenderPass({
-        colorAttachments: [{ view: msaaView, resolveTarget: swap, clearValue: { r: CLEAR[0], g: CLEAR[1], b: CLEAR[2], a: 1 }, loadOp: 'clear', storeOp: 'discard' }],
+        colorAttachments: [{ view: msaaView, resolveTarget: post ? post.target : swap, clearValue: { r: CLEAR[0], g: CLEAR[1], b: CLEAR[2], a: post ? SKY_DIST : 1 }, loadOp: 'clear', storeOp: 'discard' }],
         depthStencilAttachment: { view: depthView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
       });
       pass.setBindGroup(0, gbg);
@@ -736,7 +734,8 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
         pass.setPipeline(pColored); pass.setBindGroup(1, lm.ubo.bg); pass.setVertexBuffer(0, lm.res.posVB); pass.setVertexBuffer(1, lm.res.colVB); pass.setIndexBuffer(lm.res.ib, 'uint16');
         pass.drawIndexed(lm.res.indexCount); tris += lm.res.indexCount / 3;
       }
-      pass.end(); device.queue.submit([enc.finish()]);
+      pass.end();
+      if (post) post.run(enc, st, swap); device.queue.submit([enc.finish()]);
       return tris;
     },
   };
@@ -913,15 +912,10 @@ in vec2 vNdc; out vec4 oC;
 void main() {
   vec3 d = normalize(uBgF.xyz + uBgR.xyz * vNdc.x + uBgU.xyz * vNdc.y);
   float el = asin(clamp(d.y, -1.0, 1.0));
-  vec3 rad = HAZE;
-  if (el > 0.0) {
-    rad = mix(SKY_HOR, SKY_ZEN, pow(clamp(el / 0.34, 0.0, 1.0), 0.7));
-    rad = mix(rad, HAZE, (1.0 - smoothstep(0.0, 0.10, el)) * 0.85);
-    rad += SUN_COL * 0.071 * pow(max(dot(d, SUN_DIR), 0.0), 19.0);
-  }
+  vec3 rad = skyFull(d, uCam.xyz, uSun.w, 5);
   vec3 c = toneMap(rad);
   float n = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
-  oC = vec4(c + n / 255.0, 1.0);
+  oC = vec4(c + n / 255.0, ${SKY_DIST.toFixed(1)});
 }`;
 const GL_LM_VS = `#version 300 es
 precision highp float;
@@ -1119,6 +1113,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     gl.uniform1i(program.u.uBoundary, 3);
     gl.uniform4fv(program.u.uFog2, area.transform);
   }
+  const post = POST_ON ? makePostGL(gl, prog) : null;
   const bgVao = gl.createVertexArray();
   const propBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, propBuf); gl.bufferData(gl.ARRAY_BUFFER, PROPS.data, gl.STATIC_DRAW);
   const buf = (target, data) => { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; };
@@ -1126,6 +1121,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(1600000 / Math.max(1, canvas.clientWidth * canvas.clientHeight)));
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    post?.resize(w, h);
   }
   function instVao(geomBuf, instData) {
     const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
@@ -1231,8 +1227,9 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     buildPoints(td, bytes) { const { inst, kinds } = decodeInstances(td, bytes, false); const { vao, ib } = instVao(propBuf, inst); return { type: 'point', vao, ib, count: kinds.length, groups: instanceGroups(kinds, inst, td.entry.centerX, td.entry.centerZ), destroy() { gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } }; },
     render(st) {
       const { vp, eye, target, now, tiles, landmarks } = st;
+      if (post) post.begin();
       gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.clearColor(CLEAR[0], CLEAR[1], CLEAR[2], 1); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.clearColor(CLEAR[0], CLEAR[1], CLEAR[2], post ? SKY_DIST : 1); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
       if (horizonCfg) {
         const fwd = v3.norm(v3.sub(target, eye));
@@ -1240,7 +1237,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
         const upv = v3.cross(rgt, fwd);
         const aspect = canvas.width / Math.max(1, canvas.height), th = Math.tan(25 * Math.PI / 180);
         gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
-        gl.useProgram(PBG.p);
+        setGlobals(PBG, vp, eye, now);
         gl.uniform4f(PBG.u.uBgF, fwd[0], fwd[1], fwd[2], 0);
         gl.uniform4f(PBG.u.uBgR, rgt[0] * th * aspect, rgt[1] * th * aspect, rgt[2] * th * aspect, 0);
         gl.uniform4f(PBG.u.uBgU, upv[0] * th, upv[1] * th, upv[2] * th, 0);
@@ -1313,6 +1310,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
         gl.bindVertexArray(r.vao); gl.drawElements(gl.TRIANGLES, r.indexCount, gl.UNSIGNED_SHORT, 0); tris += r.indexCount / 3;
       }
       gl.bindVertexArray(null);
+      if (post) post.run(st);
       return tris;
     },
   };
