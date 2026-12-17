@@ -469,9 +469,49 @@ function sweep(s) {
   $('c-in').onclick = () => dispatch({ type: 'camera.zoomBy', f: 0.7, now: performance.now() });
   $('c-out').onclick = () => dispatch({ type: 'camera.zoomBy', f: 1.4, now: performance.now() });
   $('c-home').onclick = () => dispatch({ type: 'camera.home', now: performance.now() });
-  $('c-full').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else stage.requestFullscreen?.(); };
+  $('c-tilt').onclick = () => dispatch({ type: 'camera.tiltToggle', now: performance.now() });
   $('compass').onclick = () => dispatch({ type: 'camera.north', now: performance.now() });
+
+  // Native Fullscreen API first; browsers without element fullscreen (notably iPhone Safari) get an in-page
+  // immersive mode that keeps the map + attribution and collapses the viewer controls to the exit button.
+  const fullBtn = $('c-full'), tiltBtn = $('c-tilt');
+  let pseudoFull = false;
+  const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement;
+  function updateFullUi() {
+    const on = !!fsElement() || pseudoFull;
+    document.documentElement.classList.toggle('pseudo-full', pseudoFull && !fsElement());
+    fullBtn.textContent = on ? '종료' : '전체';
+    fullBtn.title = on ? '전체 화면 종료' : '전체 화면';
+    fullBtn.setAttribute('aria-label', fullBtn.title);
+  }
+  async function enterFull() {
+    const el = document.documentElement;
+    const req = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen || el.msRequestFullscreen;
+    if (req) {
+      try {
+        const ret = req.call(el);
+        if (ret && typeof ret.then === 'function') await ret;
+        else await new Promise(resolve => setTimeout(resolve, 200));
+        if (fsElement()) { pseudoFull = false; updateFullUi(); return; }
+      } catch {}
+    }
+    pseudoFull = true;
+    updateFullUi();
+  }
+  async function exitFull() {
+    if (fsElement()) {
+      const fn = document.exitFullscreen || document.webkitExitFullscreen || document.mozCancelFullScreen || document.msExitFullscreen;
+      try { await fn?.call(document); } catch {}
+    }
+    if (pseudoFull) { pseudoFull = false; updateFullUi(); }
+  }
+  fullBtn.onclick = () => { if (fsElement() || pseudoFull) exitFull(); else enterFull(); };
+  for (const type of ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange']) {
+    document.addEventListener(type, () => { if (fsElement()) pseudoFull = false; updateFullUi(); invalidate(); });
+  }
+  updateFullUi();
   const msgEl = $('msg');
+  let tiltLabel = '';
   function updateUi() {
     const c = state().camera, o = c.offset, r = camDist(c);
     const yaw = Math.atan2(-o[0], o[2]);
@@ -481,9 +521,17 @@ function sweep(s) {
     const raw = mpp * 90, pow = Math.pow(10, Math.floor(Math.log10(raw)));
     const nice = [1, 2, 5, 10].map(k => k * pow).find(v => v >= raw) || 10 * pow;
     $('compassRot').style.transform = `rotate(${-yaw}rad)`;
-    $('compassTxt').textContent = Math.round(deg) + '?';
+    $('compassTxt').textContent = Math.round(deg) + '°';
     $('sb-label').textContent = nice >= 1000 ? (nice / 1000) + ' km' : nice + ' m';
     $('sb-line').style.width = Math.round(nice / mpp) + 'px';
+    const nextTilt = phi < 0.35 ? '3D' : '2D';
+    if (nextTilt !== tiltLabel) {
+      tiltLabel = nextTilt;
+      tiltBtn.textContent = nextTilt;
+      const title = nextTilt === '3D' ? '3D 시점으로 전환' : '탑뷰(2D)로 전환';
+      tiltBtn.title = title;
+      tiltBtn.setAttribute('aria-label', title);
+    }
   }
   let firstFrame = true;
 

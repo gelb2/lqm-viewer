@@ -289,6 +289,19 @@ export function reduce(state, ev) {
       }
       return { state: { ...state, camera: withClip(cam) }, commands: [] };
     }
+    case 'camera.tiltToggle': {
+      // One-tap 3D / top-down toggle for touch users (the button follows the actual tilt after manual gestures).
+      const cam0 = state.camera, r = camDist(cam0), sph = offsetToSpherical(cam0.offset);
+      let cam;
+      if (sph.phi > 0.35) {
+        const rr = Math.min(r, 6500), saved3D = { theta: sph.theta, phi: sph.phi };
+        cam = flyCam({ ...cam0, saved3D }, cam0.target, [0, rr, rr * 0.0008], 520, ev.now, true);
+      } else {
+        const sd = cam0.saved3D && cam0.saved3D.phi > 0.35 ? cam0.saved3D : { theta: sph.theta, phi: 1.06 };
+        cam = flyCam(cam0, cam0.target, sphericalToOffset(r, sd.theta, sd.phi), 520, ev.now, false);
+      }
+      return { state: { ...state, camera: withClip(cam) }, commands: [] };
+    }
     case 'camera.zoomAt': {
       // cursor anchored zoom: P is ground point under cursor (or null)
       const cam0 = state.camera, r0 = camDist(cam0), r1 = Math.max(MIN_DIST, Math.min(MAX_DIST, r0 * ev.f)), realF = r1 / r0;

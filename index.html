@@ -32,6 +32,10 @@
     .mapctl { gap: 8px; }
     .mapctl button { width: 48px; height: 46px; }
   }
+  /* In-page immersive fallback where native element fullscreen is unavailable (e.g. iPhone Safari). */
+  .pseudo-full .mapctl { gap: 0; }
+  .pseudo-full .mapctl button:not(#c-full) { display: none; }
+  .pseudo-full #compass, .pseudo-full #tod { display: none; }
 </style>
 </head>
 <body>
@@ -41,7 +45,8 @@
     <button id="c-in" title="확대" aria-label="확대">+</button>
     <button id="c-out" title="축소" aria-label="축소">−</button>
     <button id="c-home" class="smalltxt" title="남산타워로 이동">홈</button>
-    <button id="c-full" class="smalltxt" title="전체 화면">전체</button>
+    <button id="c-tilt" class="smalltxt" title="탑뷰(2D)로 전환" aria-label="탑뷰(2D)로 전환">2D</button>
+    <button id="c-full" class="smalltxt" title="전체 화면" aria-label="전체 화면">전체</button>
   </div>
   <div id="compass" title="북쪽 고정"><div id="compassRot"><span class="n">N</span><span class="needle"></span><span class="needle s"></span></div><span id="compassTxt">0°</span></div>
   <div id="scalebar"><span id="sb-label">–</span><i id="sb-line" style="width:80px"></i></div>
