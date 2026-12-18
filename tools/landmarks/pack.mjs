@@ -168,24 +168,24 @@ function hiddenLayers(own, around, lo, hi) {
     if (nx * sx + ny * sy + nz * sz < 0) { nx = -nx; ny = -ny; nz = -nz; }
     nrm[t * 3] = nx; nrm[t * 3 + 1] = ny; nrm[t * 3 + 2] = nz;
   }
-  // uniform grid of 0.5 m cells over the faces' boxes
-  const G = 0.5, grid = new Map(), cellKey = (i, j, k) => (i * 73856093) ^ (j * 19349663) ^ (k * 83492791);
+  // uniform grids over the faces' boxes: 0.5 m cells, and 8 m cells for the faces too large for those (whole roofs)
+  const G = 0.5, WIDE = 8, grid = new Map(), wide = new Map(), cellKey = (i, j, k) => (i * 73856093) ^ (j * 19349663) ^ (k * 83492791);
   for (let t = 0; t < nt; t++) {
     const q = t * 9; let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
     for (let k = 0; k < 9; k++) { lo[k % 3] = Math.min(lo[k % 3], tri[q + k]); hi[k % 3] = Math.max(hi[k % 3], tri[q + k]); }
-    const a = lo.map(x => Math.floor((x - STACK) / G)), b = hi.map(x => Math.floor((x + STACK) / G));
-    if ((b[0] - a[0] + 1) * (b[1] - a[1] + 1) * (b[2] - a[2] + 1) > 4096) continue;   // huge faces: never covered
+    const span = g => [lo.map(x => Math.floor((x - STACK) / g)), hi.map(x => Math.floor((x + STACK) / g))];
+    let [a, b] = span(G), into = grid;
+    if ((b[0] - a[0] + 1) * (b[1] - a[1] + 1) * (b[2] - a[2] + 1) > 4096) { [a, b] = span(WIDE); into = wide; }
     for (let i = a[0]; i <= b[0]; i++) for (let j = a[1]; j <= b[1]; j++) for (let k = a[2]; k <= b[2]; k++) {
-      const key = cellKey(i, j, k); let l = grid.get(key); if (!l) grid.set(key, l = []); l.push(t);
+      const key = cellKey(i, j, k); let l = into.get(key); if (!l) into.set(key, l = []); l.push(t);
     }
   }
   // what lies in front of point o of face t along its normal: 2 hidden (a same-facing face in the window), 1 the same
   // plane (same facing, earlier face; or an upward face for a downward t), 0 nothing
   const probe = (t, ox, oy, oz) => {
     const nx = nrm[t * 3], ny = nrm[t * 3 + 1], nz = nrm[t * 3 + 2];
-    const l = grid.get(cellKey(Math.floor(ox / G), Math.floor(oy / G), Math.floor(oz / G))); if (!l) return 0;
     let best = 0;
-    for (const f of l) {
+    for (const [cells, g] of [[grid, G], [wide, WIDE]]) for (const f of cells.get(cellKey(Math.floor(ox / g), Math.floor(oy / g), Math.floor(oz / g))) ?? []) {
       if (f === t) continue;
       const mx = nrm[f * 3], my = nrm[f * 3 + 1], mz = nrm[f * 3 + 2], dn = nx * mx + ny * my + nz * mz;
       if (Math.abs(dn) < 0.995) continue;
@@ -206,7 +206,7 @@ function hiddenLayers(own, around, lo, hi) {
       const u = (d11 * d20 - d01 * d21) / den, v = (d00 * d21 - d01 * d20) / den;
       if (u < -1e-6 || v < -1e-6 || u + v > 1 + 1e-6) continue;
       best = Math.max(best, coplanar ? 1 : 2);
-      if (best === 2) break;
+      if (best === 2) return best;
     }
     return best;
   };
@@ -220,6 +220,14 @@ function hiddenLayers(own, around, lo, hi) {
     for (let s = 0; s < 4; s++) {
       const k = s === 0 ? 0 : 0.85, w = s === 0 ? 0 : (s - 1) * 3;
       const r = probe(t, cx + (tri[q + w] - cx) * k, cy + (tri[q + w + 1] - cy) * k, cz + (tri[q + w + 2] - cz) * k);
+      worst = Math.min(worst, r); any = Math.max(any, r);
+    }
+    // a large face: also every ~2 m across it, so a few pieces lying on it do not pass for a cover
+    const side = Math.max(...[0, 3, 6].map(i => { const j = (i + 3) % 9; return Math.hypot(tri[q + i] - tri[q + j], tri[q + i + 1] - tri[q + j + 1], tri[q + i + 2] - tri[q + j + 2]); }));
+    const div = side > 4 ? Math.min(40, Math.ceil(side / 2)) : 0;
+    for (let i = 0; i < div && (worst > 0 || any < 1); i++) for (let j = 0; i + j < div; j++) {
+      const u = (i + 1 / 3) / div, v = (j + 1 / 3) / div, w = 1 - u - v;
+      const r = probe(t, tri[q] * w + tri[q + 3] * u + tri[q + 6] * v, tri[q + 1] * w + tri[q + 4] * u + tri[q + 7] * v, tri[q + 2] * w + tri[q + 5] * u + tri[q + 8] * v);
       worst = Math.min(worst, r); any = Math.max(any, r);
     }
     for (let s = 0; s < 3 && worst < 1 && any < 1; s++) {
