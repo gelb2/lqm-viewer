@@ -30,17 +30,23 @@ export function coverage(leaves) {
     blur(tmp, mask, size);
   }
   for (let i=0; i<field.length; i++) field[i] = Math.min(255, mask[i]*1.55);
-  // Open the fog only over completed river scenery. Navigation still uses the surveyed tiles.
-  const windows = [[-13890,4160,1030,1150],[-19090,1710,590,420],[-10900,5430,950,680]];
-  for (const [cx,cz,rx,rz] of windows) {
-    if (cx<left || cx>right || cz<top || cz>bottom) continue;
-    for (let j=0;j<size;j++) {
-      const z=(top+(j+.5)*step-cz)/rz;
-      if (Math.abs(z)>2.0) continue;
-      for (let i=0;i<size;i++) {
-        const d=Math.hypot((left+(i+.5)*step-cx)/rx,z);
-        field[j*size+i]=Math.min(field[j*size+i],Math.max(0,(d-.65)*196));
-      }
+  // Open the fog over the completed river islands only, along the water: the banks beyond the surveyed tiles are bare
+  // ground. Each path is clear within `clear` metres and fogged again `fade` metres further out.
+  const paths = [
+    {clear:120, fade:380, at:[[-15000,3780],[-14380,4480],[-13640,4730]]},   // Nodeulseom, from the surveyed river
+    {clear:130, fade:330, at:[[-19320,1560],[-18820,1800]]},                 // Seonyudo
+    {clear:90, fade:300, at:[[-10380,4980],[-10710,5140],[-10970,5430],[-11330,5610]]},   // Sebitseom, Seoraeseom
+  ];
+  for (const {clear,fade,at} of paths) for (let k=1;k<at.length;k++) {
+    const [ax,az] = at[k-1], ux = at[k][0]-ax, uz = at[k][1]-az, far = clear+fade;
+    const cell = (v,from) => Math.max(0,Math.min(size,Math.floor((v-from)/step)));
+    const i0 = cell(Math.min(ax,ax+ux)-far,left), i1 = cell(Math.max(ax,ax+ux)+far+step,left);
+    const j0 = cell(Math.min(az,az+uz)-far,top), j1 = cell(Math.max(az,az+uz)+far+step,top);
+    for (let j=j0;j<j1;j++) for (let i=i0;i<i1;i++) {
+      const x = left+(i+.5)*step-ax, z = top+(j+.5)*step-az;
+      const t = Math.max(0,Math.min(1,(x*ux+z*uz)/(ux*ux+uz*uz)));
+      const d = Math.hypot(x-t*ux,z-t*uz);
+      field[j*size+i] = Math.min(field[j*size+i],Math.max(0,(d-clear)/fade*255));
     }
   }
   function hidden(x,z) {
