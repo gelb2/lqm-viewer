@@ -163,7 +163,7 @@ class ColorBoxBuilder:
         if self.n + len(xs) > CHUNK_V:
             self.flush(); base = 0
         else: base = self.n
-        self.x.append(xs); self.y.append(ys); self.z.append(zs); self.rgb.append(rgbs); self.words.append(word)
+        self.x.append(xs); self.y.append(ys); self.z.append(zs); self.rgb.append(rgbs); self.words.append(np.full(len(xs), word, dtype=np.uint16))
         self.idx.append((tris + base).astype(np.uint16).ravel())
         self.n += len(xs)
     def flush(self):
@@ -172,7 +172,7 @@ class ColorBoxBuilder:
         idx = np.concatenate(self.idx); n = len(x)
         pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
         c16 = np.clip(np.rint(rgb * 65535.0), 0, 65535).astype(np.uint16)
-        fac = np.stack([c16[:, 0], c16[:, 1], c16[:, 2], np.repeat(np.asarray(self.words, dtype=np.uint16), 12)], axis=1).astype("<u2")
+        fac = np.stack([c16[:, 0], c16[:, 1], c16[:, 2], np.concatenate(self.words)], axis=1).astype("<u2")
         data = np.concatenate([pos, fac], axis=1).astype("<u2").tobytes() + idx.astype("<u2").tobytes()
         self.chunks.append((1, 1, n, len(idx), data, self.scale))
         self._new()
@@ -253,8 +253,52 @@ def facade_family(it, style, roof):
     if "단독주택" in use or role == "house": return FAM_HOUSE, GF_HOUSE
     return FAM_HOUSE, GF_SAME
 
+def _thin_ring(ring, tol):
+    """Closed ring without the corners closer than `tol` metres to the line between their neighbours (Douglas-Peucker
+    on the two halves between the corners farthest apart)."""
+    P = np.asarray(ring, dtype=np.float64); n = len(P)
+    if n <= 4: return P
+    a = int(np.argmax(((P - P.mean(0)) ** 2).sum(1))); P = np.roll(P, -a, axis=0)
+    b = int(np.argmax(((P - P[0]) ** 2).sum(1))); Q = np.vstack([P, P[:1]])
+    keep = {0, b}; todo = [(0, b), (b, n)]
+    while todo:
+        i, j = todo.pop()
+        if j - i < 2: continue
+        A, D = Q[i], Q[j] - Q[i]; R = Q[i + 1:j] - A; L2 = float(D @ D) or 1e-12
+        t = np.clip(R @ D / L2, 0.0, 1.0); off = np.hypot(*(R - t[:, None] * D).T)
+        k = int(np.argmax(off))
+        if off[k] > tol: keep.add(i + 1 + k); todo += [(i, i + 1 + k), (i + 1 + k, j)]
+    return P[sorted(keep)]
+
+def _turned(ring, positive):
+    return ring if (ring_area2(ring) > 0) == positive else ring[::-1]
+
+FAR_TOL = 1.2        # metres a far outline may leave the surveyed one
+FAR_YARD = 60.0      # smallest courtyard kept, square metres
+def far_outline(outer, holes, detailed):
+    """Rings a building stands on from afar. A plain one: the tightest rectangle round it, in its own direction and
+    drawn in to the surveyed area, four corners. `detailed` (the buildings seen across the city): where a rectangle
+    misses the shape, the thinned outline with its courtyards (a stadium keeps its curve)."""
+    P = np.asarray(outer, dtype=np.float64)
+    area = abs(ring_area2(outer)) / 2.0
+    yards = [h for h in holes if abs(ring_area2(h)) / 2.0 >= FAR_YARD] if detailed else []
+    D = np.roll(P, -1, axis=0) - P; L = np.hypot(D[:, 0], D[:, 1]); D = D[L > 1e-3] / L[L > 1e-3][:, None]
+    if not len(D): return None
+    s = P @ D.T; t = P @ np.stack([-D[:, 1], D[:, 0]])      # along and across every edge direction
+    w = np.ptp(s, axis=0); d = np.ptp(t, axis=0); k = int(np.argmin(w * d)); box = float(w[k] * d[k])
+    if box < 0.25: return None
+    if detailed and (yards or area < 0.9 * box):
+        ring = _thin_ring(P, FAR_TOL)
+        if len(ring) >= 3 and abs(ring_area2(ring)) / 2.0 > 0.8 * area:
+            return [_turned(ring, True)] + [_turned(h, False) for h in (_thin_ring(y, FAR_TOL) for y in yards) if len(h) >= 3]
+    f = min(1.0, max(0.7, math.sqrt(area / box)))
+    cs, ct = (s[:, k].min() + s[:, k].max()) / 2, (t[:, k].min() + t[:, k].max()) / 2; a, b = w[k] * f / 2, d[k] * f / 2
+    e, g = D[k], np.array([-D[k][1], D[k][0]])
+    return [_turned(np.array([(cs + i * a) * e + (ct + j * b) * g for i, j in ((-1, -1), (1, -1), (1, 1), (-1, 1))]), True)]
+
 def building_boxes(items, terrain, wall_avg, roof_avg):
-    """leaf-local boxes relative to tile centre: (x0,x1,z0,z1,base,top, wall_linear_rgb, roof_linear_rgb)."""
+    """The buildings as seen from afar, leaf-local: (x0,x1,z0,z1,base,top, wall_linear_rgb, roof_linear_rgb, word,
+    rings); the extent is the surveyed one, the rings (far_outline) are what is drawn."""
     out = []
     for it in items:
         info = resolve_building(it)
@@ -284,17 +328,21 @@ def building_boxes(items, terrain, wall_avg, roof_avg):
         else:
             last = 0
         word = 2 | ((info["seed"] & 63) << 2) | (last << 8)
-        out.append((x0, x1, z0, z1, baseY - 0.3, baseY + h, wrgb, rrgb, word))
+        rings = far_outline(outer, info["holes"], last == 3)
+        if rings: out.append((x0, x1, z0, z1, baseY - 0.3, baseY + h, wrgb, rrgb, word, rings))
     return out
 
 def box_mesh(boxes, half, scale=0):
     bb = ColorBoxBuilder(half, scale)
-    for (x0, x1, z0, z1, base, top, wrgb, rrgb, word) in boxes:
-        xs = np.array([x0, x1, x1, x0, x0, x1, x1, x0, x0, x1, x1, x0], dtype=np.float64)
-        zs = np.array([z0, z0, z1, z1, z0, z0, z1, z1, z0, z0, z1, z1], dtype=np.float64)
-        ys = np.array([base, base, base, base, top, top, top, top, top, top, top, top], dtype=np.float64)
-        rgbs = np.array([wrgb] * 8 + [rrgb] * 4, dtype=np.float64)
-        tris = np.array([[0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7], [8, 9, 10], [8, 10, 11]], dtype=np.int64)
+    for (_, _, _, _, base, top, wrgb, rrgb, word, rings) in boxes:
+        # corners at the foot, at the wall head and on the roof, n each
+        flat, roof = triangulate([r.tolist() for r in rings])
+        P = np.asarray(flat, dtype=np.float64); n = len(P)
+        xs = np.tile(P[:, 0], 3); zs = np.tile(P[:, 1], 3); ys = np.repeat([base, top, top], n)
+        rgbs = np.array([wrgb] * (2 * n) + [rrgb] * n, dtype=np.float64)
+        i = np.arange(n); j = i + 1; at = 0
+        for r in rings: j[at + len(r) - 1] = at; at += len(r)
+        tris = np.concatenate([np.stack([i, j, j + n], 1), np.stack([i, j + n, i + n], 1), roof.reshape(-1, 3) + 2 * n])
         bb.add(xs, ys, zs, rgbs, tris, word)
     return bb.finish()
 
@@ -2370,11 +2418,11 @@ def city_cover(parts, boxes):
     from PIL import ImageDraw
     roofs = Image.new("RGB", (n*4,n*4))
     pen = ImageDraw.Draw(roofs)
-    for x0,x1,z0,z1,base,top,wall,roof,word in boxes:
+    for x0,x1,z0,z1,base,top,wall,roof,word,rings in boxes:
         if word >> 8 == 3: continue
         r,g,b = [.8*a + .2*c for a,c in zip(roof,wall)]
         color = (255, min(255,round((.3*r+.5*g+.2*b)*510)), 255 if g-r>.025 else 0)
-        pen.rectangle(tuple(round((v+480)*n*4/960) for v in (x0,z0,x1,z1)), fill=color)
+        pen.polygon([(round((x+480)*n*4/960), round((z+480)*n*4/960)) for x,z in rings[0]], fill=color)
     a,y,t = np.asarray(roofs.resize((n,n),Image.Resampling.BOX),dtype=float).transpose(2,0,1)
     bits = (np.rint(a/17).astype("uint8") << 4) | (np.rint(7*y/np.maximum(a,1)).astype("uint8") << 1) | (t>a*.5)
     return ((cover << 4) | lights).tobytes() + bits.tobytes()

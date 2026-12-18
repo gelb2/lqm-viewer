@@ -57,30 +57,20 @@ assert.ok(litCells>0 && forestCells>0);
 console.log({litCells,forestCells});
 console.log(tiles.length+' surface pairs checked, '+decks+' asphalt vertices retained');
 
-// S2 and overview boxes store twelve 16-byte vertices per building.
-// Check the complete vertex payload, allowing one quantization step at thresholds.
-let retained = 0, biggest = 0;
+// A far building keeps one outline at every scale: each vertex of the streamed S2 whose building is drawn to the
+// horizon (last level 3, in its word) is in the overview too, and the overview holds no others.
+let retained = 0;
 for (const {entry,parts,meshes} of tiles) {
-  const far = new Set();
-  const key = (bytes,i) => Buffer.from(bytes.subarray(i,i+192)).toString('base64');
-  for (const m of meshes.filter(m => m.kind === 1)) {
-    for (let i=0; i<m.count*16; i+=192) far.add(key(m.bytes,i));
-  }
-  let added = 0;
-  for (const p of parts.filter(p => p.kind === 1 && p.scale === 2)) {
-    const bytes = await reader.fetchPartBytes(entry,p);
+  const keys = (bytes,count,out) => {
     const dv = new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
-    for (let i=0; i<p.count*16; i+=192) {
-      const span = (a,b) => dv.getUint16(i+b,true)-dv.getUint16(i+a,true);
-      const h = span(2,66)*1024/65535;
-      const area = span(0,16)*span(4,36)*(entry.qRange/65535)**2;
-      if (h>=24.02 || (h>=15.02 && area>=302) || area>=703) {
-        assert.ok(far.has(key(bytes,i)),entry.key);
-        retained++;
-        if(h<39.98 && area<698) added++;
-      }
-    }
-  }
-  if (added>biggest) { biggest=added; console.log(entry.key,added,entry.centerX,entry.centerZ); }
+    for (let i=0; i<count*16; i+=16) if (dv.getUint16(i+14,true)>>8 === 3) out.push(Buffer.from(bytes.subarray(i,i+16)).toString('base64'));
+    return out;
+  };
+  const far = [], near = [];
+  for (const m of meshes.filter(m => m.kind === 1)) { const n=far.length; keys(m.bytes,m.count,far); assert.equal(far.length-n,m.count,entry.key); }
+  for (const p of parts.filter(p => p.kind === 1 && p.scale === 2)) keys(await reader.fetchPartBytes(entry,p),p.count,near);
+  assert.deepEqual(near.sort(),far.sort(),entry.key);
+  retained += far.length;
 }
-console.log(retained,'skyline boxes matched');
+assert.ok(retained>0);
+console.log(retained,'skyline vertices matched');

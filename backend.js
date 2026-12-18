@@ -264,7 +264,9 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let ruv = i.fac.xy * 3276.75;                              // metres (+640)
   let roofP = select(ruv / 8.0, ruv / 4.0, matId >= 28);
   let cRoof = textureSampleGrad(tRoofs, atlasSamp, roofP, clamp(matId - 12, 0, 21), dpdx(roofP), dpdy(roofP)).rgb;
-  let paneFade = smoothstep(0.30, 0.85, max(fwidth(i.wpos.x + i.wpos.z) / 4.0, fwidth(i.wpos.y) / 3.3));
+  // along the wall: x + z, or x - z on the walls that run across that (a 45 degree one would see no change in it)
+  let along = select(i.wpos.x + i.wpos.z, i.wpos.x - i.wpos.z, n.x * n.z > 0.05);
+  let paneFade = smoothstep(0.30, 0.85, max(select(fwidth(i.wpos.x + i.wpos.z), fwidth(i.wpos.x - i.wpos.z), n.x * n.z > 0.05) / 4.0, fwidth(i.wpos.y) / 3.3));
   let unresolved = smoothstep(1.5,5.0,length(fwidth(i.rel)));
   // Walls, roofs and all box LODs share a stable building phase.
   let phase = select(seedU & 63u, (kw >> 2u) & 63u, kind == 2u);
@@ -278,7 +280,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   else { rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V); }
   // World-anchored window clusters survive the switch from boxes to facades.
   if ((kind == 2u || LAMPS > 0.001) && abs(n.y) < 0.6) {
-    let uv = vec2<f32>(i.wpos.x + i.wpos.z, i.wpos.y) / vec2<f32>(4.0,3.3);
+    let uv = vec2<f32>(along, i.wpos.y) / vec2<f32>(4.0,3.3);
     let seed = hash21(floor(uv));
     let delta = abs(fract(uv) - vec2<f32>(0.5));
     let pane = 1.0 - smoothstep(0.15,0.39,max(delta.x,delta.y*1.36));
@@ -1136,7 +1138,10 @@ void main() {
   vec2 ruv = vFac.xy * 3276.75;
   vec2 roofP = matId >= 28 ? ruv / 4.0 : ruv / 8.0;
   vec3 cRoof = textureGrad(uRoofs, vec3(roofP, float(clamp(matId - 12, 0, 21))), dFdx(roofP), dFdy(roofP)).rgb;
-  float paneFade = smoothstep(0.30, 0.85, max(fwidth(vW.x + vW.z) / 4.0, fwidth(vW.y) / 3.3));
+  // along the wall: x + z, or x - z on the walls that run across that (a 45 degree one would see no change in it)
+  float widthA = fwidth(vW.x + vW.z), widthB = fwidth(vW.x - vW.z); bool across = n.x * n.z > 0.05;
+  float along = across ? vW.x - vW.z : vW.x + vW.z;
+  float paneFade = smoothstep(0.30, 0.85, max((across ? widthB : widthA) / 4.0, fwidth(vW.y) / 3.3));
   float unresolved = smoothstep(1.5,5.0,length(fwidth(vRel)));
   uint phase = kind == 2u ? (kw >> 2u) & 63u : seedU & 63u;
   float mask = 0.68 * (float(phase)+0.5)/64.0 + 0.32 * fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
@@ -1149,7 +1154,7 @@ void main() {
   else rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V);
   // World-anchored window clusters survive the switch from boxes to facades.
   if ((kind == 2u || LAMPS > 0.001) && abs(n.y) < 0.6) {
-    vec2 uv = vec2(vW.x + vW.z, vW.y) / vec2(4.0,3.3);
+    vec2 uv = vec2(along, vW.y) / vec2(4.0,3.3);
     float seed = hash21(floor(uv));
     vec2 delta = abs(fract(uv) - vec2(0.5));
     float pane = 1.0 - smoothstep(0.15,0.39,max(delta.x,delta.y*1.36));
