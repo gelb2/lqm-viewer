@@ -3,6 +3,7 @@ import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
 import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_FADE, TREE_TINTS, SIGN_COLS } from './props.js';
 import { WGSL_WATER, GLSL_WATER, WGSL_WET, GLSL_WET, waveMips } from './water.js';
+import { glitterLights, glitterWGSL, glitterGLFS, glitterStripGL, GLITTER_GL_VS } from './glitter.js';
 import { WGSL_FACADE, GLSL_FACADE, wordMips } from './facade.js';
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
 import { WGSL_HASH, WGSL_LIGHT, GLSL_LIGHT, lightAt, packLight, clearOf, dynWGSL, LIGHT_VEC4S, START } from './shading.js';
@@ -319,19 +320,20 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
+// the lit bridges: x, z of either end, palette, height of their lights over the river
+const SPANS = [
+  [-18325,1300,-19000,2010,1,13],[-16505,1700,-17075,2820,9,9],
+  [-15330,2400,-15955,2870,1,11],[-14555,3210,-15340,3730,6,4],
+  [-10722,4466,-10360,5390,8,14],[-11736,4860,-11925,5790,4,13],[-13690,4200,-14060,4960,2,12],[-9355,3180,-8810,3920,7,17],
+  [-8740,1750,-8160,2930,5,16],[-7080,1850,-7210,2870,3,16],
+  [-5060,2920,-5380,3600,7,15],[-4335,3010,-4660,3980,4,10],
+  [-2430,3350,-1930,4180,3,15]
+];
 // Approximate the lit spans as line sources in map metres. Reuse the water
 // shader's reflected ray and wave normal instead of rendering a second scene.
 function spanReflection(wg) {
   const v = wg ? 'vec2<f32>' : 'vec2', rgb = wg ? 'vec3<f32>' : 'vec3';
   const L = wg ? 'let' : 'float', U = wg ? 'let' : 'vec2';
-  const spans = [
-    [-18325,1300,-19000,2010,1,13],[-16505,1700,-17075,2820,9,9],
-    [-15330,2400,-15955,2870,1,11],[-14555,3210,-15340,3730,6,4],
-    [-10722,4466,-10360,5390,8,14],[-11736,4860,-11925,5790,4,13],[-13690,4200,-14060,4960,2,12],[-9355,3180,-8810,3920,7,17],
-    [-8740,1750,-8160,2930,5,16],[-7080,1850,-7210,2870,3,16],
-    [-5060,2920,-5380,3600,7,15],[-4335,3010,-4660,3980,4,10],
-    [-2430,3350,-1930,4180,3,15]
-  ];
   return `${wg ? 'var sebit = vec3<f32>(0.0);' : 'vec3 sebit = vec3(0.0);'}
   if (STREET_ON > 0.01 && p.y > 900.0 && p.y < 5850.0) {
     ${U} ray = R.xz / max(0.16,R.y);
@@ -343,14 +345,14 @@ function spanReflection(wg) {
       sebit = STREET_ON * (0.17+0.72*F) * (${rgb}(0.62,0.34,1.0)/(1.0+a*a*a*a)
         + ${rgb}(0.25,0.88,1.0)/(1.0+b*b*b*b) + ${rgb}(1.0,0.68,0.28)/(1.0+d*d*d*d));
     }
-    ${spans.map(([x,z,X,Z,id,h])=>{
+    ${SPANS.map(([x,z,X,Z,id,h])=>{
       const tint=id===8 ? `(0.5 + 0.5*cos(6.2832*(dot(p,${v}(0.6,0.8))*0.0025 - tm*0.02 + ${rgb}(0.0,0.33,0.67))))` : `${rgb}(${BRIDGE_PAL[id].map(c=>c.toFixed(2)).join(',')})`;
       return `if (abs(p.x - ${((x+X)/2).toFixed(1)}) < ${(Math.abs(X-x)/2+220).toFixed(1)}) {
         ${U} delta = p - ${v}(${x}.0,${z}.0) + ray * ${h}.0;
         ${U} axis = ${v}(${X-x}.0,${Z-z}.0);
         ${L} gap = length(delta - axis*clamp(dot(delta,axis)/dot(axis,axis),0.0,1.0));
         ${L} d = (gap - 15.0) / (5.0 + 10.0*wind);
-        return sebit + ${tint} * (STREET_ON * (0.08 + 0.65*F) / (1.0+d*d));
+        return sebit + ${tint} * (STREET_ON * 0.45 * (0.08 + 0.65*F) / (1.0+d*d));
       }`;
     }).join(' else ')}
   }
@@ -983,6 +985,14 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
     multisample: { count: 4 },
   });
+  const glitterModule = device.createShaderModule({ code: dynWGSL(glitterWGSL(WGSL_GLOBAL, WGSL_WATER, BRIDGE_PAL)) });
+  const pGlitter = device.createRenderPipeline({
+    layout, vertex: { module: glitterModule, entryPoint: 'vs', buffers: [{ arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }] }] },
+    // laid over the picture as light (a screen: what is bright already gains less); alpha, the distance, stays
+    fragment: { module: glitterModule, entryPoint: 'fs', targets: [{ format: sfmt, blend: { color: { srcFactor: 'one-minus-dst', dstFactor: 'one' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } } }] },
+    primitive: { topology: 'triangle-strip', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' }, multisample: { count: 4 },
+  });
   const wbuf = (data, usage) => {
     const len = data.byteLength, size = Math.max(4, (len + 3) & ~3);
     const b = device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
@@ -991,6 +1001,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     return b;
   };
   const propVB = wbuf(PROPS.data, GPUBufferUsage.VERTEX);
+  const glitter = glitterLights(SPANS), glitterVB = wbuf(glitter, GPUBufferUsage.VERTEX);
   const gdata = new Float32Array(32 + LIGHT_VEC4S * 4);
   let msaaTex, depthTex, msaaView, depthView;
   function resize() {
@@ -1147,6 +1158,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
         pass.setPipeline(pColored); pass.setBindGroup(1, lm.ubo.bg); pass.setVertexBuffer(0, lm.res.posVB); pass.setVertexBuffer(1, lm.res.colVB); pass.setIndexBuffer(lm.res.ib, 'uint16');
         pass.drawIndexed(lm.res.indexCount); tris += lm.res.indexCount / 3;
       }
+      if (light.street > 0.01) { pass.setPipeline(pGlitter); pass.setBindGroup(1, bgTileBg); pass.setVertexBuffer(0, glitterVB); pass.draw(4, glitter.length / 4); }
       pass.end();
       if (post) post.run(enc, st, swap); device.queue.submit([enc.finish()]);
       return tris;
@@ -1499,6 +1511,7 @@ void main() {
   }
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
+const GL_HASH = 'float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\n';
 const GL_BW_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec3 aPos;
@@ -1674,7 +1687,10 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  for (const program of [PB, PC, PT, PTRN, PTRF, PP, PBW, PBT, PLM, ...(PTI ? [PTI] : [])]) {
+  const PGL = prog(GLITTER_GL_VS(GL_HASH + glitterStripGL(BRIDGE_PAL)), glitterGLFS(GLS_PRE, GLSL_WATER, BRIDGE_PAL)), glitter = glitterLights(SPANS);
+  const glitterVao = gl.createVertexArray(); gl.bindVertexArray(glitterVao); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, glitter, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0); gl.vertexAttribDivisor(0, 1); gl.bindVertexArray(null);
+  for (const program of [PB, PC, PT, PTRN, PTRF, PP, PBW, PBT, PLM, PGL, ...(PTI ? [PTI] : [])]) {
     gl.useProgram(program.p);
     gl.uniform1i(program.u.uBoundary, 3);
     gl.uniform4fv(program.u.uFog2, area.transform);
@@ -1923,6 +1939,12 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
         const e = lm.e, r = lm.res;
         setGlobals(PC, vp, eye, now); gl.uniform4f(PC.u.uOrigin, e.originX - MARGIN, e.originZ - MARGIN, e.qRange, 1);
         gl.bindVertexArray(r.vao); gl.drawElements(gl.TRIANGLES, r.indexCount, gl.UNSIGNED_SHORT, 0); tris += r.indexCount / 3;
+      }
+      if (light.street > 0.01) {
+        setGlobals(PGL, vp, eye, now); gl.bindVertexArray(glitterVao); gl.depthMask(false);
+        gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.ONE_MINUS_DST_COLOR, gl.ONE, gl.ZERO, gl.ONE);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, glitter.length / 4);
+        gl.disable(gl.BLEND); gl.depthMask(true); gl.bindVertexArray(null);
       }
       gl.bindVertexArray(null);
       if (post) { post.run(st); prevData.set(relativeVP(vp, eye), 0); prevData.set([eye[0], eye[1], eye[2], 1], 16); }

@@ -156,17 +156,24 @@ vec2 rings(vec2 p, float tm, float rain) {
   }
   return sl;
 }
-vec3 waterRad(vec3 alb, vec3 w, vec3 rel, vec2 dx, vec2 dy, float tm) {
-  vec2 p = w.xz;
-  // wind: cat's paws drifting down the river between calmer water
+// The variance of the slopes of the waves at p. Wind: cat's paws drifting down the river between calmer water
+float waveEnergy(vec2 p, float tm) {
   vec2 q = vec2(dot(p, WIND), dot(p, vec2(-WIND.y, WIND.x)));
   float gust = vnoise(vec2(q.x * 0.0026 - tm * 0.006, q.y * 0.008)) * 0.6 + vnoise(vec2(q.x * 0.010 - tm * 0.02, q.y * 0.027)) * 0.4;
-  float breeze = mix(0.7, 4.4, smoothstep(0.28, 0.74, gust));
-  float total = 0.003 + 0.00512 * breeze;
-  vec3 wv = sheet(p, dx, dy, vec2(0.921, 0.390), 43.0, tm * 1.7, total * 0.17)
+  return 0.003 + 0.00512 * mix(0.7, 4.4, smoothstep(0.28, 0.74, gust));
+}
+// xy: the slope a pixel sees, z: the variance of the slopes it does not
+vec3 riverWaves(vec2 p, vec2 dx, vec2 dy, float total, float tm) {
+  return sheet(p, dx, dy, vec2(0.921, 0.390), 43.0, tm * 1.7, total * 0.17)
     + sheet(p, dx, dy, vec2(0.540, 0.842), 27.0, tm * 1.3, total * 0.23)
     + sheet(p, dx, dy, vec2(0.980, 0.199), 8.3, tm * 0.75, total * 0.30)
     + sheet(p, dx, dy, vec2(0.170, 0.985), 4.7, tm * 0.55, total * 0.30);
+}
+vec3 waterRad(vec3 alb, vec3 w, vec3 rel, vec2 dx, vec2 dy, float tm) {
+  vec2 p = w.xz;
+  vec2 q = vec2(dot(p, WIND), dot(p, vec2(-WIND.y, WIND.x)));
+  float total = waveEnergy(p, tm);
+  vec3 wv = riverWaves(p, dx, dy, total, tm);
   vec2 slope = wv.xy;
   float vary = wv.z + 0.0012;
   if (RAINFALL > 0.001) {
