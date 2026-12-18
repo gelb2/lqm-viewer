@@ -84,7 +84,7 @@ const mixLight = (a, b, t) => Object.fromEntries(Object.keys(a).map(k => [k, ler
 const clamp01 = x => Math.min(1, Math.max(0, x));
 const smooth = (e0, e1, x) => { const t = clamp01((x - e0) / (e1 - e0)); return t * t * (3 - 2 * t); };
 // how bright a lit surface is (sun on a side face, sky, mist): the impostors are scaled by its ratio to the bake's
-const level = L => L.sun.map((x, i) => x * (0.5 * Math.max(L.sunDir[1], 0) + 0.25) + (L.hemiSky[i] + L.hemiGround[i] + L.envSky[i] + L.envGround[i]) / 2 + L.fill[i]);
+export const level = L => L.sun.map((x, i) => x * (0.5 * Math.max(L.sunDir[1], 0) + 0.25) + (L.hemiSky[i] + L.hemiGround[i] + L.envSky[i] + L.envGround[i]) / 2 + L.fill[i]);
 const BAKED = level(LIGHT);
 
 // The sun over Seoul (37.57 N, 126.98 E) on an autumn day, about 20 October (declination -11.4 degrees; clocks keep
@@ -142,8 +142,8 @@ export const LIGHT_SLOTS = [
   ['HEMI_GND', 'hemiGround', 'EXPOSURE', 'exposure'], ['ENV_SKY', 'envSky', 'MIST', 'mist'], ['ENV_GND', 'envGround', 'MIST_Y0', 'mistY0'],
   ['FILL', 'fill', 'MIST_H', 'mistH'], ['SKY_ZEN', 'zenith', 'CLOUD_LO', L => L.cloud[0]], ['SKY_HOR', 'horizon', 'CLOUD_HI', L => L.cloud[1]],
   ['SKY_LOW', 'low', 'GLOW', 'glow'], ['SKY_GRD', 'ground', 'STREET_ON', 'street'], ['HAZE', 'haze', 'FLOOD_ON', 'flood'],
-  ['SKY_Z', 'skyZen', 'RISING', 'rising'], ['SKY_H', 'skyHor'], ['HALO', 'halo'], ['CLOUD_DK', 'cloudDark'], ['AIR', 'air'], ['CITY_GLOW', 'cityGlow'],
-  ['GAIN', 'gain'], ['WIN_GLOW', L => WIN_GLOW_FULL.map(x => x * L.lamps)],
+  ['SKY_Z', 'skyZen', 'RISING', 'rising'], ['SKY_H', 'skyHor'], ['HALO', 'halo'], ['CLOUD_DK', 'cloudDark'], ['AIR', 'air', 'RAINFALL', L => L.rain ?? 0], ['CITY_GLOW', 'cityGlow'],
+  ['GAIN', 'gain', 'WETNESS', L => L.wet ?? 0], ['WIN_GLOW', L => WIN_GLOW_FULL.map(x => x * L.lamps)],
 ];
 export const LIGHT_VEC4S = LIGHT_SLOTS.length;
 export function packLight(L, out = new Float32Array(LIGHT_VEC4S * 4)) {
@@ -709,7 +709,7 @@ fn waterRad(alb: vec3<f32>, p: vec2<f32>, rel: vec3<f32>, fwl: f32, tm: f32) -> 
   let gust = vnoise(vec2<f32>(q.x * 0.0022 + tm * 0.004, q.y * 0.009)) * 0.65 + vnoise(p * 0.011) * 0.35;
   let wind = mix(0.3, 1.4, smoothstep(0.25, 0.75, gust));
   let slope = wv.xy * wind;
-  let rough = sqrt(wv.z) * wind;
+  let rough = sqrt(wv.z) * wind + 0.06 * RAINFALL;   // rain pocks the surface: the mirror and the glint blur
   let n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
   let V = normalize(-rel);
   var R = reflect(-V, n); R.y = abs(R.y);
@@ -751,7 +751,7 @@ vec3 waterRad(vec3 alb, vec2 p, vec3 rel, float fwl, float tm) {
   float gust = vnoise(vec2(q.x * 0.0022 + tm * 0.004, q.y * 0.009)) * 0.65 + vnoise(p * 0.011) * 0.35;
   float wind = mix(0.3, 1.4, smoothstep(0.25, 0.75, gust));
   vec2 slope = wv.xy * wind;
-  float rough = sqrt(wv.z) * wind;
+  float rough = sqrt(wv.z) * wind + 0.06 * RAINFALL;
   vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
   vec3 V = normalize(-rel);
   vec3 R = reflect(-V, n); R.y = abs(R.y);

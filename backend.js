@@ -185,7 +185,7 @@ function propDraws(td, eye, draw, vp, impostor = false) {
  * traded places as the camera moved. */
 const relVP = new Float32Array(16);
 // stars and the moon: none until the sun is 8 degrees under the horizon, all from 14
-const nightSkyVis = light => Math.min(1, Math.max(0, (-(light.elevation ?? 90) - 8) / 6));
+const nightSkyVis = light => (1-(light.overcast??0)) * Math.min(1, Math.max(0, (-(light.elevation ?? 90) - 8) / 6));
 function relativeVP(vp, eye) {
   relVP.set(vp);
   for (let r = 0; r < 4; r++) relVP[12 + r] = vp[r] * eye[0] + vp[4 + r] * eye[1] + vp[8 + r] * eye[2] + vp[12 + r];
@@ -304,6 +304,9 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
       rad = rad + far * mix(rooms, windows, unresolved);
     }
   }
+  if (WETNESS > 0.001) {
+    rad = rad*(1.0-0.11*WETNESS) + SKY_HOR*WETNESS*(0.012+0.085*pow(1.0-clamp(dot(n,V),0.0,1.0),4.0));
+  }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
 // Approximate the lit spans as line sources in map metres. Reuse the water
@@ -419,7 +422,15 @@ ${bridgeLight(true).replaceAll('G_TIME', 'G.sun.w')}
     return finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
   }
   let road = (mat > 2.5 && mat < 3.5) || (mat > 9.5 && mat < 10.5);
-  return finish(shade(alb, n) + select(alb * ${STREET('i.wpos')} * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 3.5 && mat < 4.5), ${ROAD('i.wpos')}, road), i.wpos, i.pos.xy);
+  var film = vec3<f32>(0.0);
+  if (road && WETNESS > 0.001) {
+    let viewDir = normalize(G.camPos.xyz-i.wpos);
+    let grazing = pow(1.0-clamp(dot(n,viewDir),0.0,1.0),3.0);
+    let streak = vnoise(i.wpos.xz*0.59 + viewDir.xz*3.0);
+    film = WETNESS * (SKY_HOR*(0.045+0.29*grazing) + vec3<f32>(1.0,0.57,0.23)*STREET_ON*pow(streak,6.0)*(0.22+0.6*grazing));
+    alb = alb * (1.0-0.24*WETNESS);
+  } else if (mat > 3.5 && mat < 4.5) { alb = alb * (1.0-0.28*WETNESS); }   // wet paving darkens
+  return finish(shade(alb, n) + film + select(alb * ${STREET('i.wpos')} * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 3.5 && mat < 4.5), ${ROAD('i.wpos')}, road), i.wpos, i.pos.xy);
 }`;
 // Landmarks: positions relative to the chunk centre (T.origin.xyz) in units of its half-extent (T.misc.xyz), smooth
 // normals from the original models, two-sided (the originals draw both sides), a sun glint on metal and glass.
@@ -480,6 +491,9 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   if ((fl & 12u) == 0u) {
     rad = rad + alb * ${FLOOD('T.origin')} * exp(-max(wp.y - (T.origin.y - T.misc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));
   }
+  if (WETNESS > 0.001) {
+    rad = rad*(1.0-0.11*WETNESS) + SKY_HOR*WETNESS*(0.012+0.085*pow(1.0-clamp(dot(n,normalize(G.camPos.xyz-i.wpos)),0.0,1.0),4.0));
+  }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
 const WGSL_TERRAIN = WGSL_GLOBAL + `
@@ -534,6 +548,12 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let cellU = hash21(floor(i.wpos.xz / 30.0));
     light = light + warm * lampOn(STREET_ON, cellU) * street * (0.052 + 0.22*nz*nz)
       + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*lampOn(STREET_ON, cellU) + 0.76*switchOn(LAMPS, fract(cellU * 7.31)));
+  }
+  if (WETNESS > 0.001) {
+    let wetRoad = street * WETNESS;
+    let sheen = pow(1.0-clamp(dot(n,normalize(G.camPos.xyz-i.wpos)),0.0,1.0), 3.0);
+    light = light * (1.0 - 0.10*WETNESS - 0.12*wetRoad)
+      + wetRoad * (SKY_HOR * (0.05+0.31*sheen) + vec3<f32>(1.0,0.63,0.30)*STREET_ON*pow(nz,5.0)*(0.18+0.6*sheen));
   }
   return finish(light, i.wpos, i.pos.xy);
 }`;
@@ -1187,6 +1207,9 @@ void main() {
       rad = rad + distant * mix(rooms, windows, unresolved);
     }
   }
+  if (WETNESS > 0.001) {
+    rad = rad*(1.0-0.11*WETNESS) + SKY_HOR*WETNESS*(0.012+0.085*pow(1.0-clamp(dot(n,V),0.0,1.0),4.0));
+  }
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
 const GL_C_VS = `#version 300 es
@@ -1247,7 +1270,15 @@ void main() {
     oC = finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), vW, gl_FragCoord.xy); return;
   }
   bool road = (mat > 2.5 && mat < 3.5) || (mat > 9.5 && mat < 10.5);
-  oC = finish(shade(alb, n) + (road ? ${ROAD('vW')} : alb * ${STREET('vW')} * ((mat > 3.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0)), vW, gl_FragCoord.xy);
+  vec3 film = vec3(0.0);
+  if (road && WETNESS > 0.001) {
+    vec3 viewDir = normalize(uCam.xyz-vW);
+    float grazing = pow(1.0-clamp(dot(n,viewDir),0.0,1.0),3.0);
+    float streak = vnoise(vW.xz*0.59 + viewDir.xz*3.0);
+    film = WETNESS * (SKY_HOR*(0.045+0.29*grazing) + vec3(1.0,0.57,0.23)*STREET_ON*pow(streak,6.0)*(0.22+0.6*grazing));
+    alb = alb * (1.0-0.24*WETNESS);
+  } else if (mat > 3.5 && mat < 4.5) { alb = alb * (1.0-0.28*WETNESS); }   // wet paving darkens
+  oC = finish(shade(alb, n) + film + (road ? ${ROAD('vW')} : alb * ${STREET('vW')} * ((mat > 3.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0)), vW, gl_FragCoord.xy);
 }`;
 const GL_T_VS = `#version 300 es
 precision highp float;
@@ -1297,6 +1328,12 @@ void main() {
     float cellU = hash21(floor(vW.xz / 30.0));
     light = light + warm * lampOn(STREET_ON, cellU) * street * (0.052 + 0.22*nz*nz)
       + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*lampOn(STREET_ON, cellU) + 0.76*switchOn(LAMPS, fract(cellU * 7.31)));
+  }
+  if (WETNESS > 0.001) {
+    float wetRoad = street * WETNESS;
+    float sheen = pow(1.0-clamp(dot(n,normalize(uCam.xyz-vW)),0.0,1.0), 3.0);
+    light = light * (1.0 - 0.10*WETNESS - 0.12*wetRoad)
+      + wetRoad * (SKY_HOR * (0.05+0.31*sheen) + vec3(1.0,0.63,0.30)*STREET_ON*pow(nz,5.0)*(0.18+0.6*sheen));
   }
   oC = finish(light, vW, gl_FragCoord.xy);
 }`;
@@ -1431,6 +1468,9 @@ void main() {
     rad = shade(alb * (0.90 + 0.20 * worn), n);
   }
   if ((fl & 12u) == 0u) rad += alb * ${FLOOD('uOrigin')} * exp(-max(wp.y - (uOrigin.y - uMisc.y), 0.0) / 14.0) * (1.0 - 0.7 * abs(n.y));
+  if (WETNESS > 0.001) {
+    rad = rad*(1.0-0.11*WETNESS) + SKY_HOR*WETNESS*(0.012+0.085*pow(1.0-clamp(dot(n,normalize(uCam.xyz-vW)),0.0,1.0),4.0));
+  }
   oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
 const GL_BW_VS = `#version 300 es

@@ -9,6 +9,7 @@ import { pickBackend } from './backend.js';
 import { openLandmarks, landmarkStreamer } from './landmarks.js';
 import { loadLeafAtlas, loadTreeAtlas } from './treeatlas.js';
 import { MAP_URLS } from './mapfiles.js';
+import { mountWeather } from './weather.js';
 import { mountClock } from './timeofday.js';
 
 const $ = id => document.getElementById(id);
@@ -53,6 +54,7 @@ function sweep(s) {
   const area = coverage(packInfo.leaves);
   const R = await pickBackend(stage, atlas, area, treeAtlas, leafAtlas?.data);
   const clock = mountClock(stage, () => invalidate());   // time of day and its time-lapse
+  const weather = mountWeather(stage, clock.bar, () => invalidate());   // its place is at the end of the clock's bar
   const canvas = R.canvas;
   // Always-resident coarse basemap (make_basemap.py), loaded off the critical path: state and detail tiles start
   // while it downloads/parses, then it is attached and the view redraws.
@@ -274,7 +276,7 @@ function sweep(s) {
       }
     }
     const landmarks = s.landmarks.map(l => ({ e: l.e, res: resources.get(l.resId), ubo: resources.get(l.uboId) }));
-    return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo, light: clock.light });
+    return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo, light: weather(clock.light, camDist(s.camera), s.camera.offset[1] / camDist(s.camera)) });
   }
 
   // ---------------- input ----------------

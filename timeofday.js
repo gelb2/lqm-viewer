@@ -39,7 +39,7 @@ const ICON = {
 
 const CSS = `
 #tod { position: absolute; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translateX(-50%);
-  width: min(560px, calc(100% - 320px)); min-width: 400px; height: 48px; box-sizing: border-box; padding: 0 16px 0 8px;
+  width: min(620px, calc(100% - 320px)); min-width: 440px; height: 48px; box-sizing: border-box; padding: 0 16px 0 8px;
   display: flex; align-items: center; gap: 14px; z-index: 5; user-select: none; touch-action: none;
   color: rgba(255,255,255,.92); font: 400 12px/1 -apple-system, system-ui, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
   background: rgba(16,18,22,.66); border: 1px solid rgba(255,255,255,.07); border-radius: 10px;
@@ -129,6 +129,7 @@ export function mountClock(stage, invalidate) {
   showPlay(); showSpeed(); show();
 
   return {
+    bar,
     get playing() { return playing; },
     get hour() { return hour; },
     set hour(h) { hour = ((h % 24) + 24) % 24; show(); invalidate(); },
