@@ -242,7 +242,7 @@ function sweep(s) {
     const vp = matMul(perspective(FOV, s.viewport.w / Math.max(1, s.viewport.h), s.camera.near, s.camera.far), lookAt(eye, s.camera.target, [0, 1, 0]));
     const tiles = s.layers.far ? skyline.filter(batch => skylineVisible(batch.entry, vp)) : [];
     if (s.layers.ground) for (const batch of islands) {
-      if (skylineVisible(batch.entry, vp)) tiles.push(batch);
+      if (skylineVisible(batch.entry, vp)) tiles.push(s.layers.trees ? batch : { ...batch, trees: null });
     }
     let coarseCount = 0;
     for (const entry of packInfo.leaves) {

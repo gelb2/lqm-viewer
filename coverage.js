@@ -33,7 +33,8 @@ export function coverage(leaves) {
   // Open the fog over the completed island that reaches past the tiles, along the water: the banks there are bare
   // ground. Each path is clear within `clear` metres and fogged again `fade` metres further out.
   const paths = [
-    {clear:130, fade:330, at:[[-19320,1560],[-18820,1800]]},                 // Seonyudo
+    {clear:130, fade:330, at:[[-19400,1540],[-18820,1800]]},                 // Seonyudo
+    {clear:45, fade:240, at:[[-19310,1650],[-19405,1778]]},                  // its footbridge to the south bank
   ];
   for (const {clear,fade,at} of paths) for (let k=1;k<at.length;k++) {
     const [ax,az] = at[k-1], ux = at[k][0]-ax, uz = at[k][1]-az, far = clear+fade;
@@ -58,10 +59,13 @@ const bounds = new WeakMap();
 function navigationBounds(leaves) {
   if (!bounds.has(leaves)) {
     const keys = new Set(leaves.map(e => e.tx + ',' + e.tz));
-    bounds.set(leaves, leaves.map(({tx,tz,originX:x,originZ:z,tileMeters:m}) => {
+    const areas = leaves.map(({tx,tz,originX:x,originZ:z,tileMeters:m}) => {
       const inset = (a,b) => keys.has(a + ',' + b) ? 0 : m * .3;
       return [x+inset(tx-1,tz), x+m-inset(tx+1,tz), z+inset(tx,tz-1), z+m-inset(tx,tz+1)];
-    }));
+    });
+    // Seonyudo reaches past the last tile; the view may follow it to its western end.
+    if (keys.has('-20,1')) areas.push([-19420,-18900,1530,1830]);
+    bounds.set(leaves, areas);
   }
   return bounds.get(leaves);
 }

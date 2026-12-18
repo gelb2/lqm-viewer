@@ -1471,6 +1471,8 @@ def build_bridges(cm, items, terrain, bodies):
                 if L < 0.05: continue
                 along = abs(((xb - xa) * ax[0] + (zb - za) * ax[1]) / L)
                 side = not (along < 0.6 and L < width * 1.5)      # barrier and rail only along the sides, not across the ends
+                # Hangang bridge's outline takes in both carriageways: its ends are wider than that, and jogged
+                if it.get("name") == "한강대교" and (along < 0.6 or L < 4.0): side = False
                 n = max(1, int(math.ceil(L / 8.0)))
                 for q in range(n):
                     x0, z0 = xa + (xb - xa) * q / n, za + (zb - za) * q / n

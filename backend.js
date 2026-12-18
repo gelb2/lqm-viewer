@@ -4,6 +4,7 @@ import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
 import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_FADE, TREE_TINTS, SIGN_COLS } from './props.js';
 import { WGSL_WATER, GLSL_WATER, WGSL_WET, GLSL_WET, waveMips } from './water.js';
 import { glitterLights, glitterWGSL, glitterGLFS, glitterStripGL, GLITTER_GL_VS } from './glitter.js';
+import { glowWGSL, glowGLFS, GLOW_GL_VS } from './glow.js';
 import { LITE } from './pace.js';
 import { WGSL_FACADE, GLSL_FACADE, wordMips } from './facade.js';
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
@@ -1039,6 +1040,14 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     primitive: { topology: 'triangle-strip', cullMode: 'none' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' }, multisample: { count: 4 },
   });
+  // the islands' light after dark (glow.js), added to the picture like the glitter
+  const glowModule = device.createShaderModule({ code: dynWGSL(glowWGSL(WGSL_GLOBAL)) });
+  const pGlow = device.createRenderPipeline({
+    layout, vertex: { module: glowModule, entryPoint: 'vs', buffers: [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }] }, { arrayStride: 4, attributes: [{ shaderLocation: 1, offset: 0, format: 'unorm8x4' }] }] },
+    fragment: { module: glowModule, entryPoint: 'fs', targets: [{ format: sfmt, blend: { color: { srcFactor: 'one-minus-dst', dstFactor: 'one' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } } }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' }, multisample: { count: 4 },
+  });
   const wbuf = (data, usage) => {
     const len = data.byteLength, size = Math.max(4, (len + 3) & ~3);
     const b = device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
@@ -1210,6 +1219,10 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
         }
         pass.setPipeline(pColored); pass.setBindGroup(1, lm.ubo.bg); pass.setVertexBuffer(0, lm.res.posVB); pass.setVertexBuffer(1, lm.res.colVB); pass.setIndexBuffer(lm.res.ib, 'uint16');
         pass.drawIndexed(lm.res.indexCount); tris += lm.res.indexCount / 3;
+      }
+      if (light.street > 0.01) for (const td of tiles) if (td.glow) {
+        pass.setPipeline(pGlow); pass.setBindGroup(1, td.baseUbo.bg); pass.setVertexBuffer(0, td.glow.posVB); pass.setVertexBuffer(1, td.glow.colVB); pass.setIndexBuffer(td.glow.ib, 'uint16');
+        pass.drawIndexed(td.glow.indexCount); tris += td.glow.indexCount / 3;
       }
       if (light.street > 0.01) { pass.setPipeline(pGlitter); pass.setBindGroup(1, bgTileBg); pass.setVertexBuffer(0, glitterVB); pass.draw(4, glitter.length / 4); }
       pass.end();
@@ -1751,9 +1764,10 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   const PGL = prog(GLITTER_GL_VS(GL_HASH + glitterStripGL(BRIDGE_PAL)), glitterGLFS(GLS_PRE, GLSL_WATER, BRIDGE_PAL)), glitter = glitterLights(SPANS);
+  const PGW = prog(GLOW_GL_VS, glowGLFS(GLS_PRE));
   const glitterVao = gl.createVertexArray(); gl.bindVertexArray(glitterVao); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, glitter, gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0); gl.vertexAttribDivisor(0, 1); gl.bindVertexArray(null);
-  for (const program of [PB, PC, PT, PTRN, PTRF, PP, PBW, PBT, PLM, PGL, ...(PTI ? [PTI] : [])]) {
+  for (const program of [PB, PC, PT, PTRN, PTRF, PP, PBW, PBT, PLM, PGL, PGW, ...(PTI ? [PTI] : [])]) {
     gl.useProgram(program.p);
     gl.uniform1i(program.u.uBoundary, 3);
     gl.uniform4fv(program.u.uFog2, area.transform);
@@ -2010,6 +2024,10 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
         setGlobals(PGL, vp, eye, now); gl.bindVertexArray(glitterVao); gl.depthMask(false);
         gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.ONE_MINUS_DST_COLOR, gl.ONE, gl.ZERO, gl.ONE);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, glitter.length / 4);
+        for (const td of tiles) if (td.glow) {
+          setGlobals(PGW, vp, eye, now); gl.uniform4f(PGW.u.uOrigin, td.entry.originX - MARGIN, td.entry.originZ - MARGIN, td.entry.qRange, 1);
+          gl.bindVertexArray(td.glow.vao); gl.drawElements(gl.TRIANGLES, td.glow.indexCount, gl.UNSIGNED_SHORT, 0); tris += td.glow.indexCount / 3;
+        }
         gl.disable(gl.BLEND); gl.depthMask(true); gl.bindVertexArray(null);
       }
       gl.bindVertexArray(null);

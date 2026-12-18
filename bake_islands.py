@@ -1,8 +1,10 @@
-"""Bake OSM Han River inner rings as independent scenic meshes, never navigable tiles."""
+"""Bake OSM Han River inner rings as independent scenic meshes, never navigable tiles. Needs shapely (island_kit.py)."""
 from pathlib import Path
 import gzip, json, math, random, struct
 import numpy as np
-from make_lqm import ColoredMesh, pack_colored, tag_bridge, MPath, SRC, tile_decks, clean_ring, yanghwa_section
+import nodeul, seonyudo
+from island_glow import Glow, WARM, GREEN
+from make_lqm import quant, qy, _cell, ColoredMesh, pack_colored, tag_bridge, MPath, SRC, tile_decks, clean_ring, yanghwa_section
 from make_basemap_data import LON0, LAT0, KX, KZ, CACHE
 
 # OSM relation 152336. The two eastern platform halves share a diagonal.
@@ -55,11 +57,17 @@ def clearance(rings):
         return np.min(((delta-t[:,None]*vec)**2).sum(axis=1))>(r+1.5)**2
     return clear
 
-out = bytearray(b'ISL1')
+def pack_trees(rows):
+    """As make_lqm.build_trees packs a tile's: the same models stand on the islands."""
+    rows = sorted(rows, key=lambda r: (r[0], _cell(r[1], r[2])))
+    col = lambda i: [r[i] for r in rows]
+    return b''.join((quant(col(1),480.).tobytes(), quant(col(2),480.).tobytes(), qy(col(3)).tobytes(), np.array(col(4),'u1').tobytes(), np.array(col(5),'u1').tobytes())) if rows else b''
+
+out = bytearray(b'ISL3')
 for name,refs in groups.items():
     points = np.vstack([rings[i] for i in refs])
     origin = np.round((points.min(0)+points.max(0))/2)
-    mesh = ColoredMesh()
+    mesh = ColoredMesh(); glow = Glow(name)
     rng = random.Random(name)
     def strip(a,b,w,h,col,mat=0,depth=.18):
         x,z = a; u,v = b
@@ -73,7 +81,7 @@ for name,refs in groups.items():
     def oval(x,z,a,b,angle,scale=1):
         c,s = math.cos(angle),math.sin(angle)
         return [(x+scale*(a*c*math.cos(t)-b*s*math.sin(t)),z+scale*(a*s*math.cos(t)+b*c*math.sin(t))) for t in np.arange(24)*math.pi/12]
-    records=[]
+    records=[]; trees=[]
     if name=='seonyu':
         records=list(bridge_footprints([(-20,1),(-20,2)]))
     elif name.startswith('bam'):
@@ -126,8 +134,14 @@ for name,refs in groups.items():
         if name=='sebit':
             mesh.prism(ring,1,6.1,(.53,.5,.44),6)
             continue
+        if name=='seonyu':
+            trees += seonyudo.build(mesh, origin, ring, road_rings, clear, tag_bridge, glow)
+            continue
+        if name=='nodeul':
+            trees += nodeul.build(mesh, origin, ring, tag_bridge, glow)
+            continue
         bam = name.startswith('bam')
-        h = 6.2 if bam else dict(nodeul=12.9,seonyu=14.2,seorae=6.4)[name]
+        h = 6.2 if bam else 6.4
         # Low gravel shelf and sloped banks, kept inside the surveyed outline.
         bank = raw*(.96 if not bam else .99)
         mesh.prism(ring,0,3.1,(.42,.40,.33),6,False)
@@ -139,7 +153,7 @@ for name,refs in groups.items():
         mesh.flat([ring],h,(.28,.42,.22) if bam else (.37,.51,.24),1)
         path = MPath(raw)
         # Aligned island coordinates: longitudinal park axis and transverse axis.
-        angle = {'nodeul':.41,'seonyu':.51,'seorae':-.48}.get(name,0)
+        angle = {'seorae':-.48}.get(name,0)
         c,s=math.cos(angle),math.sin(angle)
         def at(u,v): return (c*u-s*v,s*u+c*v)
         def block(u,v,w,d,lo,hi,col,mat=0):
@@ -150,21 +164,7 @@ for name,refs in groups.items():
                 if path.contains_point((a+b)*.5):
                     strip(a,b,3.1,h+.23,(.74,.67,.53))
                     mesh.column(*a,.42,h,h+1.15,(.95,.82,.52),9,5)
-        if name=='nodeul':
-            block(-168,5,116,65,0,.15,(.58,.72,.36),1)
-            for v in (-33,43): block(-151,v,191,5,0,.25,(.77,.70,.57))
-            for u,v,w,d,y in [(-66,-20,61,42,16),(-75,23,47,26,9),(-122,-49,65,19,7),(48,-25,34,42,7)]:
-                block(u,v,w,d,0,y,(.50,.34,.24),8)
-                block(u,v,w+2,d+2,y,y+.9,(.76,.73,.64))
-                lit(at(u-w/2,v-d/2),at(u+w/2,v-d/2),h+y,.32,2)
-            block(0,-8,86,6,8,9,(.73,.68,.58))
-        if name=='seonyu':
-            for u in (-157,-122,-87,105,140):
-                if not path.contains_point(at(u,0)): continue
-                block(u,0,32,47,0,.5,(.64,.62,.55))
-                for v in (-11,11): block(u,v,28,18,.5,.65,(.24,.45,.42))
-            block(-30,0,47,22,0,7,(.57,.53,.42),8)
-            block(0,30,335,4,0,.3,(.73,.68,.56))
+                    if path.contains_point(a): glow.pool(*a,lambda x,z:h+.1,12,WARM,.13,lambda x,z:path.contains_point((x,z)))
         if name=='seorae':
             for u in (-180,0,168):
                 zs=[v for v in range(-100,105) if path.contains_point(at(u,v))]
@@ -176,8 +176,8 @@ for name,refs in groups.items():
                     mesh.column(*b,2.6,0,h+.3,(.53,.51,.49),6)
                     strip(a,b,5,h+.4,(.59,.48,.37),6,1)
                     lit(a,b,h+1,.18,0)
-        # Clustered, low-poly crown meshes with gaps for paths and bridge decks.
-        step = 12 if bam else 15
+        # The city's own trees (props.js), with gaps for paths and bridge decks.
+        step = 9 if bam else 11
         for xx in range(-365,366,step):
             for zz in range(-245,246,step):
                 x,z=xx+rng.uniform(-5,5),zz+rng.uniform(-5,5)
@@ -185,14 +185,12 @@ for name,refs in groups.items():
                 u,v=x*c+z*s,z*c-x*s
                 X,Z=x+origin[0],z+origin[1]
                 if bam and abs(X+16780+.52*(Z-2263))<26: continue
-                if name=='nodeul' and (abs(u)<34 or (-240<u<82 and abs(v)<64)): continue
-                if name=='seonyu' and ((abs(u)<175 and abs(v)<36) or abs(X+18697+.95*(Z-1749))<27): continue
                 if name=='seorae' and (abs(v)<27 or min(abs(u-i) for i in (-180,0,168))<7): continue
                 if not bam and rng.random()<.27: continue
                 r=rng.uniform(4,10 if bam else 7)
-                g=rng.uniform(.30,.47)
                 if not clear(X,Z,r): continue
-                mesh.lathe(x,z,[(r*.33,h-.2),(r,h+r*.65),(r*.72,h+r*1.36),(.3,h+r*1.58)],5,(g*.62,g,g*.51))
+                shape,tint = rng.choices([(0,3),(0,0),(1,1),(2,6)],[5,4,2,1])[0]
+                trees.append((shape,x,z,h-.1,shape*16+tint,int(10*(3+r*1.1))))
     if name=='sebit':
         def local(x,z): return x-origin[0],z-origin[1]
         for x,z,a,b,y,pal in [(-10691,5234,32,24,23,4),(-10698,5143,21,12,15,5),(-10599,5150,29,20,18,2)]:
@@ -212,7 +210,9 @@ for name,refs in groups.items():
             lit(local(*a),local(*b),6.8,.24,1)
     assert max(map(abs,mesh.x+mesh.z))<639 and mesh.n<65536
     _,_,n,k,binary=pack_colored(mesh,5)
-    out.extend(struct.pack('<iiII',*map(int,origin),n,k))
-    out.extend(binary)
-    print(name,origin,n,k//3)
+    assert glow.mesh.n<65536
+    _,_,gn,gk,light=pack_colored(glow.mesh,5)
+    out.extend(struct.pack('<iiIIIII',*map(int,origin),n,k,len(trees),gn,gk))
+    out.extend(binary); out.extend(bytes(-len(out)%4)); out.extend(pack_trees(trees)); out.extend(light); out.extend(bytes(-len(out)%4))
+    print(name,origin,n,k//3,'light',gn)
 Path('islands.bin').write_bytes(gzip.compress(out,compresslevel=7,mtime=0))

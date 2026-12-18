@@ -452,6 +452,9 @@ def main():
     mid_x = (gx_[1:] + gx_[:-1]) / 2
     mid_z = (gz_[1:] + gz_[:-1]) / 2
     inside = covered(*np.meshgrid(mid_x, mid_z)).ravel()
+    # Seonyudo (islands.bin) runs past the last tile: its cells must not hide it either.
+    mx, mz = np.meshgrid(mid_x, mid_z)
+    inside |= ((mx > -19460 - STEP/2) & (mx < -19200 + STEP/2) & (mz > 1480 - STEP/2) & (mz < 1870 + STEP/2)).ravel()
     itri = np.concatenate((cells[inside], cells[~inside])).ravel()
     underlay_count = int(inside.sum()) * 6
     raw = (b"LQB3" + int(nv).to_bytes(4, "little") + int(len(itri)).to_bytes(4, "little")
