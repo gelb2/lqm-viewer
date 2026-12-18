@@ -159,8 +159,10 @@ const SLOT_RE = new RegExp(`\\b(${Object.keys(SLOT_REF).join('|')})\\b`, 'g');
 export const dynWGSL = code => code.replace(SLOT_RE, n => `G.L[${SLOT_REF[n][0]}].${SLOT_REF[n][1]}`);
 const GLSL_SLOTS = `uniform vec4 uL[${LIGHT_VEC4S}];\n` + Object.entries(SLOT_REF).map(([n, [i, c]]) => `#define ${n} uL[${i}].${c}`).join('\n') + '\n';
 
-// palette frame colours (textures.py DISTRICT_PALETTE order, then hanok)
-export const FRAMES = ['#e6e3da', '#4b504e', '#dcd9cf', '#33393b', '#3c4244', '#2a3034', '#7d6a50', '#4c5c63', '#59646a', '#59605f', '#4d575b', '#555b58', '#4a3324'].map(lin);
+// palette frame colours (textures.py WALL_FINISHES order, then hanok)
+export const FRAMES = ['#e6e3da', '#4b504e', '#dcd9cf', '#33393b', '#3c4244', '#2a3034', '#7d6a50', '#4c5c63', '#59646a', '#59605f', '#4d575b', '#555b58',
+  '#4a4339', '#394247', '#5a5f5f', '#4a4c49', '#262b2f', '#48535a', '#26363f', '#223033', '#332b23', '#5f6563', '#655e52', '#3f4141', '#d6cfc2',
+  '#4a3324'].map(lin);
 export const FAM_COVER = [0.22, 0.45, 0.44, 0.78, 0.06, 0.0, 0.0, 0.0];   // make_lqm.py FAM_COVER
 export const GLASS_ALB = [0.055, 0.065, 0.075];                         // make_lqm.py GLASS_ALB
 

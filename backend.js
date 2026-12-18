@@ -264,7 +264,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let wuv = i.fac.xy * 655.35 - vec2<f32>(16.0, 8.0);      // bays, storeys
   let fw = fwidth(wuv); let gx = dpdx(wuv); let gy = dpdy(wuv); let relX = dpdx(i.rel); let relY = dpdy(i.rel);
   let tP = select(wuv / 3.0, wuv / vec2<f32>(5.0, 3.0), fam == 5u);
-  let cWall = textureSampleGrad(tWalls, atlasSamp, tP, clamp(matId, 0, 12), dpdx(tP), dpdy(tP)).rgb;
+  let cWall = textureSampleGrad(tWalls, atlasSamp, tP, clamp(matId, 0, 25), dpdx(tP), dpdy(tP)).rgb;
   let ruv = i.fac.xy * 3276.75;                              // metres (+640)
   let roofP = select(ruv / 8.0, ruv / 4.0, matId >= 28);
   let cRoof = textureSampleGrad(tRoofs, atlasSamp, roofP, clamp(matId - 12, 0, 21), dpdx(roofP), dpdy(roofP)).rgb;
@@ -1228,7 +1228,7 @@ void main() {
   vec2 wuv = vFac.xy * 655.35 - vec2(16.0, 8.0);
   vec2 fw = fwidth(wuv), gx = dFdx(wuv), gy = dFdy(wuv); vec3 relX = dFdx(vRel), relY = dFdy(vRel);
   vec2 tP = fam == 5u ? wuv / vec2(5.0, 3.0) : wuv / 3.0;
-  vec3 cWall = textureGrad(uWalls, vec3(tP, float(clamp(matId, 0, 12))), dFdx(tP), dFdy(tP)).rgb;
+  vec3 cWall = textureGrad(uWalls, vec3(tP, float(clamp(matId, 0, 25))), dFdx(tP), dFdy(tP)).rgb;
   vec2 ruv = vFac.xy * 3276.75;
   vec2 roofP = matId >= 28 ? ruv / 4.0 : ruv / 8.0;
   vec3 cRoof = textureGrad(uRoofs, vec3(roofP, float(clamp(matId - 12, 0, 21))), dFdx(roofP), dFdy(roofP)).rgb;

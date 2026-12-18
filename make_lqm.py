@@ -210,7 +210,14 @@ def resolve_building(it):
     home = TX.low_home(it)
     tone = TX.hash_id("roof" + rid)
     seed = TX.hash_id("seed" + rid) % 1024
-    wall_layer = TX.WALL_HANOK if roof == "hanok" else style
+    zone = it.get("_zone")
+    if zone is None: zone = _zone_single(it)
+    floors = int(it.get("floors") or 0)
+    if floors <= 0:
+        floors = max(1, int(round(float(it.get("heightM") or 6.0) / 3.2)))
+    area = abs(ring_area2(outer)) / 2.0
+    fam, gf = facade_family(it, style, roof, zone, area)
+    wall_layer = TX.WALL_HANOK if roof == "hanok" else TX.wall_finish(it, zone, style, fam, gf, floors, area)
     shape = "flat"; rise = 0.0; fr = None
     if roof == "hanok": shape = "hip"
     elif roof == "pitched": shape = "gable"
@@ -235,21 +242,125 @@ def resolve_building(it):
         elif home: ti = 5 if (tone % 4) < 2 else 3 + (tone % 2)
         else: ti = TX.hash_id(rid) % 3
         roof_mid = 12 + TX.ROOF_TILE + ti
-    fam, gf = facade_family(it, style, roof)
-    return {"outer": outer, "holes": holes, "style": style, "wall_layer": wall_layer, "roof_mid": roof_mid,
+    return {"outer": outer, "holes": holes, "style": style, "zone": zone, "wall_layer": wall_layer, "roof_mid": roof_mid,
             "seed": seed, "shape": shape, "rise": rise, "frame": fr, "fam": fam, "gf": gf}
 
 TRADING = re.compile('근린|판매|업무|숙박|위락|의료')
-def facade_family(it, style, roof):
-    """Window family and ground-floor treatment from the register: use, role, floors, year, shops."""
+
+# ---- inferred Seoul use zones ----------------------------------------------------------------------
+# Approximate the statutory use-zone character (centre/general/neighbourhood commercial, semi-residential,
+# residential classes, semi-industrial, distribution, exclusive housing) from the surveyed building stock:
+# local floor-area density, coverage, floor count, trading share and tall-building share over a 240 m window.
+# Official parcel zoning is not in the source tiles, so this is a density proxy used only to steer materials
+# and facade families; it is not presented as an official zoning map.
+ZONE_CELL = 80.0
+ZONE_GRID = 12
+
+def _zone_density(it):
+    ring = it.get("ring") or []
+    if len(ring) < 3: return None
+    area = abs(ring_area2(ring)) / 2.0
+    if area <= 0.0: return None
+    role = it.get("role") or ""
+    use = it.get("use") or ""
+    floors = int(it.get("floors") or 0)
+    height = float(it.get("heightM") or 0) or 6.0
+    if floors <= 0: floors = max(1, int(round(height / 3.2)))
+    trading = bool(it.get("shops")) or bool(TRADING.search(use)) or role in ("retail", "commercial")
+    industrial = role == "industrial" or (TX.building_style(it) == 8 and not trading and role not in ("retail", "commercial"))
+    residential = role in ("house", "apartments", "residential", "dormitory") or ("주택" in use or "아파트" in use)
+    tall = floors >= 10 or height >= 24.0
+    pt = it.get("point") or ring[0]
+    ix = int(np.clip(math.floor((pt[0] + 480.0) / ZONE_CELL), 0, ZONE_GRID - 1))
+    iz = int(np.clip(math.floor((pt[1] + 480.0) / ZONE_CELL), 0, ZONE_GRID - 1))
+    return area, floors, trading, industrial, residential, tall, role, ix, iz
+
+def _zone_pick(area, floors, trading, industrial, residential, tall, role, ix, iz, fa, ar, tr, tl, apt, hs):
+    land = (min(ZONE_GRID, iz + 2) - max(0, iz - 1)) * (min(ZONE_GRID, ix + 2) - max(0, ix - 1)) * ZONE_CELL * ZONE_CELL
+    def local(arr):
+        return float(arr[max(0, iz - 1):min(ZONE_GRID, iz + 2), max(0, ix - 1):min(ZONE_GRID, ix + 2)].sum())
+    fsum = local(fa); asum = local(ar)
+    far = fsum / land
+    avgf = fsum / max(asum, 1.0)
+    trsh = local(tr) / max(fsum, 1.0)
+    tlsh = local(tl) / max(fsum, 1.0)
+    aptsh = local(apt) / max(fsum, 1.0)
+    hssh = local(hs) / max(fsum, 1.0)
+    if industrial:
+        return TX.ZONE_SEMI_IND
+    if role == "apartments":
+        if trsh >= 0.22 and floors < 15: return TX.ZONE_SEMI_RES
+        return TX.ZONE_RES3 if (floors >= 8 or far >= 2.2 or aptsh >= 0.30) else TX.ZONE_RES2
+    if residential and floors >= 5 and not trading:
+        return TX.ZONE_RES3 if (floors >= 10 or far >= 2.5) else TX.ZONE_RES2
+    if trading or role in ("retail", "commercial"):
+        if floors <= 5 and area >= 900.0 and trsh >= 0.20: return TX.ZONE_DIST_COMM
+        if far >= 3.2 and tlsh >= 0.22 and floors >= 10: return TX.ZONE_CENTER_COMM
+        if far >= 2.4 and tlsh >= 0.16 and (floors >= 7 or avgf >= 2.8): return TX.ZONE_GENERAL_COMM
+        if avgf >= 3.0 and floors >= 5 and far >= 1.8: return TX.ZONE_GENERAL_COMM
+        return TX.ZONE_NEAR_COMM if floors <= 6 else TX.ZONE_GENERAL_COMM
+    if floors >= 10 or (tall and far >= 2.4):
+        return TX.ZONE_CENTER_COMM if (far >= 3.2 and tlsh >= 0.22) else TX.ZONE_GENERAL_COMM
+    if floors >= 5:
+        if trsh >= 0.12: return TX.ZONE_SEMI_RES
+        return TX.ZONE_RES3 if (hssh >= 0.25 or aptsh >= 0.25) else TX.ZONE_GENERAL_COMM
+    if residential:
+        if far < 0.55 and avgf <= 1.8 and hssh >= 0.45: return TX.ZONE_EXCLUSIVE
+        if floors <= 3 and far < 1.1: return TX.ZONE_RES1
+        return TX.ZONE_RES2
+    return TX.ZONE_RES1 if floors <= 3 else TX.ZONE_RES2
+
+def assign_zones(items):
+    """Tag every building item with `_zone` (TX.ZONE_*) from a 3 x 3 cell density window."""
+    if not items: return items
+    sh = (ZONE_GRID, ZONE_GRID)
+    ar = np.zeros(sh); fa = np.zeros(sh); tr = np.zeros(sh); tl = np.zeros(sh); apt = np.zeros(sh); hs = np.zeros(sh)
+    rows = []
+    for it in items:
+        a = _zone_density(it)
+        rows.append(a)
+        if a is None: continue
+        area, floors, trading, industrial, residential, tall, role, ix, iz = a
+        f = area * min(floors, 50)
+        ar[iz, ix] += area; fa[iz, ix] += f
+        if trading: tr[iz, ix] += f
+        if tall: tl[iz, ix] += f
+        if role == "apartments": apt[iz, ix] += f
+        elif residential: hs[iz, ix] += f
+    for it, a in zip(items, rows):
+        if a is None: continue
+        area, floors, trading, industrial, residential, tall, role, ix, iz = a
+        it["_zone"] = _zone_pick(area, floors, trading, industrial, residential, tall, role, ix, iz, fa, ar, tr, tl, apt, hs)
+    return items
+
+def _zone_single(it):
+    """Fallback for a building baked outside its tile (neighbouring AO footprints, standalone tiles)."""
+    a = _zone_density(it)
+    if a is None: return TX.ZONE_RES2
+    area, floors, trading, industrial, residential, tall, role, ix, iz = a
+    if industrial: return TX.ZONE_SEMI_IND
+    if role == "apartments": return TX.ZONE_RES3 if floors >= 8 else TX.ZONE_RES2
+    if trading or role in ("retail", "commercial"):
+        if floors <= 5 and area >= 900.0: return TX.ZONE_DIST_COMM
+        return TX.ZONE_GENERAL_COMM if floors >= 7 else TX.ZONE_NEAR_COMM
+    if floors >= 10: return TX.ZONE_GENERAL_COMM
+    if residential and floors <= 3: return TX.ZONE_RES1
+    return TX.ZONE_RES2
+
+def facade_family(it, style, roof, zone=None, area=0.0):
+    """Window family and ground-floor treatment from the register and inferred use zone."""
+    if zone is None: zone = _zone_single(it)
     use = it.get("use") or ""; role = it.get("role") or ""
     floors = int(it.get("floors") or 0); year = int(it.get("year") or 0)
     trading = bool(it.get("shops")) or bool(TRADING.search(use)) or role in ("retail", "commercial")
+    commercial_zone = zone in (TX.ZONE_CENTER_COMM, TX.ZONE_GENERAL_COMM, TX.ZONE_SEMI_RES)
     if roof == "hanok": return FAM_HANOK, GF_SAME
     if style == 8: return FAM_SHED, GF_SAME
-    if style in (9, 10, 11): return FAM_APT, (GF_SHOP if trading else GF_SAME)
-    if role == "apartments" and floors >= 5: return FAM_APT, GF_SAME
+    if style in (9, 10, 11): return FAM_APT, (GF_SHOP if trading and zone in (TX.ZONE_SEMI_RES, TX.ZONE_CENTER_COMM, TX.ZONE_GENERAL_COMM) else GF_SAME)
+    if role == "apartments" and floors >= 5: return FAM_APT, (GF_SHOP if trading and zone in (TX.ZONE_SEMI_RES, TX.ZONE_CENTER_COMM, TX.ZONE_GENERAL_COMM) else GF_SAME)
     if style in (5, 7) and floors >= 3: return FAM_CURTAIN, (GF_SHOP if trading else GF_SAME)
+    if commercial_zone and floors >= 8 and role not in ("apartments", "house") and year >= 1995:
+        return (FAM_CURTAIN if (zone == TX.ZONE_CENTER_COMM and (year >= 2000 or style in (3, 4))) else FAM_OFFICE), (GF_SHOP if trading else GF_SAME)
     if trading and floors >= 3 and "주택" not in use: return FAM_OFFICE, GF_SHOP
     if "공동주택" in use and floors >= 4 and year >= 1995: return FAM_HOUSE, GF_PILOTI
     if trading: return FAM_HOUSE, GF_SHOP
@@ -530,7 +641,9 @@ def ao_neighbours(tx, tz):
             if "structures" not in layers or "elevation" not in layers: continue
             layers = drop_landmark_buildings(filter_sensitive_layers(layers, tx + dx, tz + dz))
             ter = Terrain(layers["elevation"])
-            for it in (layers["structures"] or {}).get("buildings") or []:
+            nb_buildings = (layers["structures"] or {}).get("buildings") or []
+            assign_zones(nb_buildings)
+            for it in nb_buildings:
                 g = building_geometry(it, ter)
                 if not g: continue
                 ring = [(x + dx * 960.0, z + dz * 960.0) for x, z in g["info"]["outer"]]
@@ -2719,7 +2832,9 @@ def bake_tile(job):
     tx, tz = [int(x) for x in td.split("_")]
     layers = drop_landmark_buildings(filter_sensitive_layers(layers, tx, tz))
     CUR_ORIGIN[0], CUR_ORIGIN[1] = tx * 960 + 480.0, tz * 960 + 480.0
-    boxes = building_boxes((layers.get("structures") or {}).get("buildings") or [], terrain, WALL_AVG, ROOF_AVG)
+    buildings = (layers.get("structures") or {}).get("buildings") or []
+    assign_zones(buildings)
+    boxes = building_boxes(buildings, terrain, WALL_AVG, ROOF_AVG)
     parts = build_leaf_payload(layers, terrain, boxes, tx, tz)
     payload, pc, bb = pack_payload(parts, 0, tx, tz)
 

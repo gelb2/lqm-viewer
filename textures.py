@@ -1,12 +1,10 @@
-"""Original LocationQuest facade texture generator ported to offline numpy baking.
-
-Faithful port of `game-map/src/world-real/facade-material.js` (facadeTile,
-wallPattern) + `mapped/spatial.js` (hashId, buildingStyle, districtPalette) +
-`mapped/facade-grid.js` (facadeGrid, facadeWindow). Outputs a gzip-able atlas
-blob with two RGBA8 sRGB texture arrays (wall surfaces 512px x 13 layers, roofs
-256px x 22 layers) with full mip chains built in linear light, plus linear average
-colours per layer for the far box LOD. Windows are not painted: the building shader
-lays them out per wall from the bay/storey coordinates baked into each vertex.
+"""Facade texture atlas generator. The district palettes and wall patterns are ported from
+LocationQuest (`game-map/src/world-real/facade-material.js`, `mapped/spatial.js`) and extended
+with Seoul wall finishes: stone, precast concrete, metal panels, curtain-wall glass, muted tile
+and brick. Outputs a gzip-able atlas blob with two RGBA8 sRGB texture arrays (wall surfaces 512px
+x 26 layers, roofs 256px x 22 layers) with full mip chains built in linear light, plus linear
+average colours per layer for the far box LOD. Windows are not painted: the building shader lays
+them out per wall from the bay/storey coordinates baked into each vertex.
 """
 import math, re, gzip, struct
 import numpy as np
@@ -15,9 +13,9 @@ FACADE_GRID = {'size': 128, 'width': 12.0, 'height': 9.6, 'rows': 3, 'columns': 
 FACADE_SKIRT = 1.2
 
 DISTRICT_PALETTE = [
-    {'facade': '#965a4b', 'roof': '#5f8a66', 'trim': '#cbb79a', 'pattern': 'brick', 'frame': '#e6e3da'},
+    {'facade': '#8b6b5d', 'roof': '#5f8a66', 'trim': '#cbb79a', 'pattern': 'brick', 'frame': '#e6e3da'},
     {'facade': '#c6bfac', 'roof': '#67896c', 'trim': '#a89f8b', 'pattern': 'tile', 'frame': '#4b504e'},
-    {'facade': '#7a4a40', 'roof': '#6f7a70', 'trim': '#b79f86', 'pattern': 'brick', 'frame': '#dcd9cf'},
+    {'facade': '#7a685f', 'roof': '#6f7a70', 'trim': '#b79f86', 'pattern': 'brick', 'frame': '#dcd9cf'},
     {'facade': '#a7a59f', 'roof': '#7d807b', 'trim': '#8b8983', 'pattern': 'stone', 'frame': '#33393b'},
     {'facade': '#dcd6c8', 'roof': '#8b8e88', 'trim': '#b9a78b', 'pattern': 'stucco', 'frame': '#3c4244'},
     {'facade': '#59626a', 'roof': '#83878a', 'trim': '#3f474d', 'pattern': 'glass', 'frame': '#2a3034'},
@@ -28,18 +26,43 @@ DISTRICT_PALETTE = [
     {'facade': '#d6d8d6', 'roof': '#878c8e', 'trim': '#bcc2c3', 'pattern': 'tower', 'accent': '#7d929b', 'frame': '#4d575b'},
     {'facade': '#e0dcd2', 'roof': '#8b8f88', 'trim': '#c9c4b5', 'pattern': 'tower', 'accent': '#8a8f7c', 'frame': '#555b58'},
 ]
+# Finishes 12..24: Seoul non-residential and apartment palettes. The bright red-brick district
+# finishes stay behind the first twelve and are only chosen for low-rise houses (wall_finish).
+EXTRA_FINISHES = [
+    {'facade': '#cfc6b4', 'roof': '#8c908b', 'trim': '#b5a88f', 'pattern': 'stone', 'frame': '#4a4339'},   # 12 warm limestone
+    {'facade': '#aeb3b3', 'roof': '#838b8e', 'trim': '#8f9798', 'pattern': 'stone', 'frame': '#394247'},   # 13 granite
+    {'facade': '#d4cfc3', 'roof': '#8d918d', 'trim': '#b8b1a2', 'pattern': 'stucco', 'frame': '#5a5f5f'},  # 14 ivory concrete
+    {'facade': '#a7a196', 'roof': '#838780', 'trim': '#8f8a7e', 'pattern': 'stucco', 'frame': '#4a4c49'},  # 15 warm concrete
+    {'facade': '#62686c', 'roof': '#73797b', 'trim': '#4e5559', 'pattern': 'panel', 'frame': '#262b2f'},   # 16 dark metal panel
+    {'facade': '#b9c1c4', 'roof': '#8a9194', 'trim': '#9ba4a7', 'pattern': 'panel', 'frame': '#48535a'},   # 17 silver panel
+    {'facade': '#526b7a', 'roof': '#7d878b', 'trim': '#415966', 'pattern': 'glass', 'frame': '#26363f'},   # 18 blue curtain wall
+    {'facade': '#43585b', 'roof': '#7c8786', 'trim': '#34484b', 'pattern': 'glass', 'frame': '#223033'},   # 19 green glass
+    {'facade': '#6e6253', 'roof': '#86857d', 'trim': '#584f43', 'pattern': 'glass', 'frame': '#332b23'},   # 20 bronze glass
+    {'facade': '#d8d4c8', 'roof': '#8f938e', 'trim': '#bfb9ab', 'pattern': 'tile', 'frame': '#5f6563'},    # 21 white tile
+    {'facade': '#bfb199', 'roof': '#878b83', 'trim': '#a59880', 'pattern': 'tile', 'frame': '#655e52'},    # 22 beige tile
+    {'facade': '#8a8379', 'roof': '#7d827e', 'trim': '#716b62', 'pattern': 'brick', 'frame': '#3f4141'},   # 23 grey brick
+    {'facade': '#816c5f', 'roof': '#7d817b', 'trim': '#6e5a4e', 'pattern': 'brick', 'frame': '#d6cfc2'},   # 24 muted brown brick
+]
+WALL_FINISHES = DISTRICT_PALETTE + EXTRA_FINISHES
 FLAT_COLORS = ['#668b72', '#d5d1c4', '#98948b', '#98948b']        # lowHome flat roofs
 TILE_COLORS = ['#4a545c', '#7b4b3a', '#3f5d68', '#b15741', '#904937', '#616873']  # pitched roofs
 
 # layer ids / material ids shared with make_lqm.py and backend.js
-WALL_LAYERS = 13           # 0..11 districtPalette, 12 hanok
-WALL_HANOK = 12
+WALL_HANOK = len(WALL_FINISHES)   # 25
+WALL_LAYERS = WALL_HANOK + 1      # 26
 ROOF_FLAT_PAL = 0          # 0..11  (matId 12..23)
 ROOF_FLAT_HOME = 12        # 12..15 (matId 24..27)
 ROOF_TILE = 16             # 16..21 (matId 28..33)
 ROOF_LAYERS = 22
 WALL_SIZE = 512
 ROOF_SIZE = 256
+
+# Inferred statutory-style Seoul use zones (assign_zones in make_lqm.py). They drive materials and
+# facade families; they are a density inference from the surveyed buildings, not parcel zoning.
+ZONE_EXCLUSIVE, ZONE_RES1, ZONE_RES2, ZONE_RES3, ZONE_SEMI_RES, ZONE_NEAR_COMM, ZONE_GENERAL_COMM, ZONE_CENTER_COMM, ZONE_DIST_COMM, ZONE_SEMI_IND, ZONE_GREEN = range(11)
+ZONE_NAMES = ['제1·2종 전용주거', '제1종 일반주거', '제2종 일반주거', '제3종 일반주거', '준주거',
+              '근린상업', '일반상업', '중심상업', '유통상업', '준공업', '녹지']
+FAM_HOUSE, FAM_APT, FAM_OFFICE, FAM_CURTAIN, FAM_SHED, FAM_HANOK, FAM_BLANK = range(7)
 
 
 def hash_id(s):
@@ -59,7 +82,8 @@ def low_home(item):
 
 
 def building_style(item):
-    """Verbatim port of mapped/spatial.js buildingStyle()."""
+    """Port of mapped/spatial.js buildingStyle(); `facade` names the style outright (make_gap_tiles.py)."""
+    if item.get('facade') is not None: return int(item['facade'])
     rid = str(item.get('id') or '')
     role = item.get('role') or ''
     point = item.get('point') or [0, 0]
@@ -190,10 +214,45 @@ def _wall_pattern(c, pal, size):
             line(hash_id('drip' + str(at)) % size, 0, 0.7, 20 + hash_id('run' + str(at)) % 60, '#5a4f3c16')
 
 
+def wall_finish(item, zone, style, fam, gf=0, floors=0, area=0.0):
+    """Wall finish layer for a building from its inferred Seoul use zone and building type.
+    Legacy brick finishes 0/2 are confined to low-rise houses; shops, offices, apartments and
+    large buildings draw from stone, concrete, metal panel, curtain-wall glass and muted tile/brick."""
+    if item.get('facade') is not None:
+        return max(0, min(WALL_HANOK - 1, int(item['facade'])))
+    rid = str(item.get('id') or '')
+    def pick(opts):
+        return opts[hash_id('finish|' + rid) % len(opts)]
+    if fam == FAM_SHED:
+        return pick((16, 8, 17, 15, 13, 21))
+    if fam == FAM_CURTAIN:
+        if zone in (ZONE_EXCLUSIVE, ZONE_RES1, ZONE_RES2, ZONE_RES3):
+            return pick((4, 12, 14, 21, 22, 1))
+        return pick((5, 7, 18, 19, 20, 8, 17, 16, 13))
+    if fam == FAM_APT:
+        return pick((9, 10, 11, 1, 4, 12, 13, 14, 21, 22, 15))
+    if fam == FAM_OFFICE:
+        if zone in (ZONE_CENTER_COMM, ZONE_GENERAL_COMM, ZONE_SEMI_RES, ZONE_DIST_COMM, ZONE_SEMI_IND):
+            return pick((3, 8, 12, 13, 14, 15, 16, 17, 21, 5, 7, 18, 20, 9, 10, 11))
+        return pick((3, 12, 14, 15, 21, 4, 13, 8, 1))
+    # FAM_HOUSE / FAM_BLANK
+    if floors >= 5 or area >= 600.0:
+        return pick((1, 4, 12, 14, 15, 21, 22, 13, 23, 24, 3))
+    if zone == ZONE_GREEN:
+        return pick((4, 6, 15, 21, 22, 23, 24, 12))
+    if gf == 1 or zone in (ZONE_NEAR_COMM, ZONE_GENERAL_COMM, ZONE_CENTER_COMM, ZONE_DIST_COMM):
+        if floors >= 3:
+            return pick((1, 3, 4, 6, 8, 12, 14, 15, 21, 22, 23, 24, 13, 16))
+        return pick((1, 4, 6, 12, 14, 15, 21, 22, 23, 24, 3, 13))
+    if zone in (ZONE_RES3, ZONE_SEMI_RES):
+        return pick((1, 4, 12, 14, 15, 21, 22, 13, 6))
+    return pick((4, 6, 1, 12, 14, 15, 21, 22, 23, 24, 0, 2))
+
+
 def wall_surface(index, size=WALL_SIZE):
     """Wall surface only (no painted windows or storey trims): the shader lays windows out per wall.
     The tile covers 3 bays x 3 storeys (~10 m x 9 m), close to the original 12 m x 9.6 m scale."""
-    pal = DISTRICT_PALETTE[index]
+    pal = WALL_FINISHES[index]
     g = FACADE_GRID
     c = Canvas(size, pal['facade'])
     _wall_pattern(c, pal, g['size'])
@@ -332,7 +391,7 @@ def mip_chain(rgb8):
 def build_atlas(horizon=None):
     """Returns (stored_bytes_gz, raw_bytes, meta). `horizon` = optional day horizon band panorama
     {w, h, levels (count), elMin, elMax, mips: [RGBA8 sRGB bytes per level]} appended after the arrays."""
-    wall_rgb = [wall_surface(i) for i in range(12)] + [hanok_tile()]
+    wall_rgb = [wall_surface(i) for i in range(WALL_HANOK)] + [hanok_tile()]
     roof_rgb = ([flat_roof_tile(DISTRICT_PALETTE[i]['roof'], 100 + i) for i in range(12)]
                 + [flat_roof_tile(FLAT_COLORS[i], 200 + i) for i in range(4)]
                 + [tile_roof_tile(TILE_COLORS[i]) for i in range(6)])
