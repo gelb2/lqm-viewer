@@ -18,8 +18,8 @@ let decks = 0, litCells = 0, forestCells = 0;
 for (const {entry,parts,meshes} of tiles) {
   const covers = meshes.filter(m=>m.kind===6);
   assert.equal(covers.length,1,entry.key);
-  assert.equal(covers[0].bytes.length,128*128);
-  for (const cell of covers[0].bytes) {
+  assert.equal(covers[0].bytes.length,2*128*128);
+  for (const cell of covers[0].bytes.subarray(0,128*128)) {
     if (cell & 15) litCells++;
     if (cell >> 4) forestCells++;
   }
@@ -56,3 +56,31 @@ assert.ok(decks>0);
 assert.ok(litCells>0 && forestCells>0);
 console.log({litCells,forestCells});
 console.log(tiles.length+' surface pairs checked, '+decks+' asphalt vertices retained');
+
+// S2 and overview boxes store twelve 16-byte vertices per building.
+// Check the complete vertex payload, allowing one quantization step at thresholds.
+let retained = 0, biggest = 0;
+for (const {entry,parts,meshes} of tiles) {
+  const far = new Set();
+  const key = (bytes,i) => Buffer.from(bytes.subarray(i,i+192)).toString('base64');
+  for (const m of meshes.filter(m => m.kind === 1)) {
+    for (let i=0; i<m.count*16; i+=192) far.add(key(m.bytes,i));
+  }
+  let added = 0;
+  for (const p of parts.filter(p => p.kind === 1 && p.scale === 2)) {
+    const bytes = await reader.fetchPartBytes(entry,p);
+    const dv = new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+    for (let i=0; i<p.count*16; i+=192) {
+      const span = (a,b) => dv.getUint16(i+b,true)-dv.getUint16(i+a,true);
+      const h = span(2,66)*1024/65535;
+      const area = span(0,16)*span(4,36)*(entry.qRange/65535)**2;
+      if (h>=24.02 || (h>=15.02 && area>=302) || area>=703) {
+        assert.ok(far.has(key(bytes,i)),entry.key);
+        retained++;
+        if(h<39.98 && area<698) added++;
+      }
+    }
+  }
+  if (added>biggest) { biggest=added; console.log(entry.key,added,entry.centerX,entry.centerZ); }
+}
+console.log(retained,'skyline boxes matched');

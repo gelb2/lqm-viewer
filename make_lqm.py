@@ -1,3 +1,4 @@
+from functools import lru_cache
 import sys, os, gzip, json, struct, math, time, zlib, hashlib, re
 sys.stdout.reconfigure(encoding="utf-8")
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -154,15 +155,15 @@ class ColorBoxBuilder:
     def __init__(self, half, scale=0):
         self.half = half; self.scale = scale; self.chunks = []; self._new()
     def _new(self):
-        self.x = []; self.y = []; self.z = []; self.rgb = []; self.idx = []; self.n = 0
-    def add(self, xs, ys, zs, rgbs, tris):
+        self.x = []; self.y = []; self.z = []; self.rgb = []; self.words = []; self.idx = []; self.n = 0
+    def add(self, xs, ys, zs, rgbs, tris, word):
         xs = np.asarray(xs); ys = np.asarray(ys); zs = np.asarray(zs); rgbs = np.asarray(rgbs, dtype=np.float64)
         tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
         if len(xs) == 0 or len(tris) == 0: return
         if self.n + len(xs) > CHUNK_V:
             self.flush(); base = 0
         else: base = self.n
-        self.x.append(xs); self.y.append(ys); self.z.append(zs); self.rgb.append(rgbs)
+        self.x.append(xs); self.y.append(ys); self.z.append(zs); self.rgb.append(rgbs); self.words.append(word)
         self.idx.append((tris + base).astype(np.uint16).ravel())
         self.n += len(xs)
     def flush(self):
@@ -171,7 +172,7 @@ class ColorBoxBuilder:
         idx = np.concatenate(self.idx); n = len(x)
         pos = np.stack([quant(x, self.half), qy(y), quant(z, self.half), np.zeros(n, dtype=np.uint16)], axis=1).astype("<u2")
         c16 = np.clip(np.rint(rgb * 65535.0), 0, 65535).astype(np.uint16)
-        fac = np.stack([c16[:, 0], c16[:, 1], c16[:, 2], np.full(n, 2, dtype=np.uint16)], axis=1).astype("<u2")
+        fac = np.stack([c16[:, 0], c16[:, 1], c16[:, 2], np.repeat(np.asarray(self.words, dtype=np.uint16), 12)], axis=1).astype("<u2")
         data = np.concatenate([pos, fac], axis=1).astype("<u2").tobytes() + idx.astype("<u2").tobytes()
         self.chunks.append((1, 1, n, len(idx), data, self.scale))
         self._new()
@@ -272,18 +273,29 @@ def building_boxes(items, terrain, wall_avg, roof_avg):
         cov = FAM_COVER[info["fam"]]
         wrgb = (np.asarray(wall_avg[info["wall_layer"]]) * tint_of(info["seed"]) * (1.0 - cov) + GLASS_ALB * cov).tolist()
         rrgb = roof_avg[info["roof_mid"] - 12]
-        out.append((x0, x1, z0, z1, baseY - 0.3, baseY + h, wrgb, rrgb))
+        # Same class and transition seed on all 12 vertices, at every scale.
+        area, height = (x1-x0)*(z1-z0), h + 0.3
+        if area >= 700 or height >= 24 or (area >= 300 and height >= 15):
+            last = 3
+        elif area >= 200:
+            last = 2
+        elif area >= 50 or height >= 12:
+            last = 1
+        else:
+            last = 0
+        word = 2 | ((info["seed"] & 63) << 2) | (last << 8)
+        out.append((x0, x1, z0, z1, baseY - 0.3, baseY + h, wrgb, rrgb, word))
     return out
 
 def box_mesh(boxes, half, scale=0):
     bb = ColorBoxBuilder(half, scale)
-    for (x0, x1, z0, z1, base, top, wrgb, rrgb) in boxes:
+    for (x0, x1, z0, z1, base, top, wrgb, rrgb, word) in boxes:
         xs = np.array([x0, x1, x1, x0, x0, x1, x1, x0, x0, x1, x1, x0], dtype=np.float64)
         zs = np.array([z0, z0, z1, z1, z0, z0, z1, z1, z0, z0, z1, z1], dtype=np.float64)
         ys = np.array([base, base, base, base, top, top, top, top, top, top, top, top], dtype=np.float64)
         rgbs = np.array([wrgb] * 8 + [rrgb] * 4, dtype=np.float64)
         tris = np.array([[0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7], [8, 9, 10], [8, 10, 11]], dtype=np.int64)
-        bb.add(xs, ys, zs, rgbs, tris)
+        bb.add(xs, ys, zs, rgbs, tris, word)
     return bb.finish()
 
 def add_roof(fb, info, outer, baseY, storey_h, roof_y, top_y):
@@ -439,6 +451,7 @@ AO_DIRS = np.radians(np.linspace(-78.0, 78.0, 13))
 AO_STEPS = 1.38 ** np.arange(16)
 AO_LEVELS = np.array([0.5, 2.0, 4.0, 7.0, 11.0, 16.0, 24.0, 35.0, 50.0, 75.0, 110.0])
 
+@lru_cache(maxsize=1)
 def ao_neighbours(tx, tz):
     """(footprint ring in this tile's frame, top) of the buildings of the eight tiles round this one."""
     out = []
@@ -459,7 +472,7 @@ def ao_neighbours(tx, tz):
                 g = building_geometry(it, ter)
                 if not g: continue
                 ring = [(x + dx * 960.0, z + dz * 960.0) for x, z in g["info"]["outer"]]
-                if min(max(abs(x), abs(z)) for x, z in ring) > AO_EXT: continue
+                if min(x for x,z in ring)>AO_EXT or max(x for x,z in ring)<-AO_EXT or min(z for x,z in ring)>AO_EXT or max(z for x,z in ring)<-AO_EXT: continue
                 out.append((ring, g["roof_y"] + 0.5 * (g["top_y"] - g["roof_y"])))
     return out
 
@@ -842,7 +855,8 @@ M_LAMP, M_BRIDGE = 9, 10                   # bridge lamp head (glows at night), 
 # their caps and the deck's underside (uplights from the waterline), arch ribs (floodlit). Their vertices carry, in the
 # word that holds a packed normal elsewhere, the bridge's palette * 256 + the height within the part (0 foot, 255 top).
 M_GIRDER, M_PIER, M_ARCH = 11, 12, 13
-BRIDGE_MATS = (M_BRIDGE, M_GIRDER, M_PIER, M_ARCH)
+M_JET = 14
+BRIDGE_MATS = (M_BRIDGE, M_GIRDER, M_PIER, M_ARCH, M_JET)
 # Night palettes (backend.js BRIDGE_PAL): 0 warm white, 1 cool white, 2 gold, 3 blue, 4 violet, 5 cyan, 6 teal-green,
 # 7 amber, 8 rainbow drifting along the deck, 9 red. After how Seoul's Han river bridges are lit, roughly.
 BRIDGE_PALETTE = {
@@ -1032,7 +1046,7 @@ def cross_sections(ring, c, ax, s):
     hits.sort()
     return [(hits[i], hits[i + 1]) for i in range(0, len(hits) - 1, 2)]
 
-ARCHES = {"서강대교": dict(span=150.0, rise=27.0, col=ARCH_RED)}
+ARCHES = {"양화대교": dict(span=112.0, rise=20.0, col=(.84,.86,.82), twin=True), "서강대교": dict(span=150.0, rise=27.0, col=ARCH_RED)}
 ARCH_SITES = {}     # name -> (centre x, z, axis) in world metres, found once over the whole river
 CUR_ORIGIN = [0.0, 0.0]
 
@@ -1226,7 +1240,7 @@ def build_bridges(cm, items, terrain, bodies):
         if area < 4.0: continue
         xs = [p[0] for p in ring]; zs = [p[1] for p in ring]
         decks.append(dict(it=it, ring=ring, y=float(y), area=area, bb=(min(xs), max(xs), min(zs), max(zs)), path=MPath(np.asarray(ring + [ring[0]]))))
-    decks.sort(key=lambda d: -d["area"])
+    decks.sort(key=lambda d: (-d["area"], d["it"].get("name") not in BRIDGE_PALETTE))
     kept = []
     for d in decks:
         dup = False
@@ -1237,6 +1251,7 @@ def build_bridges(cm, items, terrain, bodies):
             inside = k["path"].contains_points(np.asarray(d["ring"])).mean()
             if inside > 0.7: dup = True; break
         if not dup: kept.append(d)
+    built_arch = set()
     for d in kept:
         it = d["it"]; ring = d["ring"]
         Y = lambda x, z, it=it: float(deck_y_at(it, x, z, terrain))
@@ -1294,6 +1309,9 @@ def build_bridges(cm, items, terrain, bodies):
         # along one already painted is skipped.
         if road: paint_middles(cm, it.get("middles") or [], lambda x, z: Y(x, z) + 0.04)
         # piers: rows across the deck at even spacing along it, wherever the deck stands clear of the ground
+        name = it.get("name")
+        if name in BRIDGE_PALETTE and length > 80 and width >= 8 and len(cr)>=3:
+            river_structure(cm, name, cr, c, ax, Y, thick, bodies, pal)
         arch = ARCHES.get(it.get("name") or "")
         arch_c = None
         site = ARCH_SITES.get(it.get("name") or "")
@@ -1315,6 +1333,8 @@ def build_bridges(cm, items, terrain, bodies):
                 under = Y(mx, mz) - thick
                 cols = max(1, int(round(w / 13.0))) if road else 1
                 offs = [t0 + w * (j + 0.5) / cols for j in range(cols)]
+                if name in ("청담대교","반포대교") and w>=17:
+                    offs = [t0+2.1,t1-2.1]
                 pts = [(c[0] + ax[0] * s + nx * o, c[1] + ax[1] * s + nz * o) for o in offs]
                 gy = terrain.at([p[0] for p in pts], [p[1] for p in pts]); lv = water_at(bodies, pts)
                 if np.all(under - gy < 2.2): continue
@@ -1332,10 +1352,11 @@ def build_bridges(cm, items, terrain, bodies):
                         # pile cap at the waterline: what makes a pier read as standing in the river
                         cm.column(px, pz, r * 1.9, l - 0.5, l + 0.9, CONCRETE_DK, M_PIER, 8, 1.5 if big else 1.0, ax[0], ax[1])
                 tag_bridge(cm, i0, pal, base, under)
-        if arch_c is not None and max(abs(c[0] + ax[0] * arch_c), abs(c[1] + ax[1] * arch_c)) <= TILE_HALF:
+        if arch_c is not None and name not in built_arch and cross_sections(ring,c,ax,arch_c) and max(abs(c[0] + ax[0] * arch_c), abs(c[1] + ax[1] * arch_c)) <= TILE_HALF:
             i0 = cm.n
             ay = Y(c[0] + ax[0] * arch_c, c[1] + ax[1] * arch_c)
             build_arch(cm, ring, c, ax, arch_c, ay, arch)
+            built_arch.add(name)
             tag_bridge(cm, i0, pal, ay, ay + arch["rise"] + 1.6)
 
 def deck_slabs(ring, c, ax, smin, smax, step=8.0):
@@ -1421,6 +1442,63 @@ def paint_middles(cm, middles, y):
             for ln in range(1, lanes): paint_line(cm, path, sd * (half - 0.4) * ln / lanes, 0.13, y, LANE_W, (3.0, 8.0))
             paint_line(cm, path, sd * (half - 0.4), 0.14, y, LANE_W)
 
+def river_structure(cm, name, ring, c, ax, Y, thick, bodies, pal):
+    """Sample both deck edges together. All sections follow the existing road grade."""
+    steel = {"성수대교":(.76,.35,.17),"반포대교":(.32,.49,.55),"청담대교":(.35,.54,.52),
+             "동호대교":(.36,.53,.58),"한남대교":(.46,.56,.59),"영동대교":(.57,.63,.61),
+             "잠실대교":(.40,.60,.61),"원효대교":(.49,.63,.56)}.get(name,(.55,.60,.63))
+    lo,hi = np.min((np.asarray(ring)-c)@ax),np.max((np.asarray(ring)-c)@ax)
+    if hi-lo<4: return
+    samples = []
+    for s in np.linspace(lo+.1,hi-.1,1+math.ceil((hi-lo)/9)):
+        spans = cross_sections(ring,c,ax,s)
+        if not spans: samples.append(None); continue
+        l,r = max(spans,key=lambda pair:pair[1]-pair[0])
+        x,z = c + s*ax + (l+r)*.5*np.array([-ax[1],ax[0]])
+        samples.append((x,Y(x,z),z,(r-l)/2))
+    water = water_at(bodies,[(p[0],p[2]) if p else (0,0) for p in samples])
+    def pt(p,t,h):
+        return p[0]-ax[1]*t,p[1]+h,p[2]+ax[0]*t
+    for k,(p,q) in enumerate(zip(samples,samples[1:])):
+        if not p or not q or min(p[3],q[3])<3 or math.hypot(p[0]-q[0],p[2]-q[2])>16: continue
+        start=cm.n
+        wet = np.isfinite(water[k])
+        for sign in (-1,1):
+            a,b = sign*(p[3]-.45),sign*(q[3]-.45)
+            # Edge flange below the safety barrier.
+            cm.beam(pt(p,a,-thick),pt(q,b,-thick),.42,steel,4,M_ARCH)
+            if name=="성수대교" and wet:
+                A,B=pt(p,a,-thick),pt(q,b,-thick)
+                C,D=pt(p,a,-7.2),pt(q,b,-7.2)
+                cm.beam(C,D,.41,steel,4,M_ARCH)
+                cm.beam(A,C,.23,steel,4,M_ARCH)
+                cm.beam(A if k%2 else C,D if k%2 else B,.31,steel,4,M_ARCH)
+        if name in ("청담대교","반포대교") and min(p[3],q[3])>8:
+            rail = name=="청담대교"
+            w = 5.1 if rail else 5.8
+            h = -8.5 if rail else -7.8
+            cm.quad3(pt(p,-w,h),pt(p,w,h),pt(q,w,h),pt(q,-w,h),DECK_COL,M_BRIDGE)
+            for side in (-w,w):
+                cm.beam(pt(p,side,h-.36),pt(q,side,h-.36),.62,steel,4,M_ARCH)
+                cm.beam(pt(p,side,h+.65),pt(q,side,h+.65),.12,STEEL_GREY,4,M_STEEL)
+                if rail:
+                    for t in (-.72,.72):
+                        cm.beam(pt(p,side*.43+t,h+.12),pt(q,side*.43+t,h+.12),.10,STEEL_GREY,4,M_STEEL)
+            if k%2==0:
+                cm.beam(pt(p,-w,h-.6),pt(p,w,h-.6),.46,steel,4,M_ARCH)
+                for t in (-w,w):
+                    cm.beam(pt(p,t,h-.5),pt(p,t,-thick),.28,steel,4,M_ARCH)
+            if not rail and wet and p[1]>water[k]+4:
+                for side in (-1,1):
+                    prev=pt(p,side*p[3],-1.3)
+                    for j in range(1,7):
+                        f=j/6
+                        end=pt(p,side*(p[3]+18*f),-1.3+5*f-(p[1]-water[k]+3.8)*f*f)
+                        cm.beam(prev,end,.21+.13*f,(.68,.81,.86),3,M_JET)
+                        prev=end
+        tag_bridge(cm,start,pal,p[1]-9,p[1])
+
+
 def build_arch(cm, ring, c, ax, sc, y, a):
     """A Nielsen arch: two ribs over the main span, crossed hangers down to the deck edges, braces across the top."""
     span, rise, col = a["span"], a["rise"], a["col"]
@@ -1431,7 +1509,10 @@ def build_arch(cm, ring, c, ax, sc, y, a):
     def P(s, t, h): return (c[0] + ax[0] * s + nx * t, h, c[1] + ax[1] * s + nz * t)
     seg = 24
     ribs = []
-    for t in (t0 + 0.8, t1 - 0.8):
+    edges = [t0+.8,t1-.8]
+    if a.get("twin") and t1-t0>24:
+        edges = [t0+.8,(t0+t1)/2-.65,(t0+t1)/2+.65,t1-.8]
+    for t in edges:
         pts = []
         for i in range(seg + 1):
             u = -1.0 + 2.0 * i / seg
@@ -1445,11 +1526,16 @@ def build_arch(cm, ring, c, ax, sc, y, a):
         for i in range(1, nh):
             u = -1.0 + 2.0 * i / nh
             top = P(sc + u * span / 2, t, y + 0.6 + rise * (1.0 - u * u))
-            for du in (-0.16, 0.16):
+            for du in ((0.0,) if a.get("twin") else (-0.16, 0.16)):
                 v = max(-1.0, min(1.0, u + du))
-                cm.beam(top, P(sc + v * span / 2, t, y + 0.9), 0.07, (0.85, 0.85, 0.82), 4, M_STEEL)
+                cm.beam(top, P(sc + v * span / 2, t, y + 0.9), 0.11, (0.72, 0.74, 0.73), 4, M_ARCH)
     for i in range(4, seg - 3, 3):
-        cm.beam(ribs[0][1][i], ribs[1][1][i], 0.45, col, 4, M_ARCH)
+        for j in range(0,len(ribs),2):
+            cm.beam(ribs[j][1][i], ribs[j+1][1][i], 0.38, col, 4, M_ARCH)
+    for end in (-1,1):
+        for t in (t0+2,t1-2):
+            x,_,z=P(sc+end*span/2,t,y)
+            cm.column(x,z,2.1,0,y-.9,CONCRETE,M_PIER,8,1.5,*ax)
 
 # ---------------------------------------------------------------- trees and street furniture
 # Instances keep the 8-byte layout (x, z, y as u16, then two bytes), sorted so each kind is one contiguous run:
@@ -1806,6 +1892,49 @@ def build_woodland(d, terrain, tx, tz):
     return list(zip(kinds[:, 0].tolist(), px.tolist(), pz.tolist(), ys.tolist(),
                     (kinds[:, 0] * 16 + kinds[:, 1]).tolist(), np.clip(np.rint(height * 10.0), 0, 255).astype(int).tolist()))
 
+def clear_tree_crowns(rows, footprints):
+    """Distance to occupied half-metre cells, including neighbouring tiles."""
+    if not rows: return []
+    from PIL import Image, ImageDraw
+    img = Image.new("L", (2000,2000))
+    pen = ImageDraw.Draw(img)
+    def pixels(ring):
+        return [(math.floor((x+500)*2), math.floor((z+500)*2)) for x,z in ring]
+    for ring, holes in footprints:
+        if len(ring)<3: continue
+        poly = pixels(ring)
+        if holes:
+            # A courtyard must not erase another building already drawn inside.
+            mask = Image.new("1",img.size)
+            draw = ImageDraw.Draw(mask)
+            draw.polygon(poly,1)
+            for hole in holes:
+                if len(hole)>=3: draw.polygon(pixels(hole),0)
+            img.paste(1,(0,0,*img.size),mask)
+        else:
+            pen.polygon(poly,1)
+    occupied = np.asarray(img)
+    if not occupied.any(): return rows
+    x,z = np.asarray([(r[1],r[2]) for r in rows]).T
+    ix,iz = np.floor((x+500)*2).astype(int),np.floor((z+500)*2).astype(int)
+    # Radius per decimetre of encoded height, including the outer leaf cards.
+    radius = np.array([(.058,.036,.059,.034)[r[0]] for r in rows])
+    height = np.array([r[5] for r in rows])
+    reach = height*radius + .08
+    limit = math.ceil(2*reach.max()+1)
+    free = reach.copy()
+    for dz in range(-limit,limit+1):
+        for dx in range(-limit,limit+1):
+            if dx*dx+dz*dz > limit*limit: continue
+            hit = np.flatnonzero(occupied[iz+dz,ix+dx])
+            if not hit.size: continue
+            gx = np.maximum(0,abs((ix[hit]+dx+.5)*.5-500-x[hit])-.25)
+            gz = np.maximum(0,abs((iz[hit]+dz+.5)*.5-500-z[hit])-.25)
+            free[hit] = np.minimum(free[hit],np.hypot(gx,gz))
+    size = np.minimum(height,np.floor((free-.08)/radius+1e-6).astype(int))
+    return [(*r[:5],int(h)) for r,h in zip(rows,size) if h>=min(24,r[5])]
+
+
 def build_trees(d, terrain, tx, tz):
     rows = []
     for it in (d.get("vegetation") or {}).get("trees", []):
@@ -1836,11 +1965,16 @@ def build_trees(d, terrain, tx, tz):
                 h = h * (0.78 + 0.44 * (hsh[5] / 255.0))
                 rows.append((shape, x, z, float(terrain.at(x, z)), shape * 16 + tint, min(255, int(round(h * 10)))))
     rows.extend(build_woodland(d, terrain, tx, tz))
+    footprints = [(ring,[]) for ring,_ in ao_neighbours(tx,tz)]
+    for item in (d.get("structures") or {}).get("buildings") or []:
+        info = resolve_building(item)
+        if info: footprints.append((info["outer"],info["holes"]))
+    rows = clear_tree_crowns(rows, footprints)
     if rows:
         cover = landmark_cover(tx, tz, terrain)
         if cover:
             # crown reach: about a third of the tree's height
-            ok = landmark_clear(cover, [r[1] for r in rows], [r[2] for r in rows], [r[5] / 10.0 * 0.34 for r in rows])
+            ok = landmark_clear(cover, [r[1] for r in rows], [r[2] for r in rows], [r[5] * (.058,.036,.059,.034)[r[0]] for r in rows])
             rows = [r for r, k in zip(rows, ok) if k]
     if not rows: return []
     rows.sort(key=lambda r: (r[0], _cell(r[1], r[2])))
@@ -2232,7 +2366,18 @@ def city_cover(parts, boxes):
                 lights[z,x] = max(lights[z,x], min(15, 5 + int((top-base)/9) + seed%6))
     density = Image.fromarray(np.minimum(canopy*112,255).astype('uint8')).filter(ImageFilter.GaussianBlur(.85))
     cover = np.minimum(15,np.rint(np.asarray(density)*.14)).astype('uint8')
-    return ((cover << 4) | lights).tobytes()
+    # Supersample low-rise footprints. Store coverage, brightness and green roof tint.
+    from PIL import ImageDraw
+    roofs = Image.new("RGB", (n*4,n*4))
+    pen = ImageDraw.Draw(roofs)
+    for x0,x1,z0,z1,base,top,wall,roof,word in boxes:
+        if word >> 8 == 3: continue
+        r,g,b = [.8*a + .2*c for a,c in zip(roof,wall)]
+        color = (255, min(255,round((.3*r+.5*g+.2*b)*510)), 255 if g-r>.025 else 0)
+        pen.rectangle(tuple(round((v+480)*n*4/960) for v in (x0,z0,x1,z1)), fill=color)
+    a,y,t = np.asarray(roofs.resize((n,n),Image.Resampling.BOX),dtype=float).transpose(2,0,1)
+    bits = (np.rint(a/17).astype("uint8") << 4) | (np.rint(7*y/np.maximum(a,1)).astype("uint8") << 1) | (t>a*.5)
+    return ((cover << 4) | lights).tobytes() + bits.tobytes()
 
 
 def overview_tile(layers, terrain, parts, payload, tx, tz, boxes):
@@ -2284,9 +2429,9 @@ def build_leaf_payload(d, terrain, boxes, tx, tz):
     parts.extend(build_points(d, terrain, tx, tz))
     b = (d.get("structures") or {}).get("buildings") or []
     parts.extend(building_mesh_near(b, terrain, tx, tz))
-    # building detail scales (mip chain): 1 = most buildings, 2 = larger, 3 = landmark-scale boxes only
-    for (sc, minA, minH) in ((1, 50.0, 12.0), (2, 200.0, 24.0), (3, 700.0, 40.0)):
-        kept = [bx for bx in boxes if (bx[1] - bx[0]) * (bx[3] - bx[2]) >= minA or (bx[5] - bx[4]) >= minH]
+    # building detail scales (mip chain): 1 = most buildings, 2 = larger, 3 = skyline including mid-rise apartment rows
+    for sc in (1, 2, 3):
+        kept = [bx for bx in boxes if (bx[8] >> 8) >= sc]
         parts.extend(box_mesh(kept, 480.0, sc))
     if (tx, tz) == (-12, 0):
         parts.extend(build_namsan_tower(terrain, tx, tz))
@@ -2455,7 +2600,10 @@ def main():
         sites, heights = bridge_data(all_dirs, bridge_key)
         (atlas_size, meta), atlas_stored = atlas.result()
     shared = digest([version, geometry, texture_code, meta, sites, heights, SENSITIVE_POLYS, sorted(LANDMARK_REPLACED), landmark_file_digest()])
-    jobs = [(td, CACHE / ("tile-" + digest([shared, td, inputs[td]]))) for td in dirs]
+    def neighbours(td):
+        x,z = map(int,td.split("_"))
+        return layers({"structures","elevation"}, [k for k in all_dirs if max(abs(int(k.split("_")[0])-x),abs(int(k.split("_")[1])-z))<=1])
+    jobs = [(td, CACHE / ("tile-" + digest([shared, td, inputs[td], neighbours(td)]))) for td in dirs]
     missing = [job for job in jobs if not job[1].exists()]
     workers = min(len(missing), int(os.environ.get("LQM_WORKERS", min(12, os.cpu_count() or 1))))
     print(f"cache {len(jobs)-len(missing)}/{len(jobs)}, workers {workers}, setup {time.time()-t0:.2f}s", flush=True)

@@ -1,3 +1,4 @@
+import { loadIslands } from './islands.js';
 // LQM viewer shell: immutable world state + command executor + GPU backends.
 import { v3, perspective, lookAt, matMul } from './math.js';
 import { loadOverview, loadPackInfo, loadAtlas, makeBlockReader, parseParts, fetchRaw, PACK, TILE } from './pack.js';
@@ -100,6 +101,25 @@ function sweep(s) {
   }
 
   let current = makeInitialState(packInfo);
+  // Optional entry views. Home and normal navigation keep their usual behaviour.
+  const islandView = new Map([
+    ['bam', [[-16610,10,2220],[220,650,870]]],
+    ['seonyu', [[-18912,12,1685],[550,365,240]]],
+    ['nodeul', [[-13890,420,3540],[0,158,-404]]],
+    ['sebit', [[-10272,171,5240],[196,84,0]]],
+    ['seorae', [[-10272,367,5620],[260,112,0]]],
+  ]).get(new URLSearchParams(location.search).get('island'));
+  const bridgeView = islandView ?? new Map([
+    ['seogang', [[-16780,22,2263],[195,56,35]]],
+    ['yanghwa', [[-18697,23,1749],[147,54,100]]],
+    ['seongsu', [[-7150,12,2400],[195,44,60]]],
+    ['banpo', [[-10272,8,5070],[155,55,12]]],
+    ['cheongdam', [[-4480,11,3420],[180,39,35]]],
+  ]).get(new URLSearchParams(location.search).get('bridge'));
+  if (bridgeView) {
+    const [target,offset] = bridgeView;
+    current.camera = { ...current.camera, target, offset, near: 2 };
+  }
   const state = () => current, setState = s => { current = s; };
 
   let queued = false;
@@ -211,6 +231,9 @@ function sweep(s) {
     const eye = camPos(s.camera);
     const vp = matMul(perspective(FOV, s.viewport.w / Math.max(1, s.viewport.h), s.camera.near, s.camera.far), lookAt(eye, s.camera.target, [0, 1, 0]));
     const tiles = s.layers.far ? skyline.filter(batch => skylineVisible(batch.entry, vp)) : [];
+    if (s.layers.ground) for (const batch of islands) {
+      if (skylineVisible(batch.entry, vp)) tiles.push(batch);
+    }
     let coarseCount = 0;
     for (const entry of packInfo.leaves) {
       const city = overview.get(entry.key);
@@ -573,6 +596,9 @@ function sweep(s) {
     updateUi();
     if (clock.playing) invalidate();
   }
+  const islands = [];
+  loadIslands(R).then(batches => { islands.push(...batches); invalidate(); })
+    .catch(err => console.warn('Island scenery unavailable', err));
   basemapTask.then(result => { if (!result) return; basemap = result.map; basemapUbo = result.ubo; skyline = result.sky; invalidate(); });
   updateViewport();
   runCommand({ type: 'loadLandmarks' });

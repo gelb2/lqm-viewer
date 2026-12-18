@@ -37,6 +37,16 @@ const bridgeLight = W => {
   if (id > 7.5 && id < 8.5) { c = 0.5 + 0.5 * cos(6.2832 * (fract((w.x * 0.6 + w.z * 0.8) * 0.0025 - G_TIME * 0.02) + ${v3}(0.0, 0.33, 0.67))); }
   ${L} on = switchOn(STREET_ON, 0.05 + 0.6 * fract(id * 0.37 + floor(w.x / 400.0) * 0.13 + floor(w.z / 400.0) * 0.29));
   if (on <= 0.0) { return ${v3}(0.0); }
+  if (mat > 14.5) {
+    // Sebit curtain walls have a lit spandrel and darker glazing between ribs.
+    ${L} band = 0.28 + 0.55 * v + 0.2 * cos(dot(w.xz, ${v3.replace('3','2')}(0.8,1.3)));
+    return (c * band + ${v3}(0.03,0.06,0.09)) * on;
+  }
+  if (mat > 13.5) {
+    // Banpo spray varies along the falling stream, with a moving band of light.
+    ${L} wave = 0.78 + 0.22 * cos(w.y * 2.2 + G_TIME * 6.0 + w.z * 0.27);
+    return (c * 1.45 + ${v3}(0.06)) * wave * on;
+  }
   if (mat < 11.5) {
     // girder: the LED line, its mean once it is thinner than a pixel, and a wash over the face below it
     ${L} fw = max(fwv, 1e-4);
@@ -91,13 +101,18 @@ export function makeLeafPixels() {
 }
 // One resident canopy and light map shared by both terrain resolutions.
 function unpackCover(bytes) {
-  if (bytes.length !== 128*128) throw Error('Invalid city cover');
-  const rg = new Uint8Array(bytes.length*2);
-  for (let i=0; i<bytes.length; i++) {
-    rg[2*i] = (bytes[i] >> 4)*17;
-    rg[2*i+1] = (bytes[i] & 15)*17;
+  const n = 128*128;
+  if (bytes.length !== n*2 && bytes.length !== n) throw Error('Invalid city cover');
+  const rgba = new Uint8Array(n*4);
+  for (let i=0; i<n; i++) {
+    rgba[4*i] = (bytes[i] >> 4)*17;
+    rgba[4*i+1] = (bytes[i] & 15)*17;
+    const roof = bytes[n+i] || 0;
+    const coverage = (roof >> 4)*17;
+    rgba[4*i+2] = coverage;
+    rgba[4*i+3] = Math.round(coverage * ((roof >> 1)&7)/7);
   }
-  return rg;
+  return rgba;
 }
 
 /** Box-filtered mip chain for an RGBA8 texture of any size (alpha-weighted colour so edges do not darken). */
@@ -251,7 +266,9 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let cRoof = textureSampleGrad(tRoofs, atlasSamp, roofP, clamp(matId - 12, 0, 21), dpdx(roofP), dpdy(roofP)).rgb;
   let paneFade = smoothstep(0.30, 0.85, max(fwidth(i.wpos.x + i.wpos.z) / 4.0, fwidth(i.wpos.y) / 3.3));
   let unresolved = smoothstep(1.5,5.0,length(fwidth(i.rel)));
-  let mask = fract(52.9829189 * fract(dot(floor(i.pos.xy), vec2<f32>(0.06711056, 0.00583715))));
+  // Walls, roofs and all box LODs share a stable building phase.
+  let phase = select(seedU & 63u, (kw >> 2u) & 63u, kind == 2u);
+  let mask = 0.68 * (f32(phase)+0.5)/64.0 + 0.32 * fract(52.9829189 * fract(dot(floor(i.pos.xy), vec2<f32>(0.06711056, 0.00583715))));
   if (mask < T.misc.w || mask >= T.origin.w) { discard; }
   OCC = wallOcc(i.occ, wuv.y, kind == 0u);
   let V = normalize(-i.rel);
@@ -288,7 +305,48 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
-const WGSL_COLORED = WGSL_GLOBAL + WGSL_WATER + `
+// Approximate the lit spans as line sources in map metres. Reuse the water
+// shader's reflected ray and wave normal instead of rendering a second scene.
+function spanReflection(wg) {
+  const v = wg ? 'vec2<f32>' : 'vec2', rgb = wg ? 'vec3<f32>' : 'vec3';
+  const L = wg ? 'let' : 'float', U = wg ? 'let' : 'vec2';
+  const spans = [
+    [-18325,1300,-19000,2010,1,13],[-16505,1700,-17075,2820,9,9],
+    [-15330,2400,-15955,2870,1,11],[-14555,3210,-15340,3730,6,4],
+    [-10553,4880,-10360,5390,8,9],[-9355,3180,-8810,3920,7,17],
+    [-8740,1750,-8160,2930,5,16],[-7080,1850,-7210,2870,3,16],
+    [-5060,2920,-5380,3600,7,15],[-4335,3010,-4660,3980,4,10],
+    [-2430,3350,-1930,4180,3,15]
+  ];
+  return `if (STREET_ON > 0.01 && p.y > 900.0 && p.y < 5750.0) {
+    ${U} ray = R.xz / max(0.16,R.y);
+    if (abs(p.x + 10650.0) < 230.0 && abs(p.y - 5190.0) < 230.0) {
+      ${U} q = p + ray*13.0;
+      ${L} a = length(q-${v}(-10691.0,5234.0))/36.0;
+      ${L} b = length(q-${v}(-10698.0,5143.0))/23.0;
+      ${L} d = length(q-${v}(-10599.0,5150.0))/31.0;
+      return STREET_ON * (0.17+0.72*F) * (${rgb}(0.62,0.34,1.0)/(1.0+a*a*a*a)
+        + ${rgb}(0.25,0.88,1.0)/(1.0+b*b*b*b) + ${rgb}(1.0,0.68,0.28)/(1.0+d*d*d*d));
+    }
+    ${spans.map(([x,z,X,Z,id,h])=>{
+      const tint=id===8 ? `(0.5 + 0.5*cos(6.2832*(dot(p,${v}(0.6,0.8))*0.0025 - tm*0.02 + ${rgb}(0.0,0.33,0.67))))` : `${rgb}(${BRIDGE_PAL[id].map(c=>c.toFixed(2)).join(',')})`;
+      return `if (abs(p.x - ${((x+X)/2).toFixed(1)}) < ${(Math.abs(X-x)/2+220).toFixed(1)}) {
+        ${U} delta = p - ${v}(${x}.0,${z}.0) + ray * ${h}.0;
+        ${U} axis = ${v}(${X-x}.0,${Z-z}.0);
+        ${L} gap = length(delta - axis*clamp(dot(delta,axis)/dot(axis,axis),0.0,1.0));
+        ${L} d = (gap - 15.0) / (5.0 + 10.0*wind);
+        return ${tint} * (STREET_ON * (0.08 + 0.65*F) / (1.0+d*d));
+      }`;
+    }).join(' else ')}
+  }
+  return ${rgb}(0.0);`;
+}
+const waterWithLights = wg => (wg
+  ? 'fn spanLight(p:vec2<f32>, R:vec3<f32>, wind:f32, F:f32, tm:f32) -> vec3<f32> {'
+  : 'vec3 spanLight(vec2 p, vec3 R, float wind, float F, float tm) {')
+  + spanReflection(wg) + '}\n'
+  + (wg ? WGSL_WATER : GLSL_WATER).replace('+ spec;', '+ spec + spanLight(p,R,wind,F,tm);');
+const WGSL_COLORED = WGSL_GLOBAL + waterWithLights(true) + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec4<f32>, @location(2) rel: vec3<f32>, @location(3) nrm: vec3<f32>, @location(4) aux: vec2<f32> };
 ${bridgeLight(true).replaceAll('G_TIME', 'G.sun.w')}
 @vertex fn vs(@location(0) q: vec4<f32>, @location(1) col: vec4<f32>) -> VSOut {
@@ -340,6 +398,7 @@ ${bridgeLight(true).replaceAll('G_TIME', 'G.sun.w')}
       alb = alb * (0.84 + 0.24 * vnoise(i.wpos.xz * 0.9 + vec2<f32>(0.0, i.wpos.y * 0.15))) * (0.9 + 0.1 * vnoise(i.wpos.xz * 0.05));
       day = shade(alb, n);
     }
+    if (mat > 13.5 && mat < 14.5) { day = day * (0.6 + 0.4 * vnoise(i.wpos.xz * 2.0 + vec2<f32>(G.sun.w * 3.0))); }
     return finish(day + bridgeLight(alb, n, i.wpos, i.aux, fwAux, mat), i.wpos, i.pos.xy);
   } else if (mat > 8.5 && mat < 9.5) {
     // bridge lamp head: grey metal in daylight, sodium-warm lamp after the street lights come on
@@ -445,13 +504,16 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let grass = vec3<f32>(0.07,0.11,0.045) * (0.76+0.48*cn);
   let paint = mix(grass, pavement, smoothstep(0.025,0.33,value));
   let albedo = mix(mix(built, forest, wood), paint*(0.88+0.24*nz), rg.r);
-  let site = textureSample(cityCover, boundarySampler, (i.wpos.xz - T.misc.xy) / 960.0).rg;
+  let site = textureSample(cityCover, boundarySampler, (i.wpos.xz - T.misc.xy) / 960.0);
   let dist = length(i.wpos - G.camPos.xyz);
   let street = smoothstep(0.25,0.34,value) * (1.0-smoothstep(0.39,0.49,value)) * rg.r;
   let response = 1.0 + 0.42*dot(normalize(G.camPos.xyz - i.wpos).xz, SUN_DIR.xz);
   let canopy = smoothstep(0.0,0.73,site.r) * (1.0 - smoothstep(0.08,0.31,value)*rg.r);
   let crowns = vec3<f32>(0.049,0.076,0.024) * GAIN * response * (0.54 + 0.92*cn);
-  var light = mix(shade(albedo,n), crowns, canopy);
+  // Premultiplied roof colour keeps empty cells transparent across tile LODs.
+  let roofs = smoothstep(450.0, 1250.0, dist) * (1.0-rg.r);
+  let district = albedo * (1.0 - roofs*site.b) + vec3<f32>(0.49,0.51,0.48)*site.a*roofs;
+  var light = mix(shade(district,n), crowns, canopy);
   if (STREET_ON > 0.001) {
     let distant = smoothstep(180.0, 830.0, dist);
     let glow = site.g*site.g;
@@ -718,7 +780,7 @@ ${nightSky(true)}
   return vec4<f32>(c + vec3<f32>(n / 255.0), ${SKY_DIST.toFixed(1)});
 }`;
 
-const WGSL_BASEWATER = WGSL_GLOBAL + WGSL_WATER + `
+const WGSL_BASEWATER = WGSL_GLOBAL + waterWithLights(true) + `
 struct VW { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) rel: vec3<f32> };
 @vertex fn vs(@location(0) p: vec3<f32>) -> VW {
   var o: VW;
@@ -896,8 +958,8 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   return {
     kind: 'webgpu', canvas, resize,
     buildCover(bytes) {
-      const tex = device.createTexture({size:[128,128], format:'rg8unorm', usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
-      device.queue.writeTexture({texture:tex}, unpackCover(bytes), {bytesPerRow:256}, [128,128]);
+      const tex = device.createTexture({size:[128,128], format:'rgba8unorm', usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
+      device.queue.writeTexture({texture:tex}, unpackCover(bytes), {bytesPerRow:512}, [128,128]);
       return tex.createView();
     },
     makeUbo(e, alpha = 1) {
@@ -1076,7 +1138,8 @@ void main() {
   vec3 cRoof = textureGrad(uRoofs, vec3(roofP, float(clamp(matId - 12, 0, 21))), dFdx(roofP), dFdy(roofP)).rgb;
   float paneFade = smoothstep(0.30, 0.85, max(fwidth(vW.x + vW.z) / 4.0, fwidth(vW.y) / 3.3));
   float unresolved = smoothstep(1.5,5.0,length(fwidth(vRel)));
-  float mask = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+  uint phase = kind == 2u ? (kw >> 2u) & 63u : seedU & 63u;
+  float mask = 0.68 * (float(phase)+0.5)/64.0 + 0.32 * fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
   if (mask < uAlpha || mask >= uOrigin.w) discard;
   OCC = wallOcc(vOcc, wuv.y, kind == 0u);
   vec3 V = normalize(-vRel);
@@ -1130,7 +1193,7 @@ void main() {
   }
   vW = p; vCol = aCol; vRel = p - uCam.xyz; vNrm = nrm; gl_Position = uVP * vec4(p - uCam.xyz, 1.0);
 }`;
-const GL_C_FS = GLS_PRE + GLSL_WATER + `
+const GL_C_FS = GLS_PRE + waterWithLights(false) + `
 in vec3 vW; in vec4 vCol; in vec3 vRel; in vec3 vNrm; in vec2 vAux; out vec4 oC;
 ${bridgeLight(false).replaceAll('G_TIME', 'uSun.w')}
 void main() {
@@ -1151,6 +1214,7 @@ void main() {
     vec3 day;
     if (mat > 12.5) { vec3 R = reflect(normalize(vRel), n); day = shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0); }
     else { alb *= (0.84 + 0.24 * vnoise(vW.xz * 0.9 + vec2(0.0, vW.y * 0.15))) * (0.9 + 0.1 * vnoise(vW.xz * 0.05)); day = shade(alb, n); }
+    if (mat > 13.5 && mat < 14.5) day *= 0.6 + 0.4 * vnoise(vW.xz * 2.0 + vec2(uSun.w * 3.0));
     oC = finish(day + bridgeLight(alb, n, vW, vAux, fwAux, mat), vW, gl_FragCoord.xy); return;
   }
   else if (mat > 8.5 && mat < 9.5) {
@@ -1192,13 +1256,16 @@ void main() {
   vec3 grass = vec3(0.07,0.11,0.045) * (0.76+0.48*cn);
   vec3 paint = mix(grass, pavement, smoothstep(0.025,0.33,value));
   vec3 albedo = mix(mix(built, forest, wood), paint*(0.88+0.24*nz), rg.r);
-  vec2 site = texture(uCover, (vW.xz - uMisc.xy) / 960.0).rg;
+  vec4 site = texture(uCover, (vW.xz - uMisc.xy) / 960.0);
   float dist = length(vW - uCam.xyz);
   float street = smoothstep(0.25,0.34,value) * (1.0-smoothstep(0.39,0.49,value)) * rg.r;
   float response = 1.0 + 0.42*dot(normalize(uCam.xyz - vW).xz, SUN_DIR.xz);
   float canopy = smoothstep(0.0,0.73,site.r) * (1.0 - smoothstep(0.08,0.31,value)*rg.r);
   vec3 crowns = vec3(0.049,0.076,0.024) * GAIN * response * (0.54 + 0.92*cn);
-  vec3 light = mix(shade(albedo,n), crowns, canopy);
+  // Premultiplied roof colour keeps empty cells transparent across tile LODs.
+  float roofs = smoothstep(450.0, 1250.0, dist) * (1.0-rg.r);
+  vec3 district = albedo * (1.0 - roofs*site.b) + vec3(0.49,0.51,0.48)*site.a*roofs;
+  vec3 light = mix(shade(district,n), crowns, canopy);
   if (STREET_ON > 0.001) {
     float distant = smoothstep(180.0, 830.0, dist);
     float glow = site.g*site.g;
@@ -1351,7 +1418,7 @@ layout(location=0) in vec3 aPos;
 uniform mat4 uVP; uniform vec4 uCam;
 out vec3 vW; out vec3 vRel;
 void main() { vW = aPos; vRel = aPos - uCam.xyz; gl_Position = uVP * vec4(aPos - uCam.xyz, 1.0); }`;
-const GL_BW_FS = GLS_PRE + GLSL_WATER + `
+const GL_BW_FS = GLS_PRE + waterWithLights(false) + `
 in vec3 vW; in vec3 vRel; out vec4 oC;
 void main() {
   float fw = max(fwidth(vW.x), fwidth(vW.z));
@@ -1562,13 +1629,13 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     const tex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE7);
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, size, size, 0, gl.RG, gl.UNSIGNED_BYTE, data);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     return tex;
   }
-  const emptyCover = makeCover(new Uint8Array(2),1);
+  const emptyCover = makeCover(new Uint8Array(4),1);
   return {
     kind: 'webgl2', canvas, resize,
     buildCover(bytes) { return makeCover(unpackCover(bytes),128); },

@@ -1,6 +1,6 @@
 // Pure reducer/state-machine tests (no browser, no GPU, no network).
 import assert from 'node:assert/strict';
-import { makeInitialState, reduce, advance, camDist, camPos, screenGround, FOV } from './state.js';
+import { inFrustum, makeInitialState, reduce, advance, camDist, camPos, screenGround, FOV } from './state.js';
 import { perspective, lookAt, matMul, offsetToSpherical, sphericalToOffset } from './math.js';
 
 const entry = { key: '0_-12_0', level: 0, tx: -12, tz: 0, tileMeters: 960, originX: -11520, originZ: 0, centerX: -11040, centerZ: 480, qRange: 1280, firstBlock: 0, blockCount: 1, payloadBytes: 1, flags: 1 };
@@ -120,18 +120,18 @@ assert.ok(!area.hidden(480,480));
   const step = now => { st = advance(st,now,0.016,null); return st.tiles[e.key].visuals; };
   zoom(1500,2000);
   assert.equal(st.tiles[e.key].activeScale,1);
-  let v = step(2115);
+  let v = step(2360);
   assert.equal(v[0].alpha,0.5);
   assert.equal(v[1].alpha,0.5);
-  zoom(500,2115);
-  assert.equal(step(2114)[0].alpha,0.5);
-  v = step(2200);
+  zoom(500,2360);
+  assert.equal(step(2359)[0].alpha,0.5);
+  v = step(2450);
   assert.ok(v[0].alpha>0.5);
   assert.ok(Math.abs(v[0].alpha+v[1].alpha-1)<1e-6);
-  zoom(6000,2200);
-  v = step(2315);
+  zoom(6000,2450);
+  v = step(2810);
   assert.ok(Math.abs(v[0].alpha+v[1].alpha-0.5)<1e-6);
-  assert.deepEqual(step(2500),{});
+  assert.deepEqual(step(3200),{});
 }
 // 14) ground-anchored pan: the grabbed ground point stays under the new pointer NDC at any zoom and pitch
 {
@@ -164,3 +164,12 @@ assert.ok(!area.hidden(480,480));
   assert.ok(Math.abs(camDist(reduce(s, { type: 'camera.gesture', f: 4 }).state.camera) / r0 - 4) < 1e-9);
 }
 console.log('state-machine and boundary tests passed');
+
+// At portrait aspect the whole view can pass between the tile's left and right corners.
+{
+  const eye = [entry.centerX, 180, 1500];
+  const vp = matMul(perspective(FOV, 0.35, 2, 8000), lookAt(eye, [entry.centerX, 0, 480], [0, 1, 0]));
+  assert.ok(inFrustum(entry, vp, eye));
+  assert.ok(!inFrustum({ ...entry, originX: entry.originX + 3000 }, vp, eye));
+  assert.ok(!inFrustum({ ...entry, originZ: 3000 }, vp, eye));
+}

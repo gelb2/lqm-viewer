@@ -45,12 +45,21 @@ function viewProj(camera, viewport) {
 }
 export function inFrustum(e, vp, eye, margin = 1) {
   if (eye[0] > e.originX - 120 && eye[0] < e.originX + e.tileMeters + 120 && eye[2] > e.originZ - 120 && eye[2] < e.originZ + e.tileMeters + 120) return true;
+  // A frustum can cross the middle of a tile without containing a corner.
+  // Reject only if all corners are outside the same clip plane. Include
+  // buildings extending beyond their owner tile into the packing margin.
+  const pad = Math.max(0, (e.qRange - e.tileMeters) / 2 || 0);
   const y0 = -150, y1 = 450;
+  let outside = 63;
   for (let i = 0; i < 8; i++) {
-    const x = e.originX + ((i & 1) ? e.tileMeters : 0), z = e.originZ + ((i & 2) ? e.tileMeters : 0), y = (i & 4) ? y1 : y0;
+    const x = e.originX + ((i & 1) ? e.tileMeters + pad : -pad), z = e.originZ + ((i & 2) ? e.tileMeters + pad : -pad), y = (i & 4) ? y1 : y0;
     const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12], cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
     const cz = vp[2] * x + vp[6] * y + vp[10] * z + vp[14], cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
-    if (cw > 0 && cx >= -cw * margin && cx <= cw * margin && cy >= -cw * margin && cy <= cw * margin && cz >= 0 && cz <= cw) return true;
+    const w = cw * margin;
+    outside &= (cx < -w ? 1 : 0) | (cx > w ? 2 : 0) |
+               (cy < -w ? 4 : 0) | (cy > w ? 8 : 0) |
+               (cz < 0 ? 16 : 0) | (cz > cw ? 32 : 0);
+    if (!outside) return true;
   }
   return false;
 }
@@ -112,7 +121,7 @@ function activateVisual(tile, scale, now) {
     const selected = Number(key) === scale;
     if (!selected && !vis.alpha && !vis.fade) continue; // prefetched
     visuals[key] = { ...vis, fade: {
-      from: vis.alpha, to: selected ? 1 : 0, start: now, dur: FADE_MS, remove: !selected,
+      from: vis.alpha, to: selected ? 1 : 0, start: now, dur: tile.entry.detailParts ? 720 : FADE_MS, remove: !selected,
     } };
   }
   return { ...tile, visuals, activeScale: scale };
