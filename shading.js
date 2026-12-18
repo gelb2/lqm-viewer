@@ -463,7 +463,21 @@ fn switchOn(s: f32, u: f32) -> f32 {
   if (x >= 0.75 || RISING < 0.5) { return 1.0; }
   return step(0.3, fract(x * 2.7 + u * 11.0));
 }
-fn lampOn(s: f32, u: f32) -> f32 { let x = clamp((s - 0.01 - 0.9 * u) / 0.08, 0.0, 1.0); return x * x; }`;
+fn lampOn(s: f32, u: f32) -> f32 { let x = clamp((s - 0.01 - 0.9 * u) / 0.08, 0.0, 1.0); return x * x; }
+// The light on the ground at p (metres): (street lamps, the lamps of the houses), the share of each that is on. Lamps
+// stand about 30 m apart, each a little off its place and switched on its own; their round pools of light run into one
+// another, so nothing on the ground shows the grid, and with all of them on it is 1 everywhere.
+fn litGround(p: vec2<f32>) -> vec2<f32> {
+  if (STREET_ON >= 0.99 && LAMPS >= 0.99) { return vec2<f32>(1.0); }
+  let q = p / 30.0; let c = floor(q); var on = vec2<f32>(0.0); var sum = 0.0;
+  for (var y = -1; y <= 1; y = y + 1) { for (var x = -1; x <= 1; x = x + 1) {
+    let k = c + vec2<f32>(f32(x), f32(y)); let u = hash21(k); let v = fract(u * 7.31);
+    let d = k + 0.2 + 0.6 * vec2<f32>(fract(u * 13.7), fract(u * 29.3)) - q;
+    let a = max(0.0, 1.0 - dot(d, d) / 1.44);
+    on = on + a * a * vec2<f32>(lampOn(STREET_ON, u), smoothstep(0.0, 0.06, LAMPS - 0.01 - 0.92 * v)); sum = sum + a * a;
+  } }
+  return on / sum;
+}`;
 
 // ---------------------------------------------------------------- GLSL (mechanical counterpart of the WGSL above)
 const g3 = a => `vec3(${a.map(x => x.toFixed(5)).join(', ')})`;
@@ -489,6 +503,17 @@ float switchOn(float s, float u) {
   return step(0.3, fract(x * 2.7 + u * 11.0));
 }
 float lampOn(float s, float u) { float x = clamp((s - 0.01 - 0.9 * u) / 0.08, 0.0, 1.0); return x * x; }
+vec2 litGround(vec2 p) {
+  if (STREET_ON >= 0.99 && LAMPS >= 0.99) return vec2(1.0);
+  vec2 q = p / 30.0, c = floor(q), on = vec2(0.0); float sum = 0.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 k = c + vec2(float(x), float(y)); float u = hash21(k), v = fract(u * 7.31);
+    vec2 d = k + 0.2 + 0.6 * vec2(fract(u * 13.7), fract(u * 29.3)) - q;
+    float a = max(0.0, 1.0 - dot(d, d) / 1.44);
+    on += a * a * vec2(lampOn(STREET_ON, u), smoothstep(0.0, 0.06, LAMPS - 0.01 - 0.92 * v)); sum += a * a;
+  }
+  return on / sum;
+}
 float airDepth(vec3 w) {
   vec3 v = w - uCam.xyz; float d = length(v);
   float ec = exp(min(-(uCam.y - MIST_Y0) / MIST_H, 20.0)), ew = exp(min(-(w.y - MIST_Y0) / MIST_H, 20.0));

@@ -8,13 +8,13 @@ import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, GLSL_LIGHT, GLSL_FACADE, lightAt, p
 // after dark (scaled by the clock's STREET_ON / FLOOD_ON): the light a lamp head gives off, the light the street lamps
 // leave on the roads and the floodlights on the landmarks (radiance per albedo)
 // night lights, each switched on its own (shading.js switchOn, lampOn): a lamp head by its instance, the floodlights
-// by landmark, the street glow on the paving by 24 m patch
+// by landmark, the light on the ground in pools (litGround)
 const LAMP_HEAD = id => `(6.0 * lampOn(STREET_ON, ${id}))`, LIT_K = '0.6',
   FLOOD = o => `(vec3(1.4, 1.064, 0.672) * switchOn(FLOOD_ON, hash21(${o}.xz * 0.013)))`,
-  STREET = p => `(vec3(0.45, 0.36, 0.252) * lampOn(STREET_ON, hash21(floor(${p}.xz / 24.0))))`,
-  // the sodium light on a carriageway, as the terrain shader puts it on the roads painted in its plan (the same 30 m
-  // patches and noise), so a road built as a mesh, a bridge deck above all, reads at night as the road it joins
-  ROAD = p => `(vec3(1.0, 0.54, 0.19) * lampOn(STREET_ON, hash21(floor(${p}.xz / 30.0))) * (0.052 + 0.22 * pow(vnoise(${p}.xz * 0.06) * 0.6 + vnoise(${p}.xz * 0.25) * 0.4, 2.0)))`;
+  STREET = p => `(vec3(0.45, 0.36, 0.252) * litGround(${p}.xz).x)`,
+  // the sodium light on a carriageway, as the terrain shader puts it on the roads painted in its plan (the same
+  // pools and noise), so a road built as a mesh, a bridge deck above all, reads at night as the road it joins
+  ROAD = p => `(vec3(1.0, 0.54, 0.19) * litGround(${p}.xz).x * (0.052 + 0.22 * pow(vnoise(${p}.xz * 0.06) * 0.6 + vnoise(${p}.xz * 0.25) * 0.4, 2.0)))`;
 // the light when the viewer passes none: the clock's start (?time=day|dusk|night, else the morning)
 const DEFAULT_LIGHT = lightAt(START[(/[?&]time=(day|dusk|night)\b/.exec(globalThis.location?.search || '') || [0, 'dawn'])[1]]);
 const PROPS = buildPropMeshes();
@@ -542,10 +542,10 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     let spark = glow*glow*glow;
     let warm = vec3<f32>(1.0,0.54,0.19);
     let lamp = mix(warm, vec3<f32>(0.66,0.83,1.0), smoothstep(0.50,0.68,nz));
-    // each 30 m patch of street and of distant lamps switches on its own
-    let cellU = hash21(floor(i.wpos.xz / 30.0));
-    light = light + warm * lampOn(STREET_ON, cellU) * street * (0.052 + 0.22*nz*nz)
-      + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*lampOn(STREET_ON, cellU) + 0.76*switchOn(LAMPS, fract(cellU * 7.31)));
+    // street and distant lamps come on pool by pool
+    let on = litGround(i.wpos.xz);
+    light = light + warm * on.x * street * (0.052 + 0.22*nz*nz)
+      + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*on.x + 0.76*on.y);
   }
   if (WETNESS > 0.001) {
     let wetRoad = street * WETNESS;
@@ -1332,10 +1332,10 @@ void main() {
     float spark = glow*glow*glow;
     vec3 warm = vec3(1.0,0.54,0.19);
     vec3 lamp = mix(warm, vec3(0.66,0.83,1.0), smoothstep(0.50,0.68,nz));
-    // each 30 m patch of street and of distant lamps switches on its own
-    float cellU = hash21(floor(vW.xz / 30.0));
-    light = light + warm * lampOn(STREET_ON, cellU) * street * (0.052 + 0.22*nz*nz)
-      + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*lampOn(STREET_ON, cellU) + 0.76*switchOn(LAMPS, fract(cellU * 7.31)));
+    // street and distant lamps come on pool by pool
+    vec2 on = litGround(vW.xz);
+    light = light + warm * on.x * street * (0.052 + 0.22*nz*nz)
+      + lamp * (0.08*site.g + distant*(0.55*glow + 3.2*spark)) * (0.24*on.x + 0.76*on.y);
   }
   if (WETNESS > 0.001) {
     float wetRoad = street * WETNESS;
