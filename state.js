@@ -2,7 +2,6 @@
 // No DOM, no GPU, no network — everything here is deterministic and testable.
 import { v3, perspective, lookAt, matMul, offsetToSpherical, sphericalToOffset } from './math.js';
 import { constrainTarget } from './coverage.js';
-import { TILE } from './pack.js';
 
 export const FOV = 50 * Math.PI / 180;
 export const B = [720, 330, 160];
@@ -501,9 +500,3 @@ export function advance(state, now, dt, input) {
   return { ...state, ...(camChanged ? { camera: cam } : {}), ...(changed ? { tiles } : {}) };
 }
 
-// ---------------- HUD selectors ----------------
-export function scaleCounts(state) {
-  const by = [0, 0, 0, 0];
-  for (const td of Object.values(state.tiles)) if (td.activeScale !== null) by[td.activeScale]++;
-  return by;
-}

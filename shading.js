@@ -184,11 +184,9 @@ export function toneMap(c, exposure = LIGHT.exposure) {
   t = t.map((x, i) => Math.min(1, Math.max(0, x * (lo[i] + (hi[i] - lo[i]) * k))));
   return t.map(x => { let s2 = Math.pow(Math.max(x, 1e-6), 1 / 2.2); s2 -= Math.max(0, s2 - 0.85) * 0.37; return s2; });   // display value
 }
-export const CLEAR = toneMap(LIGHT.haze);
 export const clearOf = L => toneMap(L.haze, L.exposure);   // the colour behind everything under a light
 
 // ---------------------------------------------------------------- WGSL
-const w3 = a => `vec3<f32>(${a.map(x => x.toFixed(5)).join(', ')})`;
 // Baked occlusion (make_lqm.py AO): AO_K of the hidden sky is really lost, though never more than leaves AO_FLOOR of
 // it (light comes back off the walls across the street, more than once in a narrow one); deep in a street canyon the
 // sun seldom reaches either, so SUN_K of it also dims the sun (a stand-in for the shadows there are none of).

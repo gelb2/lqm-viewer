@@ -151,10 +151,6 @@ class Canvas:
         return np.clip(np.rint(self.buf), 0, 255).astype(np.uint8)
 
 
-def _facade_window(row, col):
-    return {'x': col * 25 + 4, 'y': row * 42 + 6}
-
-
 def _wall_pattern(c, pal, size):
     pat = pal['pattern']
     line = c.rect
@@ -212,7 +208,6 @@ def wall_surface(index, size=WALL_SIZE):
 def hanok_tile(size=WALL_SIZE):
     """Hanok wall module (plaster + timber frame + paper lattice + stone base)."""
     c = Canvas(size, '#d9d3c3')
-    g = FACADE_GRID
     # logical space: x 0..128 = 12 m, y 0..128 = 9.6 m (3 bands of 3.2 m)
     pxm = 128.0 / 12.0      # logical units per metre horizontally
     pym = 128.0 / 9.6       # logical units per metre vertically

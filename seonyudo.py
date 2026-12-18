@@ -4,7 +4,7 @@ aerial photograph, written here in that photograph's pixels: P() takes them to w
 import json, math, random
 from pathlib import Path
 import numpy as np, shapely
-from island_glow import WARM, SOFT, COOL, GREEN, BLUE, RED
+from island_glow import WARM, SOFT, GREEN, BLUE, RED
 from island_kit import Kit, sm, RIVER, STONE, CONC
 from shapely.geometry import Polygon, LineString, Point, box
 from shapely.ops import unary_union
@@ -186,7 +186,7 @@ def build(mesh, origin, ring, road_rings, clear, beams, glow):
     # ---- the timber deck on its posts, and the footbridge that leaves from it
     DY = 17.4; ring_ = list(deck.exterior.coords)[:-1]; solid.append(deck.buffer(1.5))
     mesh.prism(ring_, DY-.9, DY-.25, (.34,.33,.31), 6, False, True); mesh.prism(ring_, DY-.25, DY, TIMBER, 6)
-    bb = deck.bounds; ux, uz = -ez, ex
+    ux, uz = -ez, ex
     for i in range(0, int(dl)+1, 9):
         for s in (3, 11):
             x, z = dx0+ex*i+ux*s, dz0+ez*i+uz*s

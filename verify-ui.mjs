@@ -1,4 +1,3 @@
-import { fileURLToPath } from 'node:url';
 import { chromium } from './node_modules/playwright-core/index.mjs';
 import { chromePath } from './tools/chrome.mjs';
 const GPU_ARGS = process.env.FORCE_WEBGL
@@ -37,8 +36,5 @@ await page.keyboard.down('KeyW'); await page.waitForTimeout(600); await page.key
 const t1 = await cam(); console.log('W moved', t1.tx - t0.tx, t1.tz - t0.tz);
 await page.click('#compass'); await page.waitForTimeout(700); console.log('compass', JSON.stringify(await cam()));
 await page.click('#c-home'); await page.waitForTimeout(1000); console.log('home', JSON.stringify(await cam()));
-await page.mouse.move(cx - 50, cy + 60); await page.waitForTimeout(200);
-console.log('coord:', await page.textContent('#coord'));
-await page.screenshot({ path: fileURLToPath(new URL('solid-ui.png', import.meta.url)) });
 console.log('errors', errors.slice(0, 5));
 await browser.close();

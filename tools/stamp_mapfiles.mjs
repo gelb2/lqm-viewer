@@ -1,6 +1,6 @@
 // Stamps content-hash query versions onto the five map binaries served from the public R2 bucket, so the objects can
 // be cached forever. Run after re-baking any map file and before deploying the Worker assets.
-import { readFileSync, writeFileSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';

@@ -1,8 +1,8 @@
-import { attachVectorGround } from './vector-ground.js';
+import { roadStreamer } from './roads.js';
 import { loadIslands } from './islands.js';
 // LQM viewer shell: immutable world state + command executor + GPU backends.
-import { v3, perspective, lookAt, matMul } from './math.js';
-import { loadOverview, loadPackInfo, loadAtlas, makeBlockReader, parseParts, fetchRaw, PACK, TILE } from './pack.js';
+import { perspective, lookAt, matMul } from './math.js';
+import { loadOverview, loadPackInfo, loadAtlas, makeBlockReader, parseParts, fetchRaw } from './pack.js';
 import { inFrustum, overviewOnly, FOV, INIT, makeInitialState, reduce, advance, camPos, camDist, screenGround, screenPoint } from './state.js';
 import { coverage } from './coverage.js';
 import { buildSkyline, skylineVisible } from './skyline.js';
@@ -132,6 +132,8 @@ function sweep(s) {
   }
   const state = () => current, setState = s => { current = s; };
 
+  const roads = roadStreamer(reader, R, () => invalidate());
+
   let queued = false;
   function invalidate() {
     if (queued || document.hidden) return;
@@ -191,7 +193,7 @@ function sweep(s) {
           const blobs = await reader.fetchParts(e, want);
           for (let i = 0; i < want.length; i++) {
             const part = want[i], bytes = blobs[i];
-            if (part.kind === 0) raw.terrain = attachVectorGround(R.buildTerrain(e, bytes), e, bytes, R, invalidate);
+            if (part.kind === 0) raw.terrain = R.buildTerrain(e, bytes);
             else if (part.kind === 5) raw.ground = R.buildColored(e, bytes, part);
             else if (part.kind === 2) raw.trees = R.buildTrees({ entry: e }, bytes);
             else if (part.kind === 3) raw.points = R.buildPoints({ entry: e }, bytes);
@@ -272,7 +274,7 @@ function sweep(s) {
       }
       if (!wide && td?.baseLoaded) {
         const terrain = resources.get(td.terrainId);
-        tiles.push({ entry, terrain: terrain?.forEye?.(eye) ?? terrain, ground: resources.get(td.groundId),
+        tiles.push({ entry, terrain, roads: roads.at(entry, td.parts, terrain, eye), ground: resources.get(td.groundId),
           trees: resources.get(td.treesId), points: resources.get(td.pointsId), baseUbo: resources.get(td.baseUboId), visuals });
       } else if (city) {
         tiles.push({ entry, coarse: true, baseUbo: city.baseUbo, terrain: s.layers.terrain ? city.terrain : null,
@@ -640,6 +642,7 @@ function sweep(s) {
   function schedule() {
     lastSched = performance.now();
     landmarkStream?.(camPos(state().camera));
+    roads.sweep(camPos(state().camera));
     dispatch({ type: 'schedule', now: lastSched, force: true });
     invalidate();
   }

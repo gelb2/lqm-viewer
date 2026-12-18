@@ -12,6 +12,7 @@ os.environ["OPENBLAS_NUM_THREADS"] = "1"
 import numpy as np
 import mapbox_earcut as earcut
 from matplotlib.path import Path as MPath
+import roads as RD
 import textures as TX
 
 SRC = os.environ.get("LQM_SRC") or str(Path(__file__).resolve().parent.parent / "LocationQuest" / "game-map" / "public" / "cities" / "seoul" / "tiles")
@@ -26,8 +27,6 @@ BLK = 65536
 YMAX = 1024.0
 CHUNK_V = 60000
 MARGIN = 160.0
-MAXLEVEL = 3
-PCOLS = {1: 41, 2: 21, 3: 11}
 
 def quant(vals, half):
     R = half + MARGIN
@@ -93,8 +92,6 @@ def triangulate(rings):
     tris = earcut.triangulate_float64(v, np.asarray(ends, dtype=np.uint32))
     return flat, tris.astype(np.int32)
 
-def quant_lin(v):
-    return np.clip(np.rint(np.asarray(v, dtype=np.float64) / 0.05), 0, 65535).astype(np.uint16)
 
 # Facade coordinates baked into every building vertex (decoded in backend.js):
 #   walls  u = bays + WALL_U0, v = storeys + WALL_V0, both in 1/100 steps (unorm16 * 655.35)
@@ -876,23 +873,36 @@ def drape_ground(flat, tris, terrain, offset, ends=(), tol=GROUND_TOL):
         faces = out
     pts = np.asarray(pts, dtype=np.float64)
     ys = terrain.mesh_at(pts[:, 0], pts[:, 1]) + offset
-    if ends:
-        nearest = np.full(len(pts), 24.0)
-        for a, b, y in ends:
-            delta = np.subtract(b, a)
-            relative = pts - a
-            fraction = np.clip((relative @ delta) / (delta @ delta), 0.0, 1.0)
-            dist = np.linalg.norm(relative - fraction[:, None] * delta, axis=1)
-            use = dist < nearest
-            nearest[use] = dist[use]
-            t = np.clip((dist[use] - 2.0) / 22.0, 0.0, 1.0)
-            target = y + max(0.0, offset - 0.85)
-            ground = terrain.mesh_at(pts[use, 0], pts[use, 1]) + offset
-            ys[use] = target + (ground - target) * (t * t * (3.0 - 2.0 * t))
+    if ends: ys += approach_rise(pts, ends, terrain, offset)
     return pts, np.asarray(faces, dtype=np.int64), ys
 
+def approach_rise(pts, ends, terrain, offset=0.0):
+    """How far a road stands above the ground at `pts`, climbing to the bridge decks whose ends are near."""
+    pts = np.asarray(pts, dtype=np.float64)
+    rise = np.zeros(len(pts)); nearest = np.full(len(pts), 24.0)
+    for a, b, y in ends:
+        delta = np.subtract(b, a)
+        relative = pts - a
+        fraction = np.clip((relative @ delta) / (delta @ delta), 0.0, 1.0)
+        dist = np.linalg.norm(relative - fraction[:, None] * delta, axis=1)
+        use = dist < nearest
+        nearest[use] = dist[use]
+        t = np.clip((dist[use] - 2.0) / 22.0, 0.0, 1.0)
+        target = y + max(0.0, offset - 0.85)
+        ground = terrain.mesh_at(pts[use, 0], pts[use, 1]) + offset
+        rise[use] = (target - ground) * (1.0 - t * t * (3.0 - 2.0 * t))
+    return rise
+
+def summit_flagstones(tx, tz):
+    """The paved square around Namsan's pavilion, as squares (x, z, half side): namsan-summit.js pave()'s 60 cm grid."""
+    if (tx, tz) != (-12, 0): return []
+    px, pz = -290.939155, 321.415555
+    cells = ((i+.5, j+.5) for j in range(-21, 28) for i in range(-19, 48))
+    return [(px+x*.6, pz+z*.6, .3) for x, z in cells
+            if math.hypot(x*.6,z*.6) < 12.5 or (6 < x*.6 < 24 and -3 < z*.6 < min(16,19-x*.6*.25))]
+
 def ground_plan(d, tx, tz, size):
-    """Tile-local material plan. RLE keeps the random-access terrain part small."""
+    """Tile-local material plan. RLE keeps the random-access terrain part small. From close by, roads.py draws it."""
     from PIL import Image, ImageDraw
     side = size * 2 if size > 128 else size
     img = Image.new("L", (side, side))
@@ -922,18 +932,12 @@ def ground_plan(d, tx, tz, size):
         paint(mob.get("bikePaths"), 92)
         paint(street.get("parkingLots"), 113)
         paint(street.get("roadSurfaces"), 142)
-        paint(street.get("crosswalks"), 219)
-        paint(street.get("humps"), 199)
-    if (tx, tz) == (-12, 0):
-        # shotsIn(-12_0), local metres. Mirror namsan-summit.js pave()'s
-        # 60 cm flagstone grid, including the area beneath the pavilion so
-        # missing landmark chunks cannot expose a bright hole in the middle.
-        px, pz = -290.939155, 321.415555
-        for j in range(-21, 28):
-            for i in range(-19, 48):
-                x, z = (i+.5)*.6, (j+.5)*.6
-                if math.hypot(x,z) < 12.5 or (6 < x < 24 and -3 < z < min(16,19-x*.25)):
-                    draw.rectangle(points([(px+x-.3,pz+z-.3),(px+x+.3,pz+z+.3)]), fill=96)
+        # striped: half paint, half asphalt, and so a middling grey from afar
+        paint(street.get("crosswalks"), 168)
+        paint(street.get("humps"), 140)
+    # also beneath the pavilion, so that missing landmark chunks cannot expose a bright hole in the middle
+    for x, z, r in summit_flagstones(tx, tz):
+        draw.rectangle(points([(x-r,z-r),(x+r,z+r)]), fill=96)
     for ring in tile_sensitive_rings(tx, tz):
         draw.polygon(points(ring), fill=1)
     # Store 1..4 covered subsamples and their average material in a byte.
@@ -947,6 +951,14 @@ def ground_plan(d, tx, tz, size):
     starts = np.union1d(np.flatnonzero(pixels[1:] != pixels[:-1])+1, np.arange(0,len(pixels),65535))
     lengths = np.diff(starts, append=len(pixels)).astype("<u2")
     return struct.pack("<II", size, len(starts)) + lengths.tobytes() + pixels[starts].tobytes()
+
+
+def build_roads(d, terrain, tx, tz):
+    ends = approach_edges(tile_decks(d), terrain)
+    stones = summit_flagstones(tx, tz)
+    part = RD.build(d, tile_sensitive_rings(tx, tz), RD.squares(stones) if stones else None,
+                             (lambda pts: np.maximum(0, approach_rise(pts, ends, terrain))) if ends else None)
+    return [part]
 
 
 def build_grounds(d, terrain, tx, tz):
@@ -2010,7 +2022,7 @@ def _wood_sensitive_mask(px, pz, tx, tz):
         if not sel.any(): continue
         ix = np.nonzero(sel)[0]
         inside = np.zeros(len(ix), dtype=bool)
-        xs = ring_x = [p[0] for p in ring]; zs = [p[1] for p in ring]
+        xs = [p[0] for p in ring]; zs = [p[1] for p in ring]
         for k, j in enumerate(ix):
             x, z = wx[j], wz[j]; c = False; n = len(ring)
             for i in range(n):
@@ -2205,37 +2217,6 @@ def build_points(d, terrain, tx, tz):
     xs, zs, ys = [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]
     data = quant(xs, 480.0).tobytes() + quant(zs, 480.0).tobytes() + qy(ys).tobytes() + np.array([r[0] for r in rows], dtype=np.uint8).tobytes() + np.array([r[4] for r in rows], dtype=np.uint8).tobytes()
     return [(3, 0, len(rows), 0, data)]
-
-def grid_part(level, px, pz, leaf_terrain):
-    tileM = 960.0 * (1 << level); half = tileM / 2.0
-    cols = 81 if level == 0 else PCOLS[level]; rows = cols
-    spacing = tileM / (cols - 1)
-    children = leaf_terrain
-    hs = np.empty((rows, cols), dtype=np.float64)
-    for iz in range(rows):
-        for ix in range(cols):
-            lx = -half + ix * spacing; lz = -half + iz * spacing
-            wx = px * tileM + half + lx; wz = pz * tileM + half + lz
-            if level == 0:
-                t = children[(px, pz)]
-                hs[iz, ix] = t.at(lx, lz)
-            else:
-                ctx = math.floor(wx / 960.0); ctz = math.floor(wz / 960.0)
-                if (ctx, ctz) not in children:
-                    # nearest existing child of this parent
-                    best = None; bd = 1e18
-                    for (kx, kz) in children:
-                        if (kx >> level) == px and (kz >> level) == pz:
-                            cx = kx * 960 + 480; cz = kz * 960 + 480
-                            d = (cx - wx) ** 2 + (cz - wz) ** 2
-                            if d < bd: bd = d; best = (kx, kz)
-                    ctx, ctz = best
-                t = children[(ctx, ctz)]
-                hs[iz, ix] = t.at(wx - (ctx * 960 + 480), wz - (ctz * 960 + 480))
-    hq = np.clip(np.rint(hs * 10.0), 0, 65535).astype(np.uint16)
-    data = struct.pack("<II", cols, rows) + hq.tobytes()
-    return [(0, 0, hq.size, 0, data)]
-
 
 # ---------------- landmark: Namsan Seoul Tower (colored mesh, kind 4) ----------------
 def rgb(h): return (int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16))
@@ -2433,7 +2414,7 @@ def pack_payload(parts, level, tx, tz):
     for p in parts:
         kind, pal, cnt, idxc, data = p[:5]
         scale = p[5] if len(p) > 5 else 0
-        if kind in (1, 2, 3):  # allow buildings, trees and furniture to stream independently
+        if kind in (1, 2, 3, 7):  # allow buildings, trees and furniture to stream independently
             cur = head_len + table_len + len(body)
             body += b"\0" * ((-cur) % BLK)
         rel = head_len + table_len + len(body)
@@ -2617,7 +2598,6 @@ def overview_tile(layers, terrain, parts, payload, tx, tz, boxes):
 
 def build_leaf_payload(d, terrain, boxes, tx, tz):
     parts = []
-    parts.extend(grid_part(0, 0, 0, None) if False else [])
     carve_water_beds(d, terrain)
     # level-0 grid sampled from its own terrain
     cols = 81; spacing = 12.0
@@ -2638,6 +2618,7 @@ def build_leaf_payload(d, terrain, boxes, tx, tz):
         parts.extend(box_mesh(kept, 480.0, sc))
     if (tx, tz) == (-12, 0):
         parts.extend(build_namsan_tower(terrain, tx, tz))
+    parts.extend(build_roads(d, terrain, tx, tz))       # last: fetched only from close by
     return parts
 
 
@@ -2786,6 +2767,7 @@ def main():
     texture_code = Path(TX.__file__).read_text(encoding="utf8")
     atlas_key = digest([version, texture_code, inspect.getsource(build_horizon), layers({"elevation"}, dirs)])
     code = Path(__file__).read_text(encoding="utf8")
+    version += [RD.g.__version__, RD.g.geos_version_string, Path(RD.__file__).read_text(encoding="utf8")]
     output = Path(OUT).resolve()
     stamp = CACHE / ("output-" + digest(str(output)))
     signature = digest([version, code, texture_code, inputs, dirs, SENSITIVE_POLYS, sorted(LANDMARK_REPLACED), landmark_file_digest()])
@@ -2873,6 +2855,10 @@ def main():
         f.write(atlas_stored)
         f.write(overview)
     save_cache(stamp, [signature, pack_hash(output)], b"")
+    if dirs == all_dirs:        # what earlier versions of the code or the tiles left
+        keep = {path.name for _, path in jobs} | {"atlas-" + atlas_key, "bridges-" + bridge_key}
+        for old in CACHE.iterdir():
+            if old.name.startswith(("tile-", "atlas-", "bridges-")) and old.name not in keep: old.unlink(missing_ok=True)
     raw_total = sum(m[0] for m in block_meta) + atlas_size
     comp_total = sum(m[1] for m in block_meta) + atlas_stored_len + len(overview)
     if ground_stats:

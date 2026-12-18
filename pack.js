@@ -5,8 +5,6 @@ import { MAP_URLS } from './mapfiles.js';
 export const PACK = MAP_URLS.pack;
 export const BLK = 65536, YMAX = 1024, TILE = 960, MARGIN = 160;
 
-let statsListener = null;
-export function setStatsListener(fn) { statsListener = fn; }
 export const fetchRaw = globalThis.fetch.bind(globalThis);
 // Cloudflare's R2 custom domain serializes concurrent Range requests that share one URL (a per-URL cache lock).
 // A deterministic range tag gives every byte range its own cache key while staying reusable across reloads.
@@ -22,8 +20,6 @@ async function fetch(url, init) {
     await res.body?.cancel();
     throw new Error('Invalid map Range response: ' + res.status);
   }
-  const [a,b] = range.slice(6).split('-').map(Number);
-  statsListener?.(b-a+1);
   return res;
 }
 
@@ -226,29 +222,36 @@ export function parseParts(block) {
 }
 
 // ---- CPU decoders (shared by both GPU backends) ----
-export function decodeTerrain(e, bytes) {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset);
-  const cols = dv.getUint32(0, true), rows = dv.getUint32(4, true);
-  const hs = new Uint16Array(bytes.buffer, bytes.byteOffset + 8, cols * rows);
-  const tileM = e.tileMeters, spacing = tileM / (cols - 1);
-  const vdata = new Float32Array(cols * rows * 6);
+// a vertex of the ground: place, normal, and the paint of a close view (roads.js) or none
+export const GROUND_FLOATS = 7, NO_PAINT = 1;
+function terrainGrid(tileM, hs, cols, rows) {
+  const spacing = tileM / (cols - 1);
+  const vdata = new Float32Array(cols * rows * GROUND_FLOATS);
   for (let iz = 0; iz < rows; iz++) for (let ix = 0; ix < cols; ix++) {
     const k = iz * cols + ix, h = hs[k] / 10;
     const hx0 = hs[iz * cols + Math.max(0, ix - 1)] / 10, hx1 = hs[iz * cols + Math.min(cols - 1, ix + 1)] / 10;
     const hz0 = hs[Math.max(0, iz - 1) * cols + ix] / 10, hz1 = hs[Math.min(rows - 1, iz + 1) * cols + ix] / 10;
     const n = v3.norm([(hx0 - hx1) / (2 * spacing), 1, (hz0 - hz1) / (2 * spacing)]);
-    const o = k * 6;
+    const o = k * GROUND_FLOATS;
     vdata[o] = ix * spacing; vdata[o + 1] = h; vdata[o + 2] = iz * spacing;
-    vdata[o + 3] = n[0]; vdata[o + 4] = n[1]; vdata[o + 5] = n[2];
+    vdata[o + 3] = n[0]; vdata[o + 4] = n[1]; vdata[o + 5] = n[2]; vdata[o + 6] = NO_PAINT;
   }
+  return vdata;
+}
+export function decodeTerrain(e, bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset);
+  const cols = dv.getUint32(0, true), rows = dv.getUint32(4, true);
+  const hs = new Uint16Array(bytes.buffer, bytes.byteOffset + 8, cols * rows);
+  const vdata = terrainGrid(e.tileMeters, hs, cols, rows);
   const idx = new Uint16Array((cols - 1) * (rows - 1) * 6); let o = 0;
   for (let iz = 0; iz < rows - 1; iz++) for (let ix = 0; ix < cols - 1; ix++) {
     const a = iz * cols + ix, b = a + 1, c = a + cols, d = c + 1;
     idx[o++] = a; idx[o++] = c; idx[o++] = b; idx[o++] = b; idx[o++] = c; idx[o++] = d;
   }
+  const own = hs.slice(), more = { vdata, idx, grid: () => terrainGrid(e.tileMeters, own, cols, rows), top: hs.reduce((a, b) => Math.max(a, b), 0) / 10 };
   // Optional plan after the elevation grid. RG = coverage and premultiplied material value.
   const off = 8 + hs.byteLength;
-  if (off === bytes.length) return { vdata, idx, size: 1, plan: new Uint8Array(2) };
+  if (off === bytes.length) return { ...more, size: 1, plan: new Uint8Array(2) };
   const size = dv.getUint32(off, true), runs = dv.getUint32(off + 4, true);
   if (![128,1024].includes(size) || off + 8 + runs*3 !== bytes.length) throw Error('Invalid terrain plan');
   const plan = new Uint16Array(size*size);
@@ -264,7 +267,7 @@ export function decodeTerrain(e, bytes) {
     cursor = next;
   }
   if (cursor !== plan.length) throw Error('Incomplete terrain plan');
-  return { vdata, idx, size, plan: new Uint8Array(plan.buffer) };
+  return { ...more, size, plan: new Uint8Array(plan.buffer) };
 }
 /** Tree or point instances: x, y, z (world metres) and w = byte6 * 256 + byte7 (see make_lqm.py), plus the kind of
  * each (tree shape, or furniture kind), which the bake has sorted into contiguous runs. */

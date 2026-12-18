@@ -11,8 +11,9 @@ LocationQuest(서울 156타일 레이어 JSON)에서 3D 지오메트리를 빌�
 
 - **서울 3D 지도 데이터**: [LocationQuest](https://github.com/gelb2/LocationQuest)의 서울 156타일 레이어 JSON과 게임 내 랜드마크 모델을 오프라인에서 구워 `seoul.<hash>.lqm`, `landmarks.lqb`, `tree_atlas.lqa`, `leaf_atlas.lqa`로 변환한 것입니다. 건물·지형·수목·가로시설·랜드마크 지오메트리와 파사드 텍스처는 이 bake 산출물을 사용합니다.
 - **광역 지형·수계·피복**: AWS/Mapzen terrarium DEM(z11)과 OpenStreetMap(ODbL) 수계·토지피복 데이터를 `make_basemap_data.py`·`make_basemap.py`에서 구워 `basemap.bin.gz`를 만듭니다. [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
-- **선유도·노들섬**: `seonyudo.py`와 `nodeul.py`가 OpenStreetMap(ODbL, `seonyudo_osm.json`, `nodeul_osm.json`)의 윤곽·길·숲·건물과, 항공사진을 보고 찍은 좌표로 만듭니다. 건물 높이와 나무 위치는 추정값입니다. 밤 조명(`island_glow.py`, `glow.js`)의 위치와 색도 추정입니다. `python bake_islands.py`로 다시 구우며 이때만 `shapely`가 필요합니다.
-- **한강 남서쪽 보충 타일(x −16~−12, z 4~6)**: 조사 타일이 없는 이촌·동작·흑석·반포 서쪽 15칸은 `make_gap_tiles.py`가 OpenStreetMap(ODbL), AWS/Mapzen terrarium DEM(z14), [ESA WorldCover 2021](https://esa-worldcover.org)(CC BY 4.0)로 만들어 `tiles_extra/`에 둡니다. 교량 높이, 태그가 없는 건물 높이, 보도·가로등·가로수는 추정값이고, 길만 있고 건물 기록이 없는 동네의 저층 주택(`source: infill`)은 임의 배치입니다. 다시 만들 때만 `shapely`, `scipy`, `rasterio`가 필요합니다.
+- **선유도·노들섬**: `seonyudo.py`와 `nodeul.py`가 OpenStreetMap(ODbL, `seonyudo_osm.json`, `nodeul_osm.json`)의 윤곽·길·숲·건물과, 항공사진을 보고 찍은 좌표로 만듭니다. 건물 높이와 나무 위치는 추정값입니다. 밤 조명(`island_glow.py`, `glow.js`)의 위치와 색도 추정입니다. `uv run bake_islands.py`로 다시 굽습니다.
+- **도로 표시**: 차선·정지선·방향 화살표·노면 글자는 LocationQuest 타일에 든 서울시 교통안전시설물 조사 자료의 위치 그대로이고, 횡단보도 줄무늬·과속방지턱·연석은 조사된 윤곽에 규격대로 그린 것입니다. 조사 자료가 없는 한강 남서쪽 보충 타일의 차선은 도로 폭으로 추정했습니다.
+- **한강 남서쪽 보충 타일(x −16~−12, z 4~6)**: 조사 타일이 없는 이촌·동작·흑석·반포 서쪽 15칸은 `make_gap_tiles.py`가 OpenStreetMap(ODbL), AWS/Mapzen terrarium DEM(z14), [ESA WorldCover 2021](https://esa-worldcover.org)(CC BY 4.0)로 만들어 `tiles_extra/`에 둡니다. 교량 높이, 태그가 없는 건물 높이, 보도·가로등·가로수는 추정값이고, 길만 있고 건물 기록이 없는 동네의 저층 주택(`source: infill`)은 임의 배치입니다. 다시 만들 때만 `scipy`, `rasterio`가 따로 필요합니다.
 - **라이선스**: 코드는 MIT이지만 LocationQuest에서 파생된 데이터·에셋과 OSM/DEM 데이터는 각 출처의 라이선스·이용 조건을 따릅니다.
 
 ## 실행
@@ -138,22 +139,23 @@ Python 의존성은 `pyproject.toml`과 `uv.lock`으로 관리합니다(Python 3
   - `2` 수목 인스턴스(8B: x·z·y u16, 형태×16+색조, 높이 dm), `3` 시설점 인스턴스(8B: x·z·y u16, 종류, 방위 256분할) — 둘 다 종류 → 240m 셀 순 정렬
   - `4` 랜드마크 컬러 메시(위치 unorm16x4 + rgba unorm8x4 + 인덱스) — 남산서울타워(타일 `-12_0`, dir flags bit0)
   - `5` 지면 컬러 메시(같은 레이아웃, alpha=재질ID: 1 잔디·2 물·3 아스팔트·4 포장·5 페인트·6 콘크리트·7 도장 강재) — 다리·석축 포함
+  - `7` 가까운 도로(`roads.py` → `roads.js`, 눈에서 640m·휴대폰 420m 안에서만 받음): 머리 16B(정점·인덱스·획·글자 바이트 수), 이어서 바이트 자리별로 모은 열들.
+    - 지면: x·z(1/64m, 차분), 재질 u8, 인덱스(차분). 12m 지형 격자의 삼각형을 도로·보도·주차장 경계로 쪼갠 것이라 지형 위에 겹치지 않고 격자를 대신한다. 높이·법선은 지형 파트에서 얻는다.
+    - 획: 양 끝 x·z, 양 끝 폭(cm), 지면에서 뜬 높이(5cm, 교량 진입부), 칠(0 흰색·1 노랑·2 파랑·3 연석, 16부터 글자; 0x4000·0x8000은 선이 이어지는 끝). 글자 목록은 UTF-8로 맨 뒤에 있다.
 - 좌표: 타일 로컬 x,z를 ±(타일반폭+160m) 범위 u16, y는 0~1024m u16.
 
 ## 검증
 
 - `npm run test:state` (`node verify-state.mjs`) — 순수 상태 기계 테스트(중복/늦은 완료 무시, 실패 기록, 레이어 토글, fly/팬 보간, 지연 언로드, 팬 속도 보정 등, 브라우저 불필요)
 - `node verify-worker.mjs` — Worker 정적 자산·보안 헤더 모의 테스트
-- `node verify-surfaces.mjs` — 팩의 지형·지면 파트 디코딩 검증
-- `node verify-scale.mjs`, `FORCE_WEBGL=1 node verify-scale.mjs`, `node verify-ui.mjs` — 헤드리스 Chrome 스트리밍/UI 점검. 로컬 `node server.mjs`가 필요하며, 현재 UI 기준으로 일부 셀렉터(`#s-fetched`, `#c-tilt` 등)는 갱신이 필요합니다. Chrome 경로는 `CHROME` 환경변수로 지정할 수 있습니다.
+- `node verify-surfaces.mjs` — 팩의 지형·지면·도로 파트 디코딩 검증(도로 지면의 틈·겹침 포함)
+- `node verify-scale.mjs`, `FORCE_WEBGL=1 node verify-scale.mjs`, `node verify-ui.mjs` — 헤드리스 Chrome 스트리밍/UI 점검. 로컬 `node server.mjs`가 필요하며, 포트는 `PORT`로 지정합니다. Chrome 경로는 `CHROME` 환경변수로 지정할 수 있습니다.
 
 ## 알려진 한계
 
 - 광역 데이터는 시작할 때 한 번 내려받아 GPU에 유지합니다. 모바일 기기별 프레임 성능은 별도 측정이 필요합니다.
 - 그림자맵·환경맵은 없다(성능 우선). SSAO·글레어·색 보정은 `post.js` 후처리 패스에서 계산하고, 해·하늘·반사는 셰이더와 `timeofday.js` 시각 모델로 근사합니다.
-- 창 배치는 등록 용도와 해시로 정한 규칙이고 실제 건물의 창 위치는 아니다. 법선맵·실외기·방범창 같은 입체 부속은 없다.
-- 원천 타일이 한강 남쪽 서부(여의도~노량진, x ≤ -12, z ≥ 4)를 포함하지 않아 그 구간은 강과 남안이 비어 보인다.
-- 다리는 서강대교 아치 외에는 일반형(거더교)이다. 성수대교 트러스, 동호대교, 반포대교 분수·잠수교 같은 개별 형태는 없다.
+- 창 배치는 등록 용도와 해시로 정한 규칙이고 실제 건물의 창 위치는 아니다. 실외기·간판·난간은 셰이더가 그린 것으로 윤곽은 튀어나오지 않는다.
 - 원본은 `roof=hanok` 건물을 별도 한옥 전용 모델로 대체하지만, 여기서는 지붕만 기와 우진각으로 근사하고 벽은 한옥 텍스처를 사용.
 
 ## 배포

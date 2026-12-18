@@ -9,12 +9,13 @@ globalThis.fetch = async (_, { headers }) => {
   return new Response(data.subarray(+a, +b+1), {status:206,
     headers:{'Content-Range':'bytes '+a+'-'+b+'/'+data.length}});
 };
-const {loadPackInfo,loadOverview,makeBlockReader,decodeTerrain} = await import('./pack.js');
+const {loadPackInfo,loadOverview,makeBlockReader,decodeTerrain,GROUND_FLOATS} = await import('./pack.js');
+const {decodeRoads} = await import('./roads.js');
 const info = await loadPackInfo();
 const reader = makeBlockReader(info.header,info.table);
 const tiles = await loadOverview(info);
 assert.equal(tiles.length,info.leaves.length);
-let decks = 0, litCells = 0, forestCells = 0;
+let strokes = 0, streets = 0, decks = 0, litCells = 0, forestCells = 0;
 for (const {entry,parts,meshes} of tiles) {
   const covers = meshes.filter(m=>m.kind===6);
   assert.equal(covers.length,1,entry.key);
@@ -39,7 +40,29 @@ for (const {entry,parts,meshes} of tiles) {
     }
   }
   for (let z=0;z<21;z++) for(let x=0;x<21;x++)
-    assert.equal(full.vdata[(z*4*81+x*4)*6+1],far.vdata[(z*21+x)*6+1]);
+    assert.equal(full.vdata[(z*4*81+x*4)*GROUND_FLOATS+1],far.vdata[(z*21+x)*GROUND_FLOATS+1]);
+  // the close view's ground: the whole tile once, no cracks, every corner on the terrain grid
+  {
+    const part = parts.find(p=>p.kind===7), letters = new Set();
+    const road = decodeRoads(await reader.fetchPartBytes(entry,part),full.vdata,c=>letters.add(c).size-1);
+    const v = road.ground, at = i => [v[i*GROUND_FLOATS],v[i*GROUND_FLOATS+2]], open = new Set();
+    let area = 0;
+    for (let i=0;i<road.index.length;i+=3) {
+      const t = [...road.index.subarray(i,i+3)].map(at);
+      for (let k=0;k<3;k++) {
+        const [x,z] = t[k], [u,w] = t[(k+1)%3];
+        area += x*w-z*u;
+        if ((x===u && x%960===0) || (z===w && z%960===0)) continue;
+        const p = x*4194304+z*64, q = u*4194304+w*64;
+        if (!open.delete(q+':'+p)) open.add(p+':'+q);
+      }
+    }
+    assert.equal(area,-2*960*960,entry.key); assert.equal(open.size,0,entry.key+' has cracks');
+    for (let i=0;i<v.length;i+=GROUND_FLOATS) if (v[i]%12===0 && v[i+2]%12===0)
+      assert.ok(Math.abs(v[i+1]-full.vdata[(v[i+2]/12*81+v[i]/12)*GROUND_FLOATS+1])<1e-3);
+    assert.ok(road.strokes.every(Number.isFinite));
+    strokes += road.count; streets++;
+  }
   const ground = parts.find(p=>p.kind===5);
   if (ground) {
     const bytes = await reader.fetchPartBytes(entry,ground);
@@ -54,7 +77,7 @@ for (const {entry,parts,meshes} of tiles) {
 }
 assert.ok(decks>0);
 assert.ok(litCells>0 && forestCells>0);
-console.log({litCells,forestCells});
+console.log({litCells,forestCells,streets,strokes});
 console.log(tiles.length+' surface pairs checked, '+decks+' asphalt vertices retained');
 
 // A far building keeps one outline at every scale: each vertex of the streamed S2 whose building is drawn to the

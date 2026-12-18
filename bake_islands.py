@@ -3,7 +3,7 @@ from pathlib import Path
 import gzip, json, math, random, struct
 import numpy as np
 import nodeul, seonyudo
-from island_glow import Glow, WARM, GREEN
+from island_glow import Glow, WARM
 from make_lqm import quant, qy, _cell, ColoredMesh, pack_colored, tag_bridge, MPath, SRC, tile_decks, clean_ring, yanghwa_section
 from make_basemap_data import LON0, LAT0, KX, KZ, CACHE
 

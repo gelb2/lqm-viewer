@@ -54,7 +54,7 @@ def build(mesh, origin, ring, beams, glow):
         if park.contains(p): return DRY
         return (.30,.36,.18) if rim.contains(p) else GRASS
     kit = Kit(mesh, isle, H, cover, rng, TERRACE, glow)
-    lay, block, lerp, cells, solid, paved, rows = kit.lay, kit.block, kit.lerp, kit.cells, kit.solid, kit.paved, kit.rows
+    lay, block, lerp, solid, paved = kit.lay, kit.block, kit.lerp, kit.solid, kit.paved
     quad = lambda *px: A(*px)
 
     # ---- the road between the decks, at their height, on its own embankment

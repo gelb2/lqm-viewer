@@ -91,11 +91,6 @@ function blob(out, c, r, sub, seed, shade = 1) {
     }
   }
 }
-function lathe(out, prof, sides, col) {
-  for (let k = 0; k + 1 < prof.length; k++) prism(out, 0, 0, prof[k][0], prof[k + 1][0], prof[k][1], prof[k + 1][1], sides, col, false);
-}
-const BARK = [0.10, 0.075, 0.055], PINE_BARK = [0.17, 0.075, 0.045];
-
 const TREE_BARK = [0.088, 0.067, 0.048], TREE_PINE_BARK = [0.125, 0.062, 0.040];
 
 /** Tapered limb between two points (radial normals, no caps). */

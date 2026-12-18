@@ -19,7 +19,7 @@ Output is gzip('LQB3', nv, ni, wvn, wi, terrain vertices (28 bytes: float32 xyz 
 uint32 terrain indices, float32 xyz water vertices, uint32 water indices) in basemap.bin.gz. (make_basemap_data.py fetches/caches the
 terrarium and Overpass inputs under .lqm-cache/basemap).
 """
-import os, sys, gzip, json, math
+import os, gzip, json, math
 from pathlib import Path
 import numpy as np
 import mapbox_earcut as earcut
@@ -405,7 +405,6 @@ def main():
                     if h and pts_in_ring(o, np.array([h[0][0]]), np.array([h[0][1]]))[0]: holes.append(h)
                 osm_polys.append(([o], holes))
     del wj
-    import collections
     # draw larger first so smaller ponds/streams stay on top where polygons overlap
     def parea(o):
         xs = [p[0] for p in o]; zs = [p[1] for p in o]
