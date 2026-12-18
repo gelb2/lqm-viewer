@@ -1,3 +1,4 @@
+import { attachVectorGround } from './vector-ground.js';
 import { loadIslands } from './islands.js';
 // LQM viewer shell: immutable world state + command executor + GPU backends.
 import { v3, perspective, lookAt, matMul } from './math.js';
@@ -114,7 +115,9 @@ function sweep(s) {
     ['sebit', [[-10272,171,5240],[196,84,0]]],
     ['seorae', [[-10272,367,5620],[260,112,0]]],
   ]).get(new URLSearchParams(location.search).get('island'));
-  const bridgeView = islandView ?? new Map([
+  const junctionView = new URLSearchParams(location.search).get('view') === 'junction'
+    ? [[-12054,27,-565],[0,96,9]] : null;
+  const bridgeView = junctionView ?? islandView ?? new Map([
     ['seogang', [[-16780,22,2263],[195,56,35]]],
     ['hannam', [[-9300,18,3240],[-143,137,107]]],
     ['yanghwa-stop', [[-18912,17,1865],[0,273,76]]],
@@ -188,7 +191,7 @@ function sweep(s) {
           const blobs = await reader.fetchParts(e, want);
           for (let i = 0; i < want.length; i++) {
             const part = want[i], bytes = blobs[i];
-            if (part.kind === 0) raw.terrain = R.buildTerrain(e, bytes);
+            if (part.kind === 0) raw.terrain = attachVectorGround(R.buildTerrain(e, bytes), e, bytes, R, invalidate);
             else if (part.kind === 5) raw.ground = R.buildColored(e, bytes, part);
             else if (part.kind === 2) raw.trees = R.buildTrees({ entry: e }, bytes);
             else if (part.kind === 3) raw.points = R.buildPoints({ entry: e }, bytes);
@@ -268,7 +271,8 @@ function sweep(s) {
         coarseCount++;
       }
       if (!wide && td?.baseLoaded) {
-        tiles.push({ entry, terrain: resources.get(td.terrainId), ground: resources.get(td.groundId),
+        const terrain = resources.get(td.terrainId);
+        tiles.push({ entry, terrain: terrain?.forEye?.(eye) ?? terrain, ground: resources.get(td.groundId),
           trees: resources.get(td.treesId), points: resources.get(td.pointsId), baseUbo: resources.get(td.baseUboId), visuals });
       } else if (city) {
         tiles.push({ entry, coarse: true, baseUbo: city.baseUbo, terrain: s.layers.terrain ? city.terrain : null,

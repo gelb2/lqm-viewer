@@ -513,14 +513,45 @@ fn boxPulse(u: f32, lo: f32, hi: f32, w: f32) -> f32 {
   }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
-const WGSL_TERRAIN = WGSL_GLOBAL + WGSL_WET + `
+// Integer hashing avoids the repeating checks of sin(dot(...)) at city coordinates.
+const grainWG = `
+fn aggregate(p: vec2<f32>) -> f32 {
+  let cell = bitcast<vec2<u32>>(vec2<i32>(floor(p)));
+  let h = (cell.x*1597334677u) ^ (cell.y*3812015801u);
+  let v = (h ^ (h >> 16u))*2246822519u;
+  return f32(v >> 16u)/65536.0 - 0.5;
+}`;
+const grainGL = `
+float aggregate(vec2 p) {
+  uvec2 cell = uvec2(ivec2(floor(p)));
+  uint h = (cell.x*1597334677u) ^ (cell.y*3812015801u);
+  uint v = (h ^ (h >> 16u))*2246822519u;
+  return float(v >> 16u)/65536.0 - 0.5;
+}`;
+
+// Only modulate asphalt luminance. The plan does not encode paver colours or curb geometry.
+function roadDetail(wgpu) {
+  const decl = wgpu ? 'let' : 'vec2';
+  const scalar = wgpu ? 'let' : 'float';
+  return `
+  ${decl} roadPos = ${wgpu ? 'i.wpos.xz' : 'vW.xz'};
+  ${decl} metres = fwidth(roadPos);
+  ${scalar} pixel = max(metres.x,metres.y);
+  if (pixel < 0.16 && street > 0.0) {
+    ${decl} rotated = ${wgpu ? 'vec2<f32>' : 'vec2'}(roadPos.x*0.8-roadPos.y*0.6,roadPos.x*0.6+roadPos.y*0.8);
+    ${scalar} grit = aggregate(rotated*9.0)*0.15*(1.0-smoothstep(0.055,0.16,pixel))
+      + aggregate(roadPos*27.0)*0.26*(1.0-smoothstep(0.018,0.055,pixel));
+    albedo = albedo*(1.0+street*grit);
+  }`;
+}
+const WGSL_TERRAIN = WGSL_GLOBAL + WGSL_WET + grainWG + `
 @group(2) @binding(0) var plan: texture_2d<f32>;
 @group(2) @binding(1) var cityCover: texture_2d<f32>;
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) h: f32 };
-@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec3<f32>) -> VSOut {
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) h: f32, @location(3) @interpolate(flat) paintId: f32 };
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) nrm: vec4<f32>) -> VSOut {
   var o: VSOut;
   let wp = vec3<f32>(p.x + T.misc.x, p.y, p.z + T.misc.y);
-  o.pos = G.viewProj * vec4<f32>(wp - G.camPos.xyz, 1.0); o.wpos = wp; o.nrm = nrm; o.h = p.y;
+  o.pos = G.viewProj * vec4<f32>(wp - G.camPos.xyz, 1.0); o.wpos = wp; o.nrm = nrm.xyz; o.paintId = nrm.w; o.h = p.y;
   return o;
 }
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
@@ -539,15 +570,21 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let q = vec2<f32>(i.wpos.x * 0.8 - i.wpos.z * 0.6, i.wpos.x * 0.6 + i.wpos.z * 0.8);
   let cn = vnoise(q * 0.13) * 0.5 + vnoise(q * 0.37 + vec2<f32>(17.0, 3.0)) * 0.35 + vnoise(q * 0.9) * 0.15;
   let forest = mix(vec3<f32>(0.024, 0.044, 0.018), vec3<f32>(0.066, 0.100, 0.035), smoothstep(0.28, 0.78, cn)) * (0.8 + 0.4 * nz);
-  let rg = textureSample(plan, boundarySampler, (i.wpos.xz - T.misc.xy) / 960.0).rg;
+  var rg = textureSample(plan, boundarySampler, (i.wpos.xz - T.misc.xy) / 960.0).rg;
+  if (i.paintId > 1.5) {
+    let weight = 1.0-smoothstep(220.0,420.0,length(i.wpos-G.camPos.xyz));
+    let exact = select(vec2<f32>(1.0,(i.paintId-2.0)/255.0),vec2<f32>(0.0),i.paintId>256.0);
+    rg = mix(rg,exact,weight);
+  }
   let value = rg.g / max(rg.r, 0.001);
   let pavement = srgb2lin(vec3<f32>(max(0.36,value)) * select(vec3<f32>(0.98,1.0,1.03),vec3<f32>(1.0,0.97,0.91),value>0.5));
   let grass = vec3<f32>(0.07,0.11,0.045) * (0.76+0.48*cn);
   let paint = mix(grass, pavement, smoothstep(0.025,0.33,value));
-  let albedo = mix(mix(built, forest, wood), paint*(0.88+0.24*nz), rg.r);
+  var albedo = mix(mix(built, forest, wood), paint*(0.88+0.24*nz), rg.r);
   let site = textureSample(cityCover, boundarySampler, (i.wpos.xz - T.misc.xy) / 960.0);
   let dist = length(i.wpos - G.camPos.xyz);
   let street = smoothstep(0.25,0.34,value) * (1.0-smoothstep(0.39,0.49,value)) * rg.r;
+${roadDetail(true)}
   let response = 1.0 + 0.42*dot(normalize(G.camPos.xyz - i.wpos).xz, SUN_DIR.xz);
   let canopy = smoothstep(0.0,0.73,site.r) * (1.0 - smoothstep(0.08,0.31,value)*rg.r);
   let crowns = vec3<f32>(0.049,0.076,0.024) * GAIN * response * (0.54 + 0.92*cn);
@@ -960,6 +997,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   });
   const pBuilding = mk(WGSL_BUILDING, [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }, { shaderLocation: 1, offset: 8, format: 'unorm16x4' }] }]);
   const pColored = mk(WGSL_COLORED, [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm16x4' }] }, { arrayStride: 4, attributes: [{ shaderLocation: 1, offset: 0, format: 'unorm8x4' }] }]);
+  let vectorPipeline;
   const pTerrain = mk(WGSL_TERRAIN, [{ arrayStride: 24, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }]);
   const vblInst = [{ arrayStride: PROPS.stride, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 3, offset: 24, format: 'float32x3' }] }, { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x4' }] }];
   const pLandmark = mk(WGSL_LANDMARK, [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'snorm16x4' }, { shaderLocation: 1, offset: 8, format: 'snorm8x4' }, { shaderLocation: 2, offset: 12, format: 'unorm8x4' }] }]);
@@ -1041,13 +1079,20 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
       const bg = device.createBindGroup({ layout: tileBGL, entries: [{ binding: 0, resource: { buffer: buf } }] });
       return { alpha, buf, bg, data, setAlpha(a, start = 0) { this.alpha = a; this.start = start; this.data[7] = start; this.data[3] = a; device.queue.writeBuffer(this.buf, 0, this.data); }, destroy() { this.buf.destroy(); } };
     },
-    buildTerrain(e, bytes) {
-      const { vdata, idx, size, plan } = decodeTerrain(e, bytes);
-      const tex = device.createTexture({size:[size,size], format:'rg8unorm', usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
-      device.queue.writeTexture({texture:tex}, plan, {bytesPerRow:size*2}, [size,size]);
-      const surface = device.createBindGroup({layout:planLayout, entries:[{binding:0,resource:tex.createView()},{binding:1,resource:e.cover ?? emptyCover}]});
+    buildTerrain(e, bytes, vector, sharedSurface) {
+      const grid = decodeTerrain(e, bytes), { size, plan } = grid;
+      const { vdata, idx } = vector ? vector.drape(grid.vdata) : grid;
+      let surface = sharedSurface, tex;
+      if (!surface) {
+        tex = device.createTexture({size:[size,size], format:'rg8unorm', usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
+        device.queue.writeTexture({texture:tex}, plan, {bytesPerRow:size*2}, [size,size]);
+        surface = device.createBindGroup({layout:planLayout, entries:[{binding:0,resource:tex.createView()},{binding:1,resource:e.cover ?? emptyCover}]});
+      }
       const vb = wbuf(vdata, GPUBufferUsage.VERTEX), ib = wbuf(idx, GPUBufferUsage.INDEX);
-      return { type: 'terrain', surface, vb, ib, indexCount: idx.length, destroy() { tex.destroy(); vb.destroy(); ib.destroy(); } };
+      if (vector) vectorPipeline ??= mk(WGSL_TERRAIN, [{arrayStride:28, attributes:[
+        {shaderLocation:0,offset:0,format:'float32x3'}, {shaderLocation:1,offset:12,format:'float32x4'}]}]);
+      return { type: 'terrain', surface, vb, ib, pipeline:vector ? vectorPipeline : pTerrain,
+        format:idx.BYTES_PER_ELEMENT === 4 ? 'uint32' : 'uint16', indexCount: idx.length, destroy() { tex?.destroy(); vb.destroy(); ib.destroy(); } };
     },
     buildBasemap(bytes) {
       const vb = wbuf(bytes.vertices, GPUBufferUsage.VERTEX), ib = wbuf(bytes.indices, GPUBufferUsage.INDEX);
@@ -1138,7 +1183,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
       }
       for (const td of tiles) {
         const bg = td.baseUbo.bg;
-        if (td.terrain) { pass.setPipeline(pTerrain); pass.setBindGroup(2, td.terrain.surface); pass.setBindGroup(1, bg); pass.setVertexBuffer(0, td.terrain.vb); pass.setIndexBuffer(td.terrain.ib, 'uint16'); pass.drawIndexed(td.terrain.indexCount); tris += td.terrain.indexCount / 3; }
+        if (td.terrain) { pass.setPipeline(td.terrain.pipeline); pass.setBindGroup(2, td.terrain.surface); pass.setBindGroup(1, bg); pass.setVertexBuffer(0, td.terrain.vb); pass.setIndexBuffer(td.terrain.ib, td.terrain.format); pass.drawIndexed(td.terrain.indexCount); tris += td.terrain.indexCount / 3; }
         if (td.ground) { pass.setPipeline(pColored); pass.setBindGroup(1, bg); pass.setVertexBuffer(0, td.ground.posVB); pass.setVertexBuffer(1, td.ground.colVB); pass.setIndexBuffer(td.ground.ib, 'uint16'); pass.drawIndexed(td.ground.indexCount); tris += td.ground.indexCount / 3; }
         tris += propDraws(td, eye, (kind, near, range, g, buf) => {
           if (kind === 'tree' && !near && hasImpostors) {
@@ -1329,13 +1374,13 @@ void main() {
 }`;
 const GL_T_VS = `#version 300 es
 precision highp float;
-layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm;
+layout(location=0) in vec3 aPos; layout(location=1) in vec4 aNrm;
 uniform mat4 uVP; uniform vec4 uMisc; uniform vec4 uCam;
-out vec3 vW; out vec3 vN; out float vH;
-void main() { vec3 wp = vec3(aPos.x + uMisc.x, aPos.y, aPos.z + uMisc.y); vW = wp; vN = aNrm; vH = aPos.y; gl_Position = uVP * vec4(wp - uCam.xyz, 1.0); }`;
-const GL_T_FS = GLS_PRE + GLSL_WET + `
+out vec3 vW; out vec3 vN; out float vH; flat out float paintId;
+void main() { vec3 wp = vec3(aPos.x + uMisc.x, aPos.y, aPos.z + uMisc.y); vW = wp; vN = aNrm.xyz; paintId = aNrm.w; vH = aPos.y; gl_Position = uVP * vec4(wp - uCam.xyz, 1.0); }`;
+const GL_T_FS = GLS_PRE + GLSL_WET + grainGL + `
 uniform highp sampler2D uPlan, uCover;
-in vec3 vW; in vec3 vN; in float vH; out vec4 oC;
+in vec3 vW; in vec3 vN; in float vH; flat in float paintId; out vec4 oC;
 void main() {
   vec3 n = normalize(vN);
   float nz = vnoise(vW.xz * 0.06) * 0.6 + vnoise(vW.xz * 0.25) * 0.4;
@@ -1350,6 +1395,11 @@ void main() {
   float cn = vnoise(q * 0.13) * 0.5 + vnoise(q * 0.37 + vec2(17.0, 3.0)) * 0.35 + vnoise(q * 0.9) * 0.15;
   vec3 forest = mix(vec3(0.024, 0.044, 0.018), vec3(0.066, 0.100, 0.035), smoothstep(0.28, 0.78, cn)) * (0.8 + 0.4 * nz);
   vec2 rg = texture(uPlan, (vW.xz - uMisc.xy) / 960.0).rg;
+  if (paintId > 1.5) {
+    float weight = 1.0-smoothstep(220.0,420.0,length(vW-uCam.xyz));
+    vec2 exact = paintId>256.0 ? vec2(0.0) : vec2(1.0,(paintId-2.0)/255.0);
+    rg = mix(rg,exact,weight);
+  }
   float value = rg.g / max(rg.r, 0.001);
   vec3 pavement = srgb2lin(vec3(max(0.36,value)) * (value>0.5 ? vec3(1.0,0.97,0.91) : vec3(0.98,1.0,1.03)));
   vec3 grass = vec3(0.07,0.11,0.045) * (0.76+0.48*cn);
@@ -1358,6 +1408,7 @@ void main() {
   vec4 site = texture(uCover, (vW.xz - uMisc.xy) / 960.0);
   float dist = length(vW - uCam.xyz);
   float street = smoothstep(0.25,0.34,value) * (1.0-smoothstep(0.39,0.49,value)) * rg.r;
+${roadDetail(false)}
   float response = 1.0 + 0.42*dot(normalize(uCam.xyz - vW).xz, SUN_DIR.xz);
   float canopy = smoothstep(0.0,0.73,site.r) * (1.0 - smoothstep(0.08,0.31,value)*rg.r);
   vec3 crowns = vec3(0.049,0.076,0.024) * GAIN * response * (0.54 + 0.92*cn);
@@ -1801,21 +1852,24 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
         destroy() { gone = true; for (const ch of chunks) { if (ch.far) free(ch.far.all); if (ch.near) free(ch.near); } },
       };
     },
-    buildTerrain(e, bytes) {
-      const { vdata, idx, size, plan } = decodeTerrain(e, bytes);
-      const surface = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE6);
-      gl.bindTexture(gl.TEXTURE_2D, surface);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, size, size, 0, gl.RG, gl.UNSIGNED_BYTE, plan);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    buildTerrain(e, bytes, vector, sharedSurface) {
+      const grid = decodeTerrain(e, bytes), { size, plan } = grid;
+      const { vdata, idx } = vector ? vector.drape(grid.vdata) : grid;
+      const surface = sharedSurface ?? gl.createTexture();
+      if (!sharedSurface) {
+        gl.activeTexture(gl.TEXTURE6);
+        gl.bindTexture(gl.TEXTURE_2D, surface);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, size, size, 0, gl.RG, gl.UNSIGNED_BYTE, plan);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      }
       const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
       const vb = buf(gl.ARRAY_BUFFER, vdata), ib = buf(gl.ELEMENT_ARRAY_BUFFER, idx);
-      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, vector ? 28 : 24, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, vector ? 4 : 3, gl.FLOAT, false, vector ? 28 : 24, 12);
       gl.bindVertexArray(null); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
-      return { type: 'terrain', surface, vao, vb, ib, indexCount: idx.length, destroy() { gl.deleteTexture(surface); gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } };
+      return { type: 'terrain', surface, vao, vb, ib, format:idx.BYTES_PER_ELEMENT === 4 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, indexCount: idx.length, destroy() { if (!sharedSurface) gl.deleteTexture(surface); gl.deleteBuffer(vb); gl.deleteBuffer(ib); gl.deleteVertexArray(vao); } };
     },
     buildBasemap(bytes) {
       const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
@@ -1912,7 +1966,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
           gl.activeTexture(gl.TEXTURE7);
           gl.bindTexture(gl.TEXTURE_2D, e.cover ?? emptyCover);
           gl.uniform1i(PT.u.uCover, 7);
-          gl.bindVertexArray(td.terrain.vao); gl.drawElements(gl.TRIANGLES, td.terrain.indexCount, gl.UNSIGNED_SHORT, 0); tris += td.terrain.indexCount / 3;
+          gl.bindVertexArray(td.terrain.vao); gl.drawElements(gl.TRIANGLES, td.terrain.indexCount, td.terrain.format, 0); tris += td.terrain.indexCount / 3;
         }
         if (td.ground) {
           setGlobals(PC, vp, eye, now); gl.uniform4f(PC.u.uOrigin, ox, oz, qr, 1);
