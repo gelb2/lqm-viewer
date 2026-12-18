@@ -12,7 +12,9 @@
 // Nothing is random, so nothing shimmers. Wet roads use the same march: lamps, signs and windows stand in them, drawn
 // out towards the viewer (Tatarchuk, "Artist-Directable Real-Time Rain Rendering in City Environments", 2006).
 import { toWGSL } from './glsl.js';
+import { LITE } from './pace.js';
 
+const STEPS = LITE ? 9 : 14;   // of a reflected ray
 export const WAVE_SIZE = 256;
 const RANGE = 3.5, SQUARE = 8;   // slopes stored over +-RANGE, their square over 0..SQUARE (the patch's mean square is 1)
 /** One tile of wind waves, RGBA8: slope across, slope along, slope squared. Waves run mostly with +x. */
@@ -74,8 +76,8 @@ vec4 march(vec3 w, vec3 R, float sigma) {
   float most = clamp(min(lim.x, lim.y), 0.0, 1.0);
   float t0 = 0.0;
   float want0 = length(o);
-  for (int k = 0; k < 14; k++) {
-    float e = (float(k) + 1.0) / 14.0;
+  for (int k = 0; k < ${STEPS}; k++) {
+    float e = (float(k) + 1.0) / ${STEPS}.0;
     float s = most * e * (0.3 + 0.7 * e);
     float t = far * s * c0.w / (w1 - s * (w1 - c0.w));
     float want = length(o + R * t);
@@ -205,7 +207,7 @@ vec3 waterRad(vec3 alb, vec3 w, vec3 rel, vec2 dx, vec2 dy, float tm) {
     float s2 = sqrt(vary * 0.5 + total * 0.3);
     vec4 a = march(w, normalize(Rm), s2);
     vec4 b = march(w, normalize(vec3(Rm.x, Rm.y + s2 * 1.5, Rm.z)), s2 * 1.4);
-    vec4 c = march(w, normalize(vec3(Rm.x, max(Rm.y - s2 * 1.1, 0.01), Rm.z)), s2 * 1.2);
+    ${LITE ? 'vec4 c = a;' : 'vec4 c = march(w, normalize(vec3(Rm.x, max(Rm.y - s2 * 1.1, 0.01), Rm.z)), s2 * 1.2);'}
     vec3 ka = vec3(0.4, 0.3, 0.3) * max(vec3(a.w, b.w, c.w), vec3(0.0));
     float open = dot(vec3(0.4, 0.3, 0.3), max(-vec3(a.w, b.w, c.w), vec3(0.0)));
     met = ka.x + ka.y + ka.z;

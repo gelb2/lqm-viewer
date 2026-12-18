@@ -183,3 +183,21 @@ console.log('state-machine and boundary tests passed');
   assert.ok(!inFrustum({ ...entry, originX: entry.originX + 3000 }, vp, eye));
   assert.ok(!inFrustum({ ...entry, originZ: 3000 }, vp, eye));
 }
+
+// The picture's size follows the device (pace.js): model devices that take so long a pixel, or are held back otherwise.
+{
+  const { makePace, LEVELS } = await import('./pace.js');
+  const run = (start, ms, seconds) => {   // ms(pixels): what a frame takes; shown on a 60 Hz screen
+    const p = makePace(start), took = []; let t = 0, changes = 0;
+    while (t < seconds * 1000) { const d = Math.ceil(ms(p.pixels(true)) / 16.67 - 0.01) * 16.67; t += d; if (p.frame(d, t)) changes++; took.push(d); }
+    return { level: p.level, changes, last: took.slice(-30).reduce((a, b) => a + b) / 30 };
+  };
+  const fast = run(0, () => 5, 60); assert.equal(fast.level, 0); assert.equal(fast.changes, 0);
+  assert.equal(run(2, () => 5, 60).level, 0);                                       // a strong phone earns the full picture
+  const slow = run(2, n => n / 1600000 * 60, 120); assert.ok(slow.last < 24, 'a slow phone must reach a smooth level'); assert.ok(slow.changes < 12, 'and settle there');
+  assert.equal(run(2, n => n / 1600000 * 300, 60).level, LEVELS.length - 1);        // a very slow one ends at the smallest
+  assert.equal(run(2, n => n / 1600000 * 1500, 30).level, LEVELS.length - 1);       // even at one frame a second
+  assert.ok(run(2, () => 33, 25).level <= 2);                                       // held at 30 Hz: fewer pixels would not help
+  assert.equal(makePace(4).pixels(false), LEVELS[1]);
+}
+console.log('frame pace tests passed');

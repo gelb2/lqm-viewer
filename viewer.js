@@ -11,6 +11,7 @@ import { loadLeafAtlas, loadTreeAtlas } from './treeatlas.js';
 import { MAP_URLS } from './mapfiles.js';
 import { mountWeather } from './weather.js';
 import { riverIndex } from './water.js';
+import { makePace, LITE } from './pace.js';
 import { mountClock } from './timeofday.js';
 
 const $ = id => document.getElementById(id);
@@ -553,8 +554,11 @@ function sweep(s) {
   window.addEventListener('blur', () => keys.clear());
 
   // ---------------- UI ----------------
+  // the picture's size (pace.js): smaller while it moves if the device cannot keep up, full once it stands
+  const pace = makePace();
+  let inMotion = false, sharpTimer = 0;
   function updateViewport() {
-    R.resize();
+    R.resize(pace.pixels(inMotion));
     dispatch({ type: 'viewport', w: canvas.clientWidth || 1280, h: canvas.clientHeight || 720 });
   }
   new ResizeObserver(updateViewport).observe(stage);
@@ -640,7 +644,7 @@ function sweep(s) {
     if (document.hidden) return;
     clock.tick(now);
     flushTwo();
-    const dt = Math.min(0.05, (now - lastFrame) / 1000);
+    const since = now - lastFrame, dt = Math.min(0.05, since / 1000);
     lastFrame = now;
     rollWheel(dt);
     const s0 = state();
@@ -661,6 +665,16 @@ function sweep(s) {
       else settleTimer = setTimeout(() => { schedule(); invalidate(); }, 140);
       evictionTimer = setTimeout(schedule, 2800);
     }
+    const going = s1.camera !== s0.camera || clock.playing;
+    if (going && wasGoing) pace.frame(since, now);
+    const flowed = flowing; wasGoing = going; flowing = false;
+    if (going) { clearTimeout(sharpTimer); sharpTimer = setTimeout(function sharpen() {
+      // not under a finger that rests, nor over a river that flows on
+      if (touches.size || clock.playing) { sharpTimer = setTimeout(sharpen, 280); return; }
+      if (!flowsHere()) { inMotion = false; invalidate(); }
+    }, 280); }
+    if (going || flowed || flowsHere()) inMotion = true;
+    R.resize(pace.pixels(inMotion));
     renderState(state(), now);
     if (firstFrame) { firstFrame = false; msgEl.textContent = ''; }
     updateUi();
@@ -671,15 +685,16 @@ function sweep(s) {
   // less motion: the river flows while it is near and in sight, and rain falls (only the finishing pass is drawn again).
   // A view that stops gets two more frames, for the reflections, which come from the frame before, to catch up.
   const stillness = matchMedia('(prefers-reduced-motion: reduce)');
-  let echoes = 0, flowTimer = 0;
+  const FLOW_MS = LITE ? 42 : 26, flowsHere = () => !stillness.matches && riverInView(camPos(state().camera), state().camera.target);
+  let echoes = 0, flowTimer = 0, flowing = false, wasGoing = false;
   function keepFlowing(now, moved) {
     if (moved) echoes = 2;
     if (queued) return;
     if (echoes > 0) { echoes--; invalidate(); return; }
     clearTimeout(flowTimer);
     if (stillness.matches) return;
-    if (riverInView(camPos(state().camera), state().camera.target)) flowTimer = setTimeout(invalidate, 26);
-    else if (weather.raining) flowTimer = setTimeout(() => requestAnimationFrame(rainOn), 26);
+    if (flowsHere()) flowTimer = setTimeout(() => { if (!queued) flowing = true; invalidate(); }, FLOW_MS);
+    else if (weather.raining) flowTimer = setTimeout(() => requestAnimationFrame(rainOn), FLOW_MS);
   }
   function rainOn(now) {
     if (queued || document.hidden) return;
@@ -695,7 +710,7 @@ function sweep(s) {
   invalidate();
 
   window.__v = {
-    clock,
+    clock, pace,
     overviewCount: overview.size, get state() { return state(); }, get backend() { return R.kind; }, dispatch, advance, resources, packInfo, fileBytes: packInfo.header.fileBytes, dirSize: packInfo.dir.size,
     get cam() { return state().camera; }, camDist: () => camDist(state().camera), INIT,
     get tileCount() { return Object.keys(state().tiles).length; }, get landmarks() { return state().landmarks; },

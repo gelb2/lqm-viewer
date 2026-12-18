@@ -4,6 +4,7 @@ import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
 import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_FADE, TREE_TINTS, SIGN_COLS } from './props.js';
 import { WGSL_WATER, GLSL_WATER, WGSL_WET, GLSL_WET, waveMips } from './water.js';
 import { glitterLights, glitterWGSL, glitterGLFS, glitterStripGL, GLITTER_GL_VS } from './glitter.js';
+import { LITE } from './pace.js';
 import { WGSL_FACADE, GLSL_FACADE, wordMips } from './facade.js';
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
 import { WGSL_HASH, WGSL_LIGHT, GLSL_LIGHT, lightAt, packLight, clearOf, dynWGSL, LIGHT_VEC4S, START } from './shading.js';
@@ -936,7 +937,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   signs.forEach((c, i) => device.queue.copyExternalImageToTexture({ source: c }, { texture: words, mipLevel: i }, [c.width, c.height]));
   const globalGroup = prev => device.createBindGroup({ layout: globalBGL, entries: [
     { binding: 13, resource: { buffer: prevBuf } }, { binding: 14, resource: prev }, { binding: 15, resource: waves.createView() }, { binding: 17, resource: words.createView() },
-    { binding: 16, resource: device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 8, addressModeU: 'repeat', addressModeV: 'repeat' }) },
+    { binding: 16, resource: device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: LITE ? 2 : 8, addressModeU: 'repeat', addressModeV: 'repeat' }) },
     { binding: 0, resource: { buffer: gubo } }, { binding: 1, resource: wallsView }, { binding: 2, resource: roofsView }, { binding: 3, resource: atlasSamp },
     { binding: 7, resource: boundary.createView() },
     { binding: 8, resource: device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear' }) },
@@ -1011,8 +1012,8 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const glitter = glitterLights(SPANS), glitterVB = wbuf(glitter, GPUBufferUsage.VERTEX);
   const gdata = new Float32Array(32 + LIGHT_VEC4S * 4);
   let msaaTex, depthTex, msaaView, depthView;
-  function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(1600000 / Math.max(1, canvas.clientWidth * canvas.clientHeight)));
+  function resize(pixels = 1600000) {   // pixels: at most so many (pace.js)
+    const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(pixels / Math.max(1, canvas.clientWidth * canvas.clientHeight)));
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (canvas.width !== w || canvas.height !== h || !msaaTex) {
       canvas.width = w; canvas.height = h;
@@ -1710,8 +1711,8 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
   const bgVao = gl.createVertexArray();
   const propBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, propBuf); gl.bufferData(gl.ARRAY_BUFFER, PROPS.data, gl.STATIC_DRAW);
   const buf = (target, data) => { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; };
-  function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(1600000 / Math.max(1, canvas.clientWidth * canvas.clientHeight)));
+  function resize(pixels = 1600000) {   // pixels: at most so many (pace.js)
+    const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(pixels / Math.max(1, canvas.clientWidth * canvas.clientHeight)));
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     if (post?.resize(w, h)) prevData[19] = 0;

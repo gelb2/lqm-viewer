@@ -11,6 +11,7 @@
 //    flashes if that slope is one of the share. Where few slopes will do, sparks are rare, not dim, so the column frays
 //    at its edges. Their mean is the light above, at any distance.
 import { toWGSL } from './glsl.js';
+import { LITE } from './pace.js';
 import { RIVER_LEVEL, RIVER_LIGHTS } from './riverlights.js';
 
 /** Instances (x, height over the river, z, kind) of all lights. spans: the bridges' [x, z, x1, z1, palette, height]. */
@@ -29,7 +30,7 @@ const float LEVEL = ${RIVER_LEVEL.toFixed(3)};
 // how much of a light is drawn: with distance fewer lights stand for all, each the stronger; 0: not this one
 float stripGain(vec4 light, vec3 eye) {
   float d = length(eye - vec3(light.x, LEVEL, light.z));
-  float share = min(1.0, 800.0 / d);
+  float share = min(1.0, ${LITE ? '450.0' : '800.0'} / d);
   if (light.w < 9.5) { share = min(1.0, 2600.0 / d); }
   float h = hash21(light.xz * 0.37);
   return (1.0 - smoothstep(share * 0.85, share, h * 0.999)) / share * (1.0 - smoothstep(5200.0, 6500.0, d));
