@@ -452,6 +452,14 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   o.pos = G.viewProj * vec4<f32>(rel, 1.0); o.wpos = p; o.nrm = n.xyz; o.col = col; o.rel = rel;
   return o;
 }
+// Box-filtered periodic pulse [lo, hi] with pixel footprint w = fwidth(uv): exact mean once a period is under a pixel.
+fn pulsePrim(t: f32, lo: f32, hi: f32) -> f32 {
+  return floor(t) * (hi - lo) + clamp(fract(t) - lo, 0.0, hi - lo);
+}
+fn boxPulse(u: f32, lo: f32, hi: f32, w: f32) -> f32 {
+  let ww = max(w, 1e-5);
+  return (pulsePrim(u + ww * 0.5, lo, hi) - pulsePrim(u - ww * 0.5, lo, hi)) / ww;
+}
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
   var n = normalize(i.nrm);
   if (dot(n, i.rel) > 0.0) { n = -n; }
@@ -474,12 +482,11 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
     // some seen through blinds; once a window is under a few pixels, its mean
     let q = floor(wp / vec3<f32>(3.2, 3.8, 3.2) + vec3<f32>(0.013));
     let h = hash21(q.xz * 0.37 + vec2<f32>(q.y * 1.71 + 5.1, q.y * 0.53 + 1.3));
-    let fu = fract(paneUV.x); let fv = fract(paneUV.y);
-    let pane = smoothstep(0.07 - paneFW.x, 0.07 + paneFW.x, fu) * (1.0 - smoothstep(0.93 - paneFW.x, 0.93 + paneFW.x, fu))
-             * smoothstep(0.18 - paneFW.y, 0.18 + paneFW.y, fv) * (1.0 - smoothstep(0.86 - paneFW.y, 0.86 + paneFW.y, fv));
+    let fv = fract(paneUV.y);
+    let pane = boxPulse(paneUV.x, 0.07, 0.93, paneFW.x) * boxPulse(paneUV.y, 0.18, 0.86, paneFW.y);
     let far = smoothstep(0.12, 0.45, max(paneFW.x, paneFW.y));
     let blind = step(0.62, fract(h * 13.0));
-    let slats = mix(0.72 + 0.28 * step(0.5, fract(fv * 18.0)), 0.86, far);
+    let slats = mix(0.72 + 0.28 * boxPulse(fv * 18.0, 0.5, 1.0, paneFW.y * 18.0), 0.86, far);
     let tone = select(vec3<f32>(1.0, 0.72, 0.42), vec3<f32>(0.82, 0.90, 1.0), fract(h * 41.0) < 0.5);
     let room = tone * mix((0.35 + 0.65 * smoothstep(0.18, 0.86, fv)) * pane, 0.47, far) * mix(1.0, 0.45 * slats, blind);
     let on = switchOn(LAMPS, (1.0 - h) / 0.25) * (0.35 + 0.65 * fract(h * 23.0));
@@ -1469,6 +1476,11 @@ void main() {
 }`;
 const GL_LM_FS = GLS_PRE + `
 in vec3 vW; in vec3 vN; in vec4 vCol; in vec3 vRel; out vec4 oC;
+float pulsePrim(float t, float lo, float hi) { return floor(t) * (hi - lo) + clamp(fract(t) - lo, 0.0, hi - lo); }
+float boxPulse(float u, float lo, float hi, float w) {
+  float ww = max(w, 1e-5);
+  return (pulsePrim(u + ww * 0.5, lo, hi) - pulsePrim(u - ww * 0.5, lo, hi)) / ww;
+}
 void main() {
   vec3 n = normalize(vN);
   if (dot(n, vRel) > 0.0) n = -n;
@@ -1486,12 +1498,11 @@ void main() {
     rad = shade(alb, n) * 0.30 + skyRad(R) * (0.08 + 0.80 * F) + SUN_COL * 0.30 * pow(glint, 220.0);
     vec3 q = floor(wp / vec3(3.2, 3.8, 3.2) + vec3(0.013));
     float h = hash21(q.xz * 0.37 + vec2(q.y * 1.71 + 5.1, q.y * 0.53 + 1.3));
-    float fu = fract(paneUV.x), fv = fract(paneUV.y);
-    float pane = smoothstep(0.07 - paneFW.x, 0.07 + paneFW.x, fu) * (1.0 - smoothstep(0.93 - paneFW.x, 0.93 + paneFW.x, fu))
-               * smoothstep(0.18 - paneFW.y, 0.18 + paneFW.y, fv) * (1.0 - smoothstep(0.86 - paneFW.y, 0.86 + paneFW.y, fv));
+    float fv = fract(paneUV.y);
+    float pane = boxPulse(paneUV.x, 0.07, 0.93, paneFW.x) * boxPulse(paneUV.y, 0.18, 0.86, paneFW.y);
     float far = smoothstep(0.12, 0.45, max(paneFW.x, paneFW.y));
     float blind = step(0.62, fract(h * 13.0));
-    float slats = mix(0.72 + 0.28 * step(0.5, fract(fv * 18.0)), 0.86, far);
+    float slats = mix(0.72 + 0.28 * boxPulse(fv * 18.0, 0.5, 1.0, paneFW.y * 18.0), 0.86, far);
     vec3 tone = fract(h * 41.0) < 0.5 ? vec3(0.82, 0.90, 1.0) : vec3(1.0, 0.72, 0.42);
     vec3 room = tone * mix(vec3((0.35 + 0.65 * smoothstep(0.18, 0.86, fv)) * pane), vec3(0.47), far) * mix(1.0, 0.45 * slats, blind);
     float on = switchOn(LAMPS, (1.0 - h) / 0.25) * (0.35 + 0.65 * fract(h * 23.0));
