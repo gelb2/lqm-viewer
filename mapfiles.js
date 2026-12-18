@@ -2,8 +2,8 @@
 export const MAP_BASE = 'https://lqm-maps.magpielabs.co.kr';
 export const MAP_URLS = Object.freeze({
   "pack": "https://lqm-maps.magpielabs.co.kr/seoul.781f3ff21ee3.lqm",
-  "landmarks": "https://lqm-maps.magpielabs.co.kr/landmarks.lqb?v=73a718cfa54f",
-  "basemap": "https://lqm-maps.magpielabs.co.kr/basemap.bin.gz?v=9fd9c41d8f47",
+  "landmarks": "https://lqm-maps.magpielabs.co.kr/landmarks.lqb?v=64b208cec2f9",
+  "basemap": "https://lqm-maps.magpielabs.co.kr/basemap.bin.gz?v=c842b6d7d9ca",
   "treeAtlas": "https://lqm-maps.magpielabs.co.kr/tree_atlas.lqa?v=182915634039",
   "leafAtlas": "https://lqm-maps.magpielabs.co.kr/leaf_atlas.lqa?v=f388ed8f080b"
 });

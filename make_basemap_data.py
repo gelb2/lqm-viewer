@@ -69,7 +69,7 @@ def get_dem(z=11):
 def overpass(query, dest):
     if os.path.exists(dest) and os.path.getsize(dest) > 0:
         return True
-    hosts = ["https://overpass.kumi.systems/api/interpreter", "https://lz4.overpass-api.de/api/interpreter", "https://z.overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
+    hosts = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter", "https://lz4.overpass-api.de/api/interpreter", "https://z.overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     for k in range(10):
         host = hosts[k % len(hosts)]

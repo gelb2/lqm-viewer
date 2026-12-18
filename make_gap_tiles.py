@@ -1,4 +1,5 @@
-"""Fill the notch in the surveyed tiles between Yongsan and Seocho (x -16..-12, z 4..6) from open data.
+"""Fill the notch in the surveyed tiles between Yongsan and Seocho (x -16..-12, z 4..6), and Yeouido with the bank
+south of it (x -20..-17, z 3..5), from open data.
 
 The LocationQuest survey stops at the river there, which cut Banpo bridge in mid-river and left Dongjak and Hangang
 bridges out altogether. This writes tiles of the same layer format into tiles_extra/, which make_lqm.py and
@@ -10,7 +11,7 @@ make_basemap.py read beside the surveyed ones:
 
 Not surveyed, so estimated: building heights OSM does not give, deck heights, pavements, lamps and street trees.
 
-  python make_gap_tiles.py      (needs shapely, scipy and rasterio; network on the first run only)
+  uv run --with scipy --with rasterio make_gap_tiles.py [hangang | yeouido]      (network on the first run only)
 """
 import gzip, hashlib, json, math, os, sys
 from collections import defaultdict
@@ -26,8 +27,12 @@ from make_lqm import SRC
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "tiles_extra"
-TILES = [(x, z) for z in (4, 5, 6) for x in range(-16, -11)]
-AREA = box(-16 * 960, 4 * 960, -11 * 960, 7 * 960)
+# region: the tiles it fills, x and z from and to
+REGIONS = {"hangang": (-16, -11, 4, 7), "yeouido": (-20, -16, 3, 6)}
+REGION = sys.argv[1] if len(sys.argv) > 1 else "hangang"
+X0, X1, Z0, Z1 = REGIONS[REGION]
+TILES = [(x, z) for z in range(Z0, Z1) for x in range(X0, X1)]
+AREA = box(X0 * 960, Z0 * 960, X1 * 960, Z1 * 960)
 RIVER = 5.0             # the surveyed ground height under the Han
 PITCH = 12.0
 
@@ -38,7 +43,10 @@ WIDTHS = {"trunk": 17, "primary": 14, "secondary": 12, "tertiary": 9, "trunk_lin
           "footway": 2.2, "path": 1.7, "steps": 1.8, "cycleway": 2.8, "pedestrian": 4, "track": 3}
 AVENUES = ("primary", "secondary", "tertiary")
 # One deck height per bridge. Banpo is raised over the surveyed estimate so Jamsu bridge clears the water under it.
-DECKS = {"반포대교": 19.5, "동작대교": 18.5, "한강대교": 18.0, "한강철교": 16.5, "노량대교": 13.4}
+DECKS = {"반포대교": 19.5, "동작대교": 18.5, "한강대교": 18.0, "한강철교": 16.5, "노량대교": 13.4,
+         "마포대교": 15.08, "서강대교": 15.5, "원효대교": 15.5, "서울교": 14.6, "여의교": 14.6, "여의2교": 14.6}
+# drawn by hand instead (yeouido.py), with everything recorded inside them
+MODELLED = json.loads((ROOT / "yeouido_osm.json").read_text("utf8"))["replaces"] if (ROOT / "yeouido_osm.json").exists() else []
 
 
 def fetch():
@@ -49,13 +57,13 @@ def fetch():
 (way[highway];way[railway];way[building];relation[building];way["building:part"];way[man_made=bridge];relation[man_made=bridge];
 way[leisure];relation[leisure];way[landuse];relation[landuse];way[natural];relation[natural][natural!=water];way[waterway];way[amenity=parking];way[barrier];
 node[highway];node[natural=tree];node[amenity=bench];node[railway=subway_entrance];);out body geom;"""
-    osm = os.path.join(DATA.CACHE, "osm_gap.json")
+    osm = os.path.join(DATA.CACHE, f"osm_{REGION}.json")
     if not DATA.overpass(q, osm): raise SystemExit("OpenStreetMap download failed")
     a = DATA.tile_float(DATA.wxlon(x0), DATA.wzlat(z0), 14); b = DATA.tile_float(DATA.wxlon(x1), DATA.wzlat(z1), 14)
     for x in range(int(a[0]), int(b[0]) + 1):
         for y in range(int(a[1]), int(b[1]) + 1):
             DATA.fetch(f"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/14/{x}/{y}.png", os.path.join(DATA.CACHE, "dem", "14", str(x), f"{y}.png"))
-    cover = os.path.join(DATA.CACHE, "cover_gap.npz")
+    cover = os.path.join(DATA.CACHE, f"cover_{REGION}.npz")
     if not os.path.exists(cover):
         import rasterio
         from rasterio.windows import from_bounds
@@ -128,18 +136,47 @@ class Tile:
 
 # ------------------------------------------------------------------------------------------------ ground
 def surveyed_heights(x0, z0, cols, rows):
-    """Surveyed heights on the 12 m world lattice starting at node (x0, z0); nan where no tile reaches."""
+    """Heights the tiles round the region have, on the 12 m world lattice starting at node (x0, z0); nan where no tile reaches."""
     H = np.full((rows, cols), np.nan)
-    for f in Path(SRC).glob("*_*/elevation-*.json.gz"):
+    for f in [*Path(SRC).glob("*_*/elevation-*.json.gz"), *OUT.glob("*_*/elevation-*.json.gz")]:
         tx, tz = map(int, f.parent.name.split("_"))
-        if not (-18 <= tx <= -10 and 2 <= tz <= 8): continue
+        if not (X0 - 2 <= tx <= X1 + 1 and Z0 - 2 <= tz <= Z1 + 1) or (tx, tz) in TILES: continue
         e = json.load(gzip.open(f))["data"]; h = np.array(e["heights"], dtype=float).reshape(e["rows"], e["cols"])[4:85, 4:85]
         i, j = round((tx * 960 - x0) / PITCH), round((tz * 960 - z0) / PITCH)
         a, b = max(0, i), max(0, j); c, d = min(cols, i + 81), min(rows, j + 81)
         if a < c and b < d: H[b:d, a:c] = h[b - j:d - j, a - i:c - i]
     return H
 
-def ground(river, islands):
+def low_land(elements):
+    """Yeouido stands behind a dyke: the riverside parks, the Saetgang stream round its south and the expressway along
+    that stream lie well below it. (shape, height) from the widest to the narrowest, then
+    the banks on which its bridges come ashore."""
+    if REGION != "yeouido": return [], Polygon()
+    tags = lambda e: e.get("tags") or {}
+    def named(*names): return unary_union([p for e in elements if tags(e).get("name") in names and tags(e).get("leisure") == "park" for p in [polygon(e)] if p is not None])
+    road = unary_union([LineString(world(e["geometry"])).buffer(22) for e in elements if e["type"] == "way" and tags(e).get("name") == "올림픽대로" and not tags(e).get("bridge")])
+    shore, brook = named("여의도한강공원"), named("여의도샛강생태공원")
+    around = box(-18300, 2500, -15000, 4830).difference(unary_union([shore, brook, road]).buffer(1))
+    town = next(p for p in parts(around) if p.contains(Point(-16800, 3900)))
+    # the bridges come ashore on banks as high as the town
+    ways = [(e, LineString(world(e["geometry"]))) for e in elements if e["type"] == "way" and tags(e).get("highway") in CARS and len(e["geometry"]) > 1 and not tags(e).get("tunnel")]
+    ways = [(e, l) for e, l in ways if tags(e)["highway"] not in ("trunk", "trunk_link", "motorway", "motorway_link") and "노들로" not in tags(e).get("name", "")]
+    wet = unary_union([p for e in elements if tags(e).get("natural") == "water" for p in [polygon(e)] if p is not None]); banks, under = [], []
+    for e in elements:
+        s = polygon(e) if tags(e).get("man_made") == "bridge" and tags(e).get("name") in DECKS else None
+        if s is None: continue
+        leaving = [l for w, l in ways if l.intersects(s.boundary) and not tags(w)["highway"].endswith("_link")]
+        ends = [q for l in leaving for q in (lambda c: getattr(c, "geoms", [c]))(l.intersection(s.boundary)) if q.geom_type == "Point"]
+        # the streets that duck under it, down to their lowest between the last 60 m on either side
+        under += [(d, unary_union([l.intersection(s.buffer(d)) for e2, l in ways if not tags(e2).get("bridge") and l.intersection(s).length > 12 and l.intersection(s.buffer(-4)).length > 8]).buffer(13)) for d in (60, 40, 20)]
+        for q in ends:
+            near = [l.intersection(q.buffer(100)) for e2, l in ways if l.distance(q) < 60 and not tags(e2).get("bridge")]
+            banks.append(unary_union([q.buffer(30)] + [l.buffer(17) for l in near]))
+    banks = unary_union(banks + [Polygon()]).difference(road.buffer(-13)); road = road.difference(banks)
+    dips = [(unary_union([g for k, g in under if k == d]), y) for d, y in ((60, 11.8), (40, 10.2), (20, 8.7))]; banks = banks.difference(dips[-1][0])
+    return [(town, 13.3), (shore.buffer(-6).difference(banks), 7.0), (road, 8.4), (brook.buffer(-4).difference(banks), 7.2), *dips], banks
+
+def ground(river, islands, low=(), banks=Polygon(), streams=Polygon()):
     x0, z0, x1, z1 = AREA.bounds
     x0, z0, x1, z1 = x0 - 480, z0 - 480, x1 + 480, z1 + 480
     cols, rows = round((x1 - x0) / PITCH) + 1, round((z1 - z0) / PITCH) + 1
@@ -154,11 +191,16 @@ def ground(river, islands):
             mosaic[(y - ty0) * 256:(y - ty0 + 1) * 256, (x - tx0) * 256:(x - tx0 + 1) * 256] = im[:, :, 0] * 256 + im[:, :, 1] + im[:, :, 2] / 256 - 32768
     H = ndimage.map_coordinates(mosaic, [py - ty0 * 256, px - tx0 * 256], order=1)
     # the radar model stands on roofs and crowns: open it over a city block, then smooth
-    H = ndimage.gaussian_filter(ndimage.grey_opening(H, size=(9, 9)), 3)
+    H = ndimage.gaussian_filter(ndimage.grey_opening(H, size=(29, 29)), 6) if low else ndimage.gaussian_filter(ndimage.grey_opening(H, size=(9, 9)), 3)
     import shapely
     wet = shapely.contains_xy(unary_union([river, islands]), X, Z)
     off = ndimage.distance_transform_edt(~wet) * PITCH
     H = np.maximum(H, RIVER + np.minimum(8.5, off / 7))
+    for shape, y in low: H = np.where(shapely.contains_xy(shape, X, Z), np.minimum(H, np.minimum(y, RIVER + .6 + off / 14)), H)
+    if not banks.is_empty: H = np.where(shapely.contains_xy(banks, X, Z), np.maximum(H, 13.3), H)
+    if low: H = ndimage.gaussian_filter(H, .7)
+    brook = shapely.contains_xy(streams.buffer(3), X, Z) if not streams.is_empty else np.zeros_like(wet)
+    H[brook] = RIVER + .2
     known = surveyed_heights(x0, z0, cols, rows); fixed = ~np.isnan(known)
     # carry the difference along the shared edges into the gap, fading out over a few hundred metres
     D = np.where(fixed, np.nan_to_num(known) - H, 0.0)
@@ -166,7 +208,7 @@ def ground(river, islands):
         P = np.pad(D, 1, mode="edge")
         D = np.where(fixed, D, (P[:-2, 1:-1] + P[2:, 1:-1] + P[1:-1, :-2] + P[1:-1, 2:]) / 4.004)
     H = np.where(fixed, np.nan_to_num(known), np.maximum(H + D, RIVER))
-    H[wet & ~fixed] = RIVER
+    H[wet & ~fixed] = RIVER; H[brook & ~fixed] = RIVER + .2
     def at(x, z):
         return float(ndimage.map_coordinates(H, [[(z - z0) / PITCH], [(x - x0) / PITCH]], order=1, mode="nearest")[0])
     def grid(tile):
@@ -186,7 +228,9 @@ def main():
     river = polygon(outer).intersection(reach)
     islands = unary_union([p for m in han["members"] if m.get("role") == "inner" and m.get("geometry")
                            for p in [polygon({"type": "way", "geometry": m["geometry"]})] if p is not None and p.intersects(reach)])
-    height, heights = ground(river, islands)
+    streams = unary_union([p for e in water if e["id"] != 152336 and e["type"] in ("way", "relation") and (tags(e).get("water") == "river") for p in [polygon(e)] if p is not None and p.intersects(reach)] or [Polygon()])
+    if REGION == "hangang": streams = Polygon()
+    height, heights = ground(river, islands, *low_land(elements), streams)
     print("ground ready", flush=True)
 
     # ---------------- bridges: OSM deck outlines with the carriageways on them
@@ -241,6 +285,9 @@ def main():
         if above: y = min(above) - 4.9       # passes under a river bridge, whose girders are 2.6 m deep
         decks.append((tags(e).get("name") or f"고가 {e['id']}", s, round(float(y), 2), f"osm/way/{e['id']}"))
     for name, s, y, _ in decks: print("deck", name, round(s.area), "m2 at", y)
+    given = {b["sourceId"]: b["deckY"] for f in OUT.glob("*_*/mobility-*.json.gz") if tuple(map(int, f.parent.name.split("_"))) not in TILES
+             for b in json.load(gzip.open(f))["data"].get("bridges", [])}
+    decks = [(name, s, given.get(sid, y), sid) for name, s, y, sid in decks]
     over = unary_union([d[1] for d in decks])
     for t in tiles:
         for name, s, y, sid in decks:
@@ -273,12 +320,15 @@ def main():
             extra = {"name": tags(e)["name"]} if tags(e).get("name") else {}
             t.layers["mobility"]["roads"] += t.area(s, t.square, source="osm", sourceId=f"osm/way/{e['id']}", role=tags(e)["highway"], widthM=round(width(e), 1), centerlines=mid, **extra)
 
+    modelled = unary_union([Polygon(r).buffer(1) for r in MODELLED] or [Polygon()])
     shapes = []
     for e in elements:
         if "building" not in tags(e) or e["type"] == "node" or tags(e)["building"] in ("no", "roof", "construction"): continue
         s = polygon(e)
         if s is None or s.area < 12 or not AREA.contains(s.representative_point()) or s.representative_point().within(skip): continue
+        if s.representative_point().within(modelled): continue
         if tags(e).get("location") == "underground" or (number(tags(e).get("layer")) or 0) < 0: continue
+        if 0 < s.intersection(over).area < .1 * s.area: s = max(parts(s.difference(over.buffer(1.5))), key=lambda g: g.area)          # a viaduct brushing past a corner
         shapes.append((e, s))
     blocks = unary_union([s for _, s in shapes])
     military = unary_union([p for e in elements if tags(e).get("landuse") == "military" for p in [polygon(e)] if p is not None] or [Polygon()])
@@ -368,6 +418,17 @@ def main():
         n = floors.get(kind)
         if n is None: n = 2 if s.area < 110 else 3 if s.area < 260 else 4
         return max(1, n + (seed(e["id"]) % 3 - 1 if n > 1 else 0))
+    def built(e):
+        year = number((tags(e).get("start_date") or "")[:4])
+        return int(year) if year and 1900 < year < 2030 else 1990 + seed(e["id"]) % 22
+    # a tower recorded in blocks of different heights is built of them; one block is enough to say it is not a plain prism
+    blocks_of = defaultdict(list); recorded = [(e, polygon(e)) for e in elements if e["type"] != "node" and tags(e).get("building:part") not in (None, "no") and "building" not in tags(e) and number(tags(e).get("height"))]
+    recorded = [(e, p) for e, p in recorded if p is not None and p.area > 25]
+    found = STRtree([p for _, p in recorded]) if recorded else None
+    for e, s in shapes:
+        if found is None or not number(tags(e).get("height")): continue
+        for i in found.query(s):
+            if recorded[i][1].intersection(s).area > .8 * recorded[i][1].area: blocks_of[e["id"]].append(recorded[i])
     tall = 0
     for e, s in shapes:
         c = s.representative_point(); t = tile_of((c.x, c.y))
@@ -375,9 +436,17 @@ def main():
         n = storeys(e, s); h = number(tags(e).get("height")) or round(n * 2.95 + .6, 1); tall += h > 30
         kind = tags(e)["building"]
         base = min(height(*q) for g in parts(s) for q in g.exterior.coords)
-        t.layers["structures"]["buildings"] += t.area(s.simplify(.1), None, source="osm", sourceId=f"osm/{e['type']}/{e['id']}", role=kind, heightM=h,
-            heightQuality="source_height" if tags(e).get("height") else "display_estimate", baseY=round(base, 2), roof="flat", floors=int(round(n)),
-            use=use.get(kind, "근린생활시설"), year=1990 + seed(e["id"]) % 22)
+        glass = tags(e).get("building:material") == "glass" or (kind in ("office", "commercial", "officetel", "hotel", "yes") and h > 60 and built(e) >= 2000)
+        common = dict(source="osm", role=kind, heightQuality="source_height" if tags(e).get("height") else "display_estimate", baseY=round(base, 2), roof="flat",
+                      use=use.get(kind, "근린생활시설"), year=built(e), **({"facade": (5, 7)[seed(e["id"]) % 2]} if glass else {}))
+        pieces = [(q, p) for q, p in blocks_of[e["id"]] if (number(tags(q).get("min_height")) or 0) < 9]
+        covered = unary_union([p for _, p in pieces]) if pieces else Polygon()
+        if covered.area > .55 * s.area:
+            for q, p in pieces:
+                top = number(tags(q)["height"])
+                t.layers["structures"]["buildings"] += t.area(p.simplify(.1), None, sourceId=f"osm/{q['type']}/{q['id']}", heightM=top, floors=max(1, round(top * n / h)), **common)
+            continue
+        t.layers["structures"]["buildings"] += t.area(s.simplify(.1), None, sourceId=f"osm/{e['type']}/{e['id']}", heightM=h, floors=int(round(n)), **common)
 
     # OpenStreetMap has the streets of Heukseok, Sangdo and Dongbinggo but hardly a house on them. Line those streets
     # with low houses of the size and spacing of the mapped blocks next door, wherever nothing else is recorded.

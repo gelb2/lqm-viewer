@@ -16,7 +16,7 @@ const CELL = 160;
 // which exported meshes to keep: the old town's ordinary hanok houses stay as the pack's hip-roofed buildings
 const keep = m => m.group !== 'oldtown' || m.name === 'Fortress wall' || m.name === 'Fortress wall cap';
 // a class per group: how far each level shows (metres from the chunk's nearest point)
-const CLASS = { tower: 0, civic: 1, village: 2, oldtown: 3, seoul: 2, hanok: 1 };
+const CLASS = { tower: 0, yeouido: 0, civic: 1, village: 2, oldtown: 3, seoul: 2, hanok: 1 };
 
 const seen = new Set(), meshes = [], replaced = new Map();
 for (const f of readdirSync(rawDir).filter(f => f.endsWith('.json'))) {
@@ -366,7 +366,7 @@ for (const [key, bin] of bins) {
   let l0 = simplify(bin, 0, 0.05, ['LockBorder', 'ErrorAbsolute']);
   if (l0.length < 3) l0 = new Uint32Array(bin.tris);
   // the tower is seen from below across the city: its layers all stay
-  const layers = bin.cls === CLASS.tower ? () => bin.tris : layerTracer(bin), e1 = R[0] * PX[0], e2 = R[1] * PX[1];
+  const layers = bin.group === 'tower' ? () => bin.tris : layerTracer(bin), e1 = R[0] * PX[0], e2 = R[1] * PX[1];
   const open1 = layers(e1), open2 = layers(e2);
   hiddenTris[0] += (bin.tris.length - open1.length) / 3; hiddenTris[1] += (bin.tris.length - open2.length) / 3;
   const l1 = simplify(bin, 0, e1, ['Prune', 'ErrorAbsolute'], open1), l2 = simplify(bin, 0, e2, ['Prune', 'ErrorAbsolute'], open2);

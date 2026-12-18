@@ -14,6 +14,8 @@ LocationQuest(서울 156타일 레이어 JSON)에서 3D 지오메트리를 빌�
 - **선유도·노들섬**: `seonyudo.py`와 `nodeul.py`가 OpenStreetMap(ODbL, `seonyudo_osm.json`, `nodeul_osm.json`)의 윤곽·길·숲·건물과, 항공사진을 보고 찍은 좌표로 만듭니다. 건물 높이와 나무 위치는 추정값입니다. 밤 조명(`island_glow.py`, `glow.js`)의 위치와 색도 추정입니다. `uv run bake_islands.py`로 다시 굽습니다.
 - **도로 표시**: 차선·정지선·방향 화살표·노면 글자는 LocationQuest 타일에 든 서울시 교통안전시설물 조사 자료의 위치 그대로이고, 횡단보도 줄무늬·과속방지턱·연석은 조사된 윤곽에 규격대로 그린 것입니다. 조사 자료가 없는 한강 남서쪽 보충 타일의 차선은 도로 폭으로 추정했습니다.
 - **한강 남서쪽 보충 타일(x −16~−12, z 4~6)**: 조사 타일이 없는 이촌·동작·흑석·반포 서쪽 15칸은 `make_gap_tiles.py`가 OpenStreetMap(ODbL), AWS/Mapzen terrarium DEM(z14), [ESA WorldCover 2021](https://esa-worldcover.org)(CC BY 4.0)로 만들어 `tiles_extra/`에 둡니다. 교량 높이, 태그가 없는 건물 높이, 보도·가로등·가로수는 추정값이고, 길만 있고 건물 기록이 없는 동네의 저층 주택(`source: infill`)은 임의 배치입니다. 다시 만들 때만 `scipy`, `rasterio`가 따로 필요합니다.
+- **여의도 보충 타일(x −20~−17, z 3~5)**: 같은 `make_gap_tiles.py`를 `yeouido` 인자로 실행해 여의도와 샛강, 남쪽 영등포·신길·대방 12칸을 같은 자료로 만듭니다. 준공 연도와 건물 조각(`building:part`)이 있으면 그대로 쓰고, 둔치·샛강·올림픽대로의 낮은 지대와 교량이 닿는 둑은 높이를 정해 둔 추정입니다. OSM에 없는 샛강 남쪽 저층 주택은 채워 넣은 것입니다.
+- **여의도 랜드마크**: 국회의사당, 63빌딩, 파크원, 더현대 서울, IFC 3동, LG트윈타워, 전경련회관, KBS 본관, 여의도순복음교회는 `yeouido.py`가 OSM 평면(`yeouido_osm.json`)과 높이 위에 만듭니다. 입면·지붕·색은 사진으로 알려진 모습을 본뜬 근사입니다.
 - **라이선스**: 코드는 MIT이지만 LocationQuest에서 파생된 데이터·에셋과 OSM/DEM 데이터는 각 출처의 라이선스·이용 조건을 따릅니다.
 
 ## 실행
@@ -127,6 +129,8 @@ Python 의존성은 `pyproject.toml`과 `uv.lock`으로 관리합니다(Python 3
 파일: `'LQLM'` u32 2, u32 디렉터리 길이, u32 원경 길이 | JSON 디렉터리 | gzip(원경 단계 전부) | 덩어리마다 gzip(근경 정점 + 근경·중경 인덱스). 266 덩어리, 43.6MB(시작 시 6.4MB). 삼각형 합계 근경 3.54M · 중경 1.16M · 원경 0.54M. 거리 단계(덩어리 경계구까지): 타워 900/3500/30000m, 큰 건물 250/1400/4500m, 성곽 300/1200/3000m, 그 밖 250/800/2200m. 헤드리스 측정에서 랜드마크가 그리는 삼각형은 시점에 따라 8만~29만(광화문 16만, 종로 상공 29만, 강남 17만).
 
 다시 만들기: 원본 저장소 `game-map`에 `git apply --ignore-whitespace tools/landmarks/game.patch`를 적용한 사본에서 `npx vite --port 43980`(설정은 `export default { appType: 'mpa' }`만 둔다), `tools/landmarks`에서 `npm install` 뒤 구역마다 `node export.mjs <구역> raw [여백m] [꼬리표]`(남산·종로·동대문은 여백 650m로 한 번 더), `node pack.mjs raw`, 그다음 `uv run python make_lqm.py`.
+
+여의도 랜드마크만 다시 만들 때는 원본 게임이 필요 없다: `uv run yeouido.py <폴더>`, `tools/landmarks`에서 `node pack.mjs <폴더> <다른 폴더>/yeouido.lqb <다른 폴더>/replaced.json`, `node join.mjs <다른 폴더>/yeouido.lqb`. `join.mjs`는 `landmarks.lqb`에서 같은 그룹의 덩어리만 갈아 끼운다. `landmarks.lqb`를 추출본에서 통째로 다시 구웠다면 이 과정을 한 번 더 거쳐야 한다.
 
 ## 팩 포맷 (`LQM1`)
 
