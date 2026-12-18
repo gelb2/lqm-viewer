@@ -28,6 +28,9 @@ import make_basemap_data as DATA
 from skyline import skyline
 
 SRC = os.environ.get("LQM_SRC") or str(Path(__file__).resolve().parent.parent / "LocationQuest" / "game-map" / "public" / "cities" / "seoul" / "tiles")
+SRC_EXTRA = str(Path(__file__).resolve().parent / "tiles_extra")    # make_gap_tiles.py
+def tile_dirs():
+    return sorted((dd, os.path.join(root, dd)) for root in (SRC, SRC_EXTRA) if os.path.isdir(root) for dd in os.listdir(root))
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "basemap.bin.gz")
 CACHE = DATA.CACHE
 EXT = DATA.EXT                      # x0, x1, z0, z1 of the real far-field data rectangle
@@ -73,8 +76,7 @@ def require_cache():
 # ------------------------------------------------------------------ source tiles
 def load_source():
     tiles = []; tile_set = set()
-    for dd in sorted(os.listdir(SRC)):
-        p = os.path.join(SRC, dd)
+    for dd, p in tile_dirs():
         if not os.path.isdir(p) or "_" not in dd: continue
         try: tx, tz = [int(x) for x in dd.split("_")]
         except ValueError: continue
@@ -424,8 +426,7 @@ def main():
         emit_poly(rings, water_level(rings))
 
     # surveyed surface water from every tile (drawn after OSM water: it wins where the tile area has its own water)
-    for dd in sorted(os.listdir(SRC)):
-        p = os.path.join(SRC, dd)
+    for dd, p in tile_dirs():
         if not os.path.isdir(p) or "_" not in dd: continue
         try: tx, tz = [int(x) for x in dd.split("_")]
         except ValueError: continue

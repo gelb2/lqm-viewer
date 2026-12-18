@@ -111,6 +111,7 @@ function sweep(s) {
   ]).get(new URLSearchParams(location.search).get('island'));
   const bridgeView = islandView ?? new Map([
     ['seogang', [[-16780,22,2263],[195,56,35]]],
+    ['hannam', [[-9300,18,3240],[-143,137,107]]],
     ['yanghwa-stop', [[-18912,17,1865],[0,273,76]]],
     ['yanghwa', [[-18697,23,1749],[147,54,100]]],
     ['seongsu', [[-7150,12,2400],[195,44,60]]],

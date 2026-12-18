@@ -158,28 +158,6 @@ for name,refs in groups.items():
                 block(u,v,w+2,d+2,y,y+.9,(.76,.73,.64))
                 lit(at(u-w/2,v-d/2),at(u+w/2,v-d/2),h+y,.32,2)
             block(0,-8,86,6,8,9,(.73,.68,.58))
-            # Hangang Bridge and two approaches, clipped to the banks.
-            for u in (-10,10):
-                block(u,0,18,842,1.5,3.6,(.34,.35,.36),10)
-                for side in (-8.6,8.6):
-                    lit(at(u+side,-421),at(u+side,421),h+4,.38,2)
-                for sign in (-1,1):
-                    for side in (-9,9):
-                        p=at(u+side,sign*421)
-                        q=at(u+side,sign*497)
-                        mesh.quad3((p[0],h+3.6,p[1]),(q[0],5,q[1]),(q[0],0,q[1]),(p[0],0,p[1]),(.51,.50,.48),6)
-                    def ramp(v,side):
-                        x,z=at(u+side,sign*v)
-                        return x,h+3.6-(v-421)*(h-1.4)/76,z
-                    mesh.quad3(ramp(421,-9),ramp(421,9),ramp(497,9),ramp(497,-9),(.34,.35,.36),10)
-                for v in range(-400,401,50):
-                    if abs(v)>100: mesh.column(*at(u,v),2.4,0,h+1.6,(.58,.55,.49),6,8,2,c,s)
-                for v in (150,250,350):
-                    for side in (-8,8):
-                        pts=[(*at(u+side,v+50*t),h+4+14*(1-t*t)) for t in np.linspace(-1,1,17)]
-                        for i,((x,z,y),(X,Z,Y)) in enumerate(zip(pts,pts[1:])):
-                            mesh.beam((x,y,z),(X,Y,Z),.74,(.57,.69,.76),5,13)
-                            if i%2: mesh.beam((x,y,z),(x,h+4,z),.16,(.77,.79,.8),4,7)
         if name=='seonyu':
             for u in (-157,-122,-87,105,140):
                 if not path.contains_point(at(u,0)): continue

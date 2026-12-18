@@ -74,3 +74,21 @@ for (const {entry,parts,meshes} of tiles) {
 }
 assert.ok(retained>0);
 console.log(retained,'skyline vertices matched');
+// Hannam north: the riverside road is below the deck, never a ramp onto it.
+{
+  const {entry,parts,meshes}=tiles.find(t=>t.entry.tx===-10 && t.entry.tz===3);
+  const part=parts.find(p=>p.kind===5);
+  const full={...part,bytes:await reader.fetchPartBytes(entry,part)};
+  for(const m of [full,...meshes.filter(m=>m.kind===5)]) {
+    const dv=new DataView(m.bytes.buffer,m.bytes.byteOffset,m.bytes.length);
+    const heights=[];
+    for(let i=0;i<m.count;i++) {
+      if(dv.getUint8(m.count*8+i*4+3)!==10) continue;
+      const x=entry.centerX-640+dv.getUint16(i*8,true)*1280/65535;
+      const z=entry.centerZ-640+dv.getUint16(i*8+4,true)*1280/65535;
+      if(Math.abs(x+9310)<55 && Math.abs(z-3240)<35)
+        heights.push(dv.getUint16(i*8+2,true)*1024/65535);
+    }
+    assert.ok(heights.length>5 && heights.every(h=>Math.abs(h-24.29)<.02),'Hannam deck over riverside road');
+  }
+}

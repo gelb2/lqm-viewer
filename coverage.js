@@ -30,12 +30,10 @@ export function coverage(leaves) {
     blur(tmp, mask, size);
   }
   for (let i=0; i<field.length; i++) field[i] = Math.min(255, mask[i]*1.55);
-  // Open the fog over the completed river islands only, along the water: the banks beyond the surveyed tiles are bare
+  // Open the fog over the completed island that reaches past the tiles, along the water: the banks there are bare
   // ground. Each path is clear within `clear` metres and fogged again `fade` metres further out.
   const paths = [
-    {clear:120, fade:380, at:[[-15000,3780],[-14380,4480],[-13640,4730]]},   // Nodeulseom, from the surveyed river
     {clear:130, fade:330, at:[[-19320,1560],[-18820,1800]]},                 // Seonyudo
-    {clear:90, fade:300, at:[[-10380,4980],[-10710,5140],[-10970,5430],[-11330,5610]]},   // Sebitseom, Seoraeseom
   ];
   for (const {clear,fade,at} of paths) for (let k=1;k<at.length;k++) {
     const [ax,az] = at[k-1], ux = at[k][0]-ax, uz = at[k][1]-az, far = clear+fade;

@@ -11,6 +11,7 @@ LocationQuest(서울 156타일 레이어 JSON)에서 3D 지오메트리를 빌�
 
 - **서울 3D 지도 데이터**: [LocationQuest](https://github.com/gelb2/LocationQuest)의 서울 156타일 레이어 JSON과 게임 내 랜드마크 모델을 오프라인에서 구워 `seoul.<hash>.lqm`, `landmarks.lqb`, `tree_atlas.lqa`, `leaf_atlas.lqa`로 변환한 것입니다. 건물·지형·수목·가로시설·랜드마크 지오메트리와 파사드 텍스처는 이 bake 산출물을 사용합니다.
 - **광역 지형·수계·피복**: AWS/Mapzen terrarium DEM(z11)과 OpenStreetMap(ODbL) 수계·토지피복 데이터를 `make_basemap_data.py`·`make_basemap.py`에서 구워 `basemap.bin.gz`를 만듭니다. [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
+- **한강 남서쪽 보충 타일(x −16~−12, z 4~6)**: 조사 타일이 없는 이촌·동작·흑석·반포 서쪽 15칸은 `make_gap_tiles.py`가 OpenStreetMap(ODbL), AWS/Mapzen terrarium DEM(z14), [ESA WorldCover 2021](https://esa-worldcover.org)(CC BY 4.0)로 만들어 `tiles_extra/`에 둡니다. 교량 높이, 태그가 없는 건물 높이, 보도·가로등·가로수는 추정값이고, 길만 있고 건물 기록이 없는 동네의 저층 주택(`source: infill`)은 임의 배치입니다. 다시 만들 때만 `shapely`, `scipy`, `rasterio`가 필요합니다.
 - **라이선스**: 코드는 MIT이지만 LocationQuest에서 파생된 데이터·에셋과 OSM/DEM 데이터는 각 출처의 라이선스·이용 조건을 따릅니다.
 
 ## 실행

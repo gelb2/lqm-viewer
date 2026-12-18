@@ -15,6 +15,11 @@ from matplotlib.path import Path as MPath
 import textures as TX
 
 SRC = os.environ.get("LQM_SRC") or str(Path(__file__).resolve().parent.parent / "LocationQuest" / "game-map" / "public" / "cities" / "seoul" / "tiles")
+# Tiles for the gap the survey left along the river (make_gap_tiles.py), in the same layer format.
+SRC_EXTRA = str(Path(__file__).resolve().parent / "tiles_extra")
+def tile_dir(td):
+    p = os.path.join(SRC, td)
+    return p if os.path.isdir(p) else os.path.join(SRC_EXTRA, td)
 OUT = os.environ.get("LQM_OUT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "seoul.lqm")
 PAGE = 4096
 BLK = 65536
@@ -506,7 +511,7 @@ def ao_neighbours(tx, tz):
     for dx in (-1, 0, 1):
         for dz in (-1, 0, 1):
             if dx == 0 and dz == 0: continue
-            p = os.path.join(SRC, f"{tx + dx}_{tz + dz}")
+            p = tile_dir(f"{tx + dx}_{tz + dz}")
             if not os.path.isdir(p): continue
             layers = {}
             for f in os.listdir(p):
@@ -1125,6 +1130,31 @@ def _ramp_arrays(name, prof):
         _DECK_RAMPS[name] = got
     return got
 
+# The Hannam survey includes riverside roads passing UNDER both ends.
+# Use the longitudinal station for the entire deck, including the separate
+# carriageway outlines. A transverse road must never lower one strip of it.
+HANNAM_AXIS = (0.60, 0.80)
+
+def hannam_through(path):
+    if len(path)<2: return False
+    dx,dz = path[-1][0]-path[0][0], path[-1][1]-path[0][1]
+    return abs(dx*HANNAM_AXIS[0]+dz*HANNAM_AXIS[1]) > .8*math.hypot(dx,dz)
+
+def hannam_grade(prof, x, z):
+    top, ramps = prof
+    h = top
+    for path, heights, _ in ramps:
+        if not hannam_through(path): continue
+        start,end = path[0],path[-1]
+        ux,uz = HANNAM_AXIS
+        run = (end[0]-start[0])*ux+(end[1]-start[1])*uz
+        distance = ((x-start[0])*ux+(z-start[1])*uz)*(1 if run>0 else -1)
+        # Ease the crest into the level main span with a bounded gradient.
+        length = max(abs(run), (top-heights[0])*1.5/DECK_MAX_GRADE)
+        t = max(0.,min(1.,distance/length))
+        h = min(h,heights[0]+(top-heights[0])*t*t*(3-2*t))
+    return h
+
 def deck_y_at(it, x, z, terrain=None):
     """Height of the deck of record `it` at tile-local (x, z): its recorded height, or the height of a ramp whose
     carriageway it lies on; never in the ground under it."""
@@ -1134,6 +1164,7 @@ def deck_y_at(it, x, z, terrain=None):
         return top
     top = float(prof[0])
     X, Z = float(x) + CUR_ORIGIN[0], float(z) + CUR_ORIGIN[1]
+    if name == "한남대교": return hannam_grade(prof,X,Z)
     h = top
     for A, D, Y0, DY, half in _ramp_arrays(name, prof):
         L2 = (D * D).sum(axis=1); L2[L2 == 0] = 1e-12
@@ -1166,6 +1197,7 @@ def deck_profiles(groups, waters, grounds):
     count = 0; why = {"cut": 0, "junction": 0, "water": 0, "level": 0, "short": 0}
     for name, (rings, ys, paths) in groups.items():
         top = max(ys); outline = [MPath(np.asarray(r + [r[0]])) for r in rings]
+        if name == "한남대교": paths = [row for row in paths if hannam_through(row[0])]
         ramps = []; seen = []
         for path, w, cut in paths:
             for rev in (False, True):
@@ -1223,7 +1255,7 @@ def deck_profiles(groups, waters, grounds):
                 hs = [y]; acc = 0.0
                 for q in range(1, len(line)):
                     acc += math.hypot(line[q][0] - line[q - 1][0], line[q][1] - line[q - 1][1]); hs.append(min(top, y + grade * acc))
-                ramps.append(([[float(a), float(b)] for a, b in line], [float(v) for v in hs], max(1.5, w / 2.0 + 2.0)))
+                ramps.append(([[float(a), float(b)] for a, b in line], [float(v) for v in hs], max(1.5, w / 2.0 + (9.0 if name == "반포대교" and w > 19 else 2.0))))   # Banpo flares where it lands
         if ramps:
             DECK_HEIGHTS["profile:" + name] = [float(top), ramps]
             count += len(ramps)
@@ -1235,7 +1267,7 @@ def find_arch_sites(dirs):
     pieces = {n: [] for n in ARCHES}; waters = []; groups = {}; grounds = {}
     for td in dirs:
         tx, tz = [int(x) for x in td.split("_")]; ox, oz = tx * 960 + 480, tz * 960 + 480
-        p = os.path.join(SRC, td); layers = {}
+        p = tile_dir(td); layers = {}
         for f in os.listdir(p):
             k = f.split("-")[0]
             if k in ("mobility", "surface", "edge", "elevation") and f.endswith(".json.gz"): layers[k] = json.load(gzip.open(os.path.join(p, f)))["data"]
@@ -1325,6 +1357,7 @@ def build_bridges(cm, items, terrain, bodies):
     for d in decks:
         dup = False
         for k in kept:
+            if k["ring"] == d["ring"]: dup = True; break      # Banpo bridge is recorded twice, once without its name
             if abs(k["y"] - d["y"]) > 1.5: continue
             b = d["bb"]; kb = k["bb"]
             if b[1] < kb[0] or b[0] > kb[1] or b[3] < kb[2] or b[2] > kb[3]: continue
@@ -1387,7 +1420,11 @@ def build_bridges(cm, items, terrain, bodies):
         # lane markings, by the original's rule (roads.js markStretch): yellow double line in the middle, dashed white
         # lanes, solid white edges. The records repeat a carriageway under each overlapping outline: a middle that runs
         # along one already painted is skipped.
-        if road: paint_middles(cm, it.get("middles") or [], lambda x, z: Y(x, z) + 0.04)
+        if road:
+            lines = it.get("middles") or []
+            if it.get("name") == "한남대교":
+                lines = [m for m in lines if hannam_through(m.get("path") or [])]
+            paint_middles(cm, lines, lambda x, z: Y(x, z) + 0.04)
         # piers: rows across the deck at even spacing along it, wherever the deck stands clear of the ground
         name = it.get("name")
         if name in BRIDGE_PALETTE and length > 80 and width >= 8 and len(cr)>=3:
@@ -1553,7 +1590,7 @@ def river_structure(cm, name, ring, c, ax, Y, thick, bodies, pal):
                 cm.beam(C,D,.41,steel,4,M_ARCH)
                 cm.beam(A,C,.23,steel,4,M_ARCH)
                 cm.beam(A if k%2 else C,D if k%2 else B,.31,steel,4,M_ARCH)
-        if name in ("청담대교","반포대교") and min(p[3],q[3])>8:
+        if name in ("청담대교","반포대교") and min(p[3],q[3])>8 and (wet or name=="청담대교"):
             rail = name=="청담대교"
             w = 5.1 if rail else 5.8
             h = -8.5 if rail else -7.8
@@ -2330,7 +2367,7 @@ def build_horizon(dirs):
     tiles = []
     for dd in dirs:
         tx, tz = [int(x) for x in dd.split("_")]
-        p = os.path.join(SRC, dd)
+        p = tile_dir(dd)
         f = next((x for x in os.listdir(p) if x.startswith("elevation")), None)
         if not f: continue
         el = json.load(gzip.open(os.path.join(p, f)))["data"]
@@ -2607,7 +2644,7 @@ def bake_tile(job):
     td, path = job
     PARTY_STATS[:] = [0, 0]
     GROUND_STATS.clear()
-    p = os.path.join(SRC, td)
+    p = tile_dir(td)
     layers = {}
     for f in os.listdir(p):
         if f.endswith(".json.gz"): layers[f.split("-")[0]] = json.load(gzip.open(os.path.join(p, f)))["data"]
@@ -2640,8 +2677,7 @@ def pack_hash(path):
 def main():
     t0 = time.time()
     CACHE.mkdir(exist_ok=True)
-    source = Path(SRC)
-    all_dirs = sorted(p.name for p in source.iterdir() if p.is_dir())
+    all_dirs = sorted({p.name for root in (SRC, SRC_EXTRA) if os.path.isdir(root) for p in Path(root).iterdir() if p.is_dir()})
     only = os.environ.get("LQM_ONLY")
     dirs = [td for td in all_dirs if not only or td in only.split(",")]
     if not dirs:
@@ -2650,7 +2686,7 @@ def main():
     inputs = {}
     for td in all_dirs:
         inputs[td] = {}
-        with os.scandir(source / td) as files:
+        with os.scandir(tile_dir(td)) as files:
             for f in files:
                 if f.name.endswith(".json.gz"):
                     info = f.stat()
