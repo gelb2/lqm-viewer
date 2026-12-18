@@ -40,6 +40,7 @@ const BOARDS = [[0.62, 0.61, 0.57], [0.035, 0.035, 0.04], [0.40, 0.055, 0.045], 
 const v3 = a => `vec3(${a.map(x => x.toFixed(5)).join(', ')})`;
 const table = (type, name, list) => `${type} ${name}(float k) {\n${list.map((x, i) => `  if (k < ${i}.5) { return ${x}; }`).join('\n')}\n  return ${list[list.length - 1]};\n}\n`;
 const SRC = table('vec3', 'frameOf', FRAMES.map(v3)) + table('vec3', 'signOf', BOARDS.map(v3)) + table('float', 'coverOf', FAM_COVER.map(x => x.toFixed(3))) + `
+const float FAR_LIT = 0.62;   // a lit window from afar: what comes through glass and curtains
 float rectM(vec2 p, vec2 lo, vec2 hi, vec2 w) {
   vec2 a = smoothstep(lo - w, lo + w, p);
   vec2 b = vec2(1.0) - smoothstep(hi - w, hi + w, p);
@@ -106,15 +107,48 @@ vec4 opening(float fam, float gf, float bay, float fl, float sd, float blind) {
 float blindSide(vec3 n, float sd) {
   return step(hash21(vec2(floor(atan(n.z, n.x) * 1.27324 + 0.37), sd)), 0.35);
 }
-// Where a wall can let light out after dark: 1 within a window, and for windows too small to tell apart their share.
-float windowAt(vec2 uvw, vec2 fw, float fam, float gf, float sd, vec3 n) {
-  if (fam > 4.5) { return 0.0; }
-  float blind = blindSide(n, sd) * step(fam, 0.5);
-  vec2 cell = floor(uvw);
-  vec4 r = opening(fam, gf, cell.x, cell.y, sd, blind);
+// The lamp behind the opening of a bay: its colour times its brightness, 0 while it is off. The one answer to "is this
+// window lit", close by (facade) and far away (lightsAfar).
+vec3 lampOf(float kind, float bay, float fl, float sd) {
+  float id = hash21(vec2(bay + sd * 0.37, fl * 1.7 + sd * 0.11));
+  float u = 1.0 - fract(id * 7.3);
+  if (kind > 3.5 && kind < 4.5) { u = hash21(vec2(floor(bay / 5.0) * 3.1 + sd, fl * 2.3)); }   // an office floor is lit by the room, not by the pane
+  float on = switchOn(LAMPS, u / 0.34) * (0.40 + 0.55 * fract(id * 23.0));
+  if (kind > 4.5 && kind < 5.5) { on = switchOn(SHOPS, u / 0.8) * (0.35 + 0.5 * fract(id * 23.0)); }
+  return mix(vec3(1.0, 0.70, 0.40), vec3(0.82, 0.90, 1.0), step(0.64, fract(id * 41.0))) * on;
+}
+// One of the four cells a cell is made of
+vec2 cellIn(vec2 c, float level, float sd) {
+  float h = hash21(c * 0.73 + vec2(level * 5.3 + sd * 0.17, level * 1.9));
+  return c * 2.0 + vec2(step(0.5, h), step(0.5, fract(h * 2.0)));
+}
+// Of every 2^level by 2^level bays and storeys one window speaks for all, the same one at every coarser level it stays in
+vec3 lightsAt(vec2 uvw, vec2 fw, float level, float fam, float gf, float roofLine, float sd, float blind) {
+  vec2 c = floor(uvw / exp2(level));
+  if (level > 4.5) { c = cellIn(c, 5.0, sd); }
+  if (level > 3.5) { c = cellIn(c, 4.0, sd); }
+  if (level > 2.5) { c = cellIn(c, 3.0, sd); }
+  if (level > 1.5) { c = cellIn(c, 2.0, sd); }
+  if (level > 0.5) { c = cellIn(c, 1.0, sd); }
+  if (roofLine > 0.0 && c.y + 0.9 > roofLine) { return vec3(0.0); }
+  vec4 r = vec4(4.20, 0.25, 0.80, 0.80);             // a far box (fam 9) has the same window everywhere
+  if (fam < 8.5) { r = opening(fam, gf, c.x, c.y, sd, blind); }
   float kind = floor((r.x + 0.5) / 4.0);
-  float there = step(0.5, kind) * step(kind, 5.5) * rectM(uvw - cell, vec2(r.x - 4.0 * kind, r.y), r.zw, fw);
-  return mix(there, (1.0 - 0.75 * blind) * (1.0 - step(3.5, fam) * 0.8), smoothstep(0.20, 0.45, max(fw.x, fw.y)));
+  if (kind < 0.5 || kind > 5.5) { return vec3(0.0); }
+  r.x = r.x - 4.0 * kind;
+  vec2 d = (uvw - c - (r.xy + r.zw) * 0.5) / max((r.zw - r.xy) * 0.55, fw * 0.75);
+  return lampOf(kind, c.x, c.y, sd) * exp(-dot(d, d));
+}
+// The lit windows of a wall whose windows are about a pixel or less: points of light where there really are lit windows,
+// never closer than a few pixels to each other, so that they neither swim nor merge.
+vec3 lightsAfar(vec2 uvw, vec2 fw, float fam, float gf, float roofLine, float sd, float blind) {
+  float level = clamp(log2(max(fw.x, fw.y) * 3.2), 0.0, 4.99);
+  float l = floor(level);
+  float k = smoothstep(0.2, 0.8, level - l);
+  if (k <= 0.0) { return lightsAt(uvw, fw, l, fam, gf, roofLine, sd, blind); }
+  vec3 next = lightsAt(uvw, fw, l + 1.0, fam, gf, roofLine, sd, blind);
+  if (k >= 1.0) { return next; }
+  return mix(lightsAt(uvw, fw, l, fam, gf, roofLine, sd, blind), next, k);
 }
 // is there a sign at the foot of this bay, on a floor above a shop?
 float signAbove(float fam, float gf, float bay, float fl, float sd) {
@@ -213,6 +247,8 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec2 gx, vec2 gy, vec3 wallTex, float mat, floa
   float share = coverOf(fam);
   vec3 farRad = shade(mix(wallAlb, ${v3(GLASS_ALB)}, share), n) * ao + WIN_GLOW * share;
   float fade = smoothstep(0.20, 0.45, max(fw.x, fw.y));
+  float blind = blindSide(n, sd) * step(fam, 0.5);
+  if (fade > 0.0 && fam < 4.5 && max(LAMPS, SHOPS) > 0.001) { farRad = farRad + FAR_LIT * lightsAfar(uvw, fw, fam, gf, roofLine, sd, blind); }
   if (fade >= 0.999 || fam > 4.5) { return mix(shade(wallAlb, n) * ao, farRad, fade); }
 
   // sight and sun in the wall's own frame: along it, up, out of it
@@ -221,7 +257,6 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec2 gx, vec2 gy, vec3 wallTex, float mat, floa
   float sunny = step(0.02, S.z);
   vec2 slope = E.xy / E.z;
   vec2 sunSlope = S.xy / max(S.z, 0.02);
-  float blind = blindSide(n, sd);
   float nearby = 1.0 - smoothstep(0.02, 0.06, max(fm.x, fm.y));
   float dressed = step(fam, 2.5) * (1.0 - step(0.5, fam) * step(fam, 1.5)) * step(0.001, nearby);   // pipes and coolers hang here
 
@@ -314,12 +349,7 @@ vec3 facade(vec2 uvw, vec2 fwIn, vec2 gx, vec2 gy, vec3 wallTex, float mat, floa
     // ---- glass
     float id = hash21(vec2(bay + sd * 0.37, fl * 1.7 + sd * 0.11));
     float sash = floor(u * parts);
-    float lampU = 1.0 - fract(id * 7.3);
-    if (kind == 4.0) { lampU = hash21(vec2(floor(bay / 5.0) * 3.1 + sd, fl * 2.3)); }   // an office floor is lit by the room, not by the pane
-    float on = switchOn(LAMPS, lampU / 0.28) * (0.25 + 0.55 * fract(id * 23.0));
-    if (shop > 0.5) { on = switchOn(SHOPS, lampU / 0.8) * (0.35 + 0.5 * fract(id * 23.0)); }
-    vec3 hue = mix(vec3(1.0, 0.72, 0.42), vec3(0.82, 0.90, 1.0), step(fract(id * 41.0), 0.5));
-    vec3 lamp = hue * (on * 0.95);
+    vec3 lamp = lampOf(kind, bay, fl, sd);
     vec3 day = ambient(n) * 0.55 + SUN_COL * (0.10 * lit * max(S.z, 0.0));
     vec3 room = day * 0.12 + lamp * 0.4;
     if (nearby > 0.0) {

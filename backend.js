@@ -270,8 +270,8 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let cRoof = textureSampleGrad(tRoofs, atlasSamp, roofP, clamp(matId - 12, 0, 21), dpdx(roofP), dpdy(roofP)).rgb;
   // along the wall: x + z, or x - z on the walls that run across that (a 45 degree one would see no change in it)
   let along = select(i.wpos.x + i.wpos.z, i.wpos.x - i.wpos.z, n.x * n.z > 0.05);
-  let paneFade = smoothstep(0.30, 0.85, max(select(fwidth(i.wpos.x + i.wpos.z), fwidth(i.wpos.x - i.wpos.z), n.x * n.z > 0.05) / 4.0, fwidth(i.wpos.y) / 3.3));
-  let unresolved = smoothstep(1.5,5.0,length(fwidth(i.rel)));
+  let fwUv = vec2<f32>(select(fwidth(i.wpos.x + i.wpos.z), fwidth(i.wpos.x - i.wpos.z), n.x * n.z > 0.05), fwidth(i.wpos.y)) / vec2<f32>(4.0, 3.3);
+  let paneFade = smoothstep(0.30, 0.85, max(fwUv.x, fwUv.y));
   // Walls, roofs and all box LODs share a stable building phase.
   let phase = select(seedU & 63u, (kw >> 2u) & 63u, kind == 2u);
   let mask = 0.68 * (f32(phase)+0.5)/64.0 + 0.32 * fract(52.9829189 * fract(dot(floor(i.pos.xy), vec2<f32>(0.06711056, 0.00583715))));
@@ -284,38 +284,20 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let perBay = dot(ds, ds) / (dot(ds, vec2<f32>(gx.x, gy.x)) + 1e-12); let perStorey = dot(dy, dy) / (dot(dy, vec2<f32>(gx.y, gy.y)) + 1e-12);
   READ = select(-1.0, 1.0, perBay > 0.0);
   var rad: vec3<f32>;
-  if (kind == 2u) { rad = shade(i.fac.xyz, n) + WIN_GLOW * 0.5 * (1.0 - abs(n.y)); }
+  if (kind == 2u) { rad = shade(i.fac.xyz, n); }
   else if (kind == 1u) { rad = shade(cRoof, n); }
   else { rad = facade(wuv, fw, gx, gy, cWall, f32(matId), f32(seedU), f32(fam), f32(gf), roofLine, n, right * READ, clamp(vec2<f32>(abs(perBay), abs(perStorey)), vec2<f32>(0.5), vec2<f32>(12.0)), V); }
-  // World-anchored window clusters survive the switch from boxes to facades.
-  // None on a wall without windows: the gable of a slab of flats, also when it is a box (make_lqm.py FAR_BLANK).
-  var panes = select(1.0, 0.0, (kw & 1024u) != 0u);
-  if (kind == 0u) { panes = windowAt(wuv, fw, f32(fam), f32(gf), f32(seedU), n); }
-  if (kind != 1u && panes > 0.001 && (kind == 2u || LAMPS > 0.001) && abs(n.y) < 0.6) {
+  // A far box has windows on a grid of its own, but none on a wall without any (make_lqm.py FAR_BLANK).
+  if (kind == 2u && (kw & 1024u) == 0u && abs(n.y) < 0.6) {
     let uv = vec2<f32>(along, i.wpos.y) / vec2<f32>(4.0,3.3);
     let seed = hash21(floor(uv));
     let delta = abs(fract(uv) - vec2<f32>(0.5));
     let pane = 1.0 - smoothstep(0.15,0.39,max(delta.x,delta.y*1.36));
-    // Keep the same window grid on proxy walls by day. Average subpixel panes to avoid shimmer.
-    if (kind == 2u) {
-      let coverage = mix(pane, 0.22, paneFade);
-      let glass = rad * vec3<f32>(0.23, 0.31, 0.38) + (HEMI_SKY + ENV_SKY) * 0.065;
-      rad = mix(rad, glass, coverage * mix(0.96 - 0.21 * seed, 0.85, paneFade));
-    }
-    if (LAMPS > 0.001) {
-      let far = smoothstep(180.0,710.0,length(i.rel));
-      let lit = smoothstep(0.64,0.72,seed);
-      let hue = mix(vec3<f32>(1.0,0.63,0.30),vec3<f32>(0.60,0.81,1.0),step(0.88,seed));
-      // Subpixel windows merge into a neighbourhood glow instead of sparkling on pan.
-      let rooms = hue * (0.018 * LAMPS + lit * switchOn(LAMPS, (1.0 - seed) / 0.36) * (pane * 1.05 + 0.05));
-      let block = vec3<f32>(0.046,0.029,0.015) * (0.5 + vnoise(i.wpos.xz / 26.0));
-      let cluster = uv * 0.29;
-      let groupSeed = hash21(floor(cluster));
-      let off = fract(cluster) - vec2<f32>(0.5);
-      let spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
-      let windows = block * LAMPS + spot * switchOn(LAMPS, (1.0 - groupSeed) / 0.52) * mix(vec3<f32>(1.3,0.74,0.29), vec3<f32>(0.67,0.9,1.1),step(0.86,groupSeed));
-      rad = rad + panes * far * mix(rooms, windows, unresolved);
-    }
+    // Average subpixel panes to avoid shimmer.
+    let coverage = mix(pane, 0.22, paneFade);
+    let glass = rad * vec3<f32>(0.23, 0.31, 0.38) + (HEMI_SKY + ENV_SKY) * 0.065;
+    rad = mix(rad, glass, coverage * mix(0.96 - 0.21 * seed, 0.85, paneFade));
+    if (LAMPS > 0.001) { rad = rad + WIN_GLOW * 0.35 + FAR_LIT * lightsAfar(uv, max(fwUv, vec2<f32>(1e-4)), 9.0, 0.0, 0.0, 0.0, 0.0); }
   }
   if (WETNESS > 0.001) {
     rad = rad*(1.0-0.11*WETNESS) + SKY_HOR*WETNESS*(0.012+0.085*pow(1.0-clamp(dot(n,V),0.0,1.0),4.0));
@@ -1253,8 +1235,8 @@ void main() {
   // along the wall: x + z, or x - z on the walls that run across that (a 45 degree one would see no change in it)
   float widthA = fwidth(vW.x + vW.z), widthB = fwidth(vW.x - vW.z); bool across = n.x * n.z > 0.05;
   float along = across ? vW.x - vW.z : vW.x + vW.z;
-  float paneFade = smoothstep(0.30, 0.85, max((across ? widthB : widthA) / 4.0, fwidth(vW.y) / 3.3));
-  float unresolved = smoothstep(1.5,5.0,length(fwidth(vRel)));
+  vec2 fwUv = vec2(across ? widthB : widthA, fwidth(vW.y)) / vec2(4.0, 3.3);
+  float paneFade = smoothstep(0.30, 0.85, max(fwUv.x, fwUv.y));
   uint phase = kind == 2u ? (kw >> 2u) & 63u : seedU & 63u;
   float mask = 0.68 * (float(phase)+0.5)/64.0 + 0.32 * fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
   if (mask < uAlpha || mask >= uOrigin.w) discard;
@@ -1266,37 +1248,20 @@ void main() {
   float perBay = dot(ds, ds) / (dot(ds, vec2(gx.x, gy.x)) + 1e-12), perStorey = dot(dy, dy) / (dot(dy, vec2(gx.y, gy.y)) + 1e-12);
   READ = perBay > 0.0 ? 1.0 : -1.0;
   vec3 rad;
-  if (kind == 2u) rad = shade(vFac.xyz, n) + WIN_GLOW * 0.5 * (1.0 - abs(n.y));
+  if (kind == 2u) rad = shade(vFac.xyz, n);
   else if (kind == 1u) rad = shade(cRoof, n);
   else rad = facade(wuv, fw, gx, gy, cWall, float(matId), float(seedU), float(fam), float(gf), roofLine, n, right * READ, clamp(vec2(abs(perBay), abs(perStorey)), vec2(0.5), vec2(12.0)), V);
-  // World-anchored window clusters survive the switch from boxes to facades.
-  // None on a wall without windows: the gable of a slab of flats, also when it is a box (make_lqm.py FAR_BLANK).
-  float panes = kind == 0u ? windowAt(wuv, fw, float(fam), float(gf), float(seedU), n) : (kw & 1024u) != 0u ? 0.0 : 1.0;
-  if (kind != 1u && panes > 0.001 && (kind == 2u || LAMPS > 0.001) && abs(n.y) < 0.6) {
+  // A far box has windows on a grid of its own, but none on a wall without any (make_lqm.py FAR_BLANK).
+  if (kind == 2u && (kw & 1024u) == 0u && abs(n.y) < 0.6) {
     vec2 uv = vec2(along, vW.y) / vec2(4.0,3.3);
     float seed = hash21(floor(uv));
     vec2 delta = abs(fract(uv) - vec2(0.5));
     float pane = 1.0 - smoothstep(0.15,0.39,max(delta.x,delta.y*1.36));
-    // Keep the same window grid on proxy walls by day. Average subpixel panes to avoid shimmer.
-    if (kind == 2u) {
-      float coverage = mix(pane, 0.22, paneFade);
-      vec3 glass = rad * vec3(0.23, 0.31, 0.38) + (HEMI_SKY + ENV_SKY) * 0.065;
-      rad = mix(rad, glass, coverage * mix(0.96 - 0.21 * seed, 0.85, paneFade));
-    }
-    if (LAMPS > 0.001) {
-      float distant = smoothstep(180.0,710.0,length(vRel));
-      float lit = smoothstep(0.64,0.72,seed);
-      vec3 hue = mix(vec3(1.0,0.63,0.30),vec3(0.60,0.81,1.0),step(0.88,seed));
-      // Subpixel windows merge into a neighbourhood glow instead of sparkling on pan.
-      vec3 rooms = hue * (0.018 * LAMPS + lit * switchOn(LAMPS, (1.0 - seed) / 0.36) * (pane * 1.05 + 0.05));
-      vec3 block = vec3(0.046,0.029,0.015) * (0.5 + vnoise(vW.xz / 26.0));
-      vec2 cluster = uv * 0.29;
-      float groupSeed = hash21(floor(cluster));
-      vec2 off = fract(cluster) - vec2(0.5);
-      float spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
-      vec3 windows = block * LAMPS + spot * switchOn(LAMPS, (1.0 - groupSeed) / 0.52) * mix(vec3(1.3,0.74,0.29), vec3(0.67,0.9,1.1),step(0.86,groupSeed));
-      rad = rad + panes * distant * mix(rooms, windows, unresolved);
-    }
+    // Average subpixel panes to avoid shimmer.
+    float coverage = mix(pane, 0.22, paneFade);
+    vec3 glass = rad * vec3(0.23, 0.31, 0.38) + (HEMI_SKY + ENV_SKY) * 0.065;
+    rad = mix(rad, glass, coverage * mix(0.96 - 0.21 * seed, 0.85, paneFade));
+    if (LAMPS > 0.001) rad += WIN_GLOW * 0.35 + FAR_LIT * lightsAfar(uv, max(fwUv, vec2(1e-4)), 9.0, 0.0, 0.0, 0.0, 0.0);
   }
   if (WETNESS > 0.001) {
     rad = rad*(1.0-0.11*WETNESS) + SKY_HOR*WETNESS*(0.012+0.085*pow(1.0-clamp(dot(n,V),0.0,1.0),4.0));
