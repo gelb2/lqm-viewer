@@ -10,7 +10,10 @@ import { MAP_BASE, MAP_URLS } from '../mapfiles.js';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dist = join(root, 'dist');
 
+const islands = readFileSync(join(root,'islands.bin'));
+const islandName = 'islands.' + createHash('sha256').update(islands).digest('hex').slice(0,12) + '.bin';
 const result = await build({
+  define: { ISLAND_ASSET: JSON.stringify('/' + islandName) },
   entryPoints: [join(root, 'viewer.js')],
   bundle: true, format: 'esm', target: ['es2022'], minify: true,
   legalComments: 'none', charset: 'utf8', write: false,
@@ -22,6 +25,7 @@ const name = `app.${hash}.js`;
 rmSync(dist, { recursive: true, force: true });
 mkdirSync(dist, { recursive: true });
 writeFileSync(join(dist, name), js);
+writeFileSync(join(dist, islandName), islands);
 
 const html = readFileSync(join(root, 'index.html'), 'utf8');
 const tag = /<script\s+type="module"\s+src="\/viewer\.js"><\/script>/;

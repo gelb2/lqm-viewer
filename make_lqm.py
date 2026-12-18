@@ -1274,6 +1274,35 @@ def find_arch_sites(dirs):
         ARCH_SITES[name] = (float(c[0] + ax[0] * sc), float(c[1] + ax[1] * sc), ax)
         print("arch", name, "at", round(ARCH_SITES[name][0]), round(ARCH_SITES[name][1]), "water run", best[1] - best[0], "m")
 
+def yanghwa_section(t):
+    """Seonyu transition in world metres, from the arch exit to the south tile seam."""
+    # Hermite interpolation matches both measured kerbs and approach headings.
+    k=t*t*(3-2*t)
+    def curb(x0,x1,m0,m1):
+        return x0+(x1-x0)*k+140*t*(1-t)*((1-t)*m0-t*m1)
+    west=curb(-18798.5001,-18895.3565,-.978,-.644)
+    east=curb(-18745.795,-18853.0562,-.966,-.627)
+    # Widen the shoulders independently of the through lanes for the bus bays.
+    bay=math.sin(math.pi*t)**4
+    return west-8*bay,east+6*bay,(west+east)*.5,1780+140*t
+
+
+def yanghwa_outline(ring):
+    # Retain the northern survey up to the tangent point. Replace both skew ends
+    # with one continuous strip, so no end barrier is drawn across the roadway.
+    west=[]; east=[]
+    for i in range(41):
+        l,r,_,z=yanghwa_section(i/40)
+        west.append((l+18720,z-1440))
+        east.append((r+18720,z-1440))
+    out=[]
+    for a,b in zip(ring,ring[1:]+ring[:1]):
+        if a[1]<340: out.append(a)
+        if a[1]<340<=b[1]:
+            out.extend(east+west[::-1] if a[0]>-140 else west+east[::-1])
+    return out
+
+
 def build_bridges(cm, items, terrain, bodies):
     """Bridge decks stand at their recorded deck height on piers, with a girder, crash barriers, a hand rail and
     lamps, rather than lying painted on the river. Several records describe one bridge (the outline of each
@@ -1283,6 +1312,9 @@ def build_bridges(cm, items, terrain, bodies):
         r = it.get("ring"); y = it.get("deckY")
         if not r or y is None: continue
         ring = clean_ring(r)
+        if tuple(CUR_ORIGIN)==(-18720,1440):
+            if it.get("sourceId") in ("bridges/180","bridges/183"): continue
+            if it.get("sourceId")=="bridges/543": ring=yanghwa_outline(ring)
         if len(ring) < 3: continue
         area = abs(ring_signed_area(ring))
         if area < 4.0: continue

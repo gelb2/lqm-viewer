@@ -30,6 +30,19 @@ export function coverage(leaves) {
     blur(tmp, mask, size);
   }
   for (let i=0; i<field.length; i++) field[i] = Math.min(255, mask[i]*1.55);
+  // Open the fog only over completed river scenery. Navigation still uses the surveyed tiles.
+  const windows = [[-13890,4160,1030,1150],[-19090,1710,590,420],[-10900,5430,950,680]];
+  for (const [cx,cz,rx,rz] of windows) {
+    if (cx<left || cx>right || cz<top || cz>bottom) continue;
+    for (let j=0;j<size;j++) {
+      const z=(top+(j+.5)*step-cz)/rz;
+      if (Math.abs(z)>2.0) continue;
+      for (let i=0;i<size;i++) {
+        const d=Math.hypot((left+(i+.5)*step-cx)/rx,z);
+        field[j*size+i]=Math.min(field[j*size+i],Math.max(0,(d-.65)*196));
+      }
+    }
+  }
   function hidden(x,z) {
     const i = Math.floor((x-left)/step), j = Math.floor((z-top)/step);
     return i<0 || j<0 || i>=size || j>=size || field[j*size+i] === 255;
