@@ -2,8 +2,9 @@
 import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
 import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_FADE, TREE_TINTS, SIGN_COLS } from './props.js';
+import { WGSL_WATER, GLSL_WATER, WGSL_WET, GLSL_WET, waveMips } from './water.js';
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
-import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, WGSL_WATER, GLSL_LIGHT, GLSL_FACADE, GLSL_WATER, lightAt, packLight, clearOf, dynWGSL, LIGHT_VEC4S, START } from './shading.js';
+import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, GLSL_LIGHT, GLSL_FACADE, lightAt, packLight, clearOf, dynWGSL, LIGHT_VEC4S, START } from './shading.js';
 // after dark (scaled by the clock's STREET_ON / FLOOD_ON): the light a lamp head gives off, the light the street lamps
 // leave on the roads and the floodlights on the landmarks (radiance per albedo)
 // night lights, each switched on its own (shading.js switchOn, lampOn): a lamp head by its instance, the floodlights
@@ -346,11 +347,13 @@ function spanReflection(wg) {
   }
   return sebit;`;
 }
+// the basemap's river lies under the surveyed one and shows only beyond it: it mirrors no more than the sky
+const farWater = code => code.replace(/PREV(_EYE|\.eye)\.w > 0\.5 && F > 0\.024/, 'F > 2.0');
 const waterWithLights = wg => (wg
   ? 'fn spanLight(p:vec2<f32>, R:vec3<f32>, wind:f32, F:f32, tm:f32) -> vec3<f32> {'
   : 'vec3 spanLight(vec2 p, vec3 R, float wind, float F, float tm) {')
   + spanReflection(wg) + '}\n'
-  + (wg ? WGSL_WATER : GLSL_WATER).replace('+ spec;', '+ spec + spanLight(p,R,wind,F,tm);');
+  + (wg ? WGSL_WATER : GLSL_WATER).replace('+ spec;', '+ spec + spanLight(p,R,wind,F,tm) * (1.0 - 0.45 * met);');
 const WGSL_COLORED = WGSL_GLOBAL + waterWithLights(true) + `
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) col: vec4<f32>, @location(2) rel: vec3<f32>, @location(3) nrm: vec3<f32>, @location(4) aux: vec2<f32> };
 ${bridgeLight(true).replaceAll('G_TIME', 'G.sun.w')}
@@ -373,7 +376,7 @@ ${bridgeLight(true).replaceAll('G_TIME', 'G.sun.w')}
 @fragment fn fs(i: VSOut) -> @location(0) vec4<f32> {
   var n = faceCamRel(normalize(cross(dpdx(i.rel), dpdy(i.rel))), i.rel);
   if (dot(i.nrm, i.nrm) > 0.25) { n = faceCamRel(normalize(i.nrm), i.rel); }
-  let fw2 = fwidth(i.wpos.xz);
+  let fw2 = fwidth(i.wpos.xz); let wdx = dpdx(i.wpos.xz); let wdy = dpdy(i.wpos.xz);
   ditherDiscard(i.pos.xy, T.origin.w);
   var alb = srgb2lin(i.col.rgb);
   let mat = floor(i.col.a * 255.0 + 0.5);
@@ -386,7 +389,7 @@ ${bridgeLight(true).replaceAll('G_TIME', 'G.sun.w')}
     let g = vnoise(i.wpos.xz * 0.35) * 0.6 + vnoise(i.wpos.xz * 1.3) * 0.4;
     alb = mix(vec3<f32>(dot(alb, vec3<f32>(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g);
   } else if (mat > 1.5 && mat < 2.5) {
-    return finish(waterRad(alb, i.wpos.xz, i.rel, max(fw2.x, fw2.y), G.sun.w), i.wpos, i.pos.xy);
+    return finish(waterRad(alb, i.wpos, i.rel, wdx, wdy, G.sun.w), i.wpos, i.pos.xy);
   } else if ((mat > 2.5 && mat < 4.5) || (mat > 9.5 && mat < 10.5)) {
     // asphalt and paving; a bridge deck (10) is the road it carries, lit as the roads are
     alb = alb * (0.86 + 0.24 * vnoise(i.wpos.xz * 1.8)) * (0.94 + 0.12 * vnoise(i.wpos.xz * 0.07));
@@ -422,15 +425,10 @@ ${bridgeLight(true).replaceAll('G_TIME', 'G.sun.w')}
     return finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), i.wpos, i.pos.xy);
   }
   let road = (mat > 2.5 && mat < 3.5) || (mat > 9.5 && mat < 10.5);
-  var film = vec3<f32>(0.0);
-  if (road && WETNESS > 0.001) {
-    let viewDir = normalize(G.camPos.xyz-i.wpos);
-    let grazing = pow(1.0-clamp(dot(n,viewDir),0.0,1.0),3.0);
-    let streak = vnoise(i.wpos.xz*0.59 + viewDir.xz*3.0);
-    film = WETNESS * (SKY_HOR*(0.045+0.29*grazing) + vec3<f32>(1.0,0.57,0.23)*STREET_ON*pow(streak,6.0)*(0.22+0.6*grazing));
-    alb = alb * (1.0-0.24*WETNESS);
-  } else if (mat > 3.5 && mat < 4.5) { alb = alb * (1.0-0.28*WETNESS); }   // wet paving darkens
-  return finish(shade(alb, n) + film + select(alb * ${STREET('i.wpos')} * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 3.5 && mat < 4.5), ${ROAD('i.wpos')}, road), i.wpos, i.pos.xy);
+  if (road) { alb = alb * (1.0-0.30*WETNESS); } else if (mat > 3.5 && mat < 4.5) { alb = alb * (1.0-0.28*WETNESS); }   // wet ground darkens
+  var rad = shade(alb, n) + select(alb * ${STREET('i.wpos')} * select(0.0, 0.35 + 0.65 * pow(vnoise(i.wpos.xz / 14.0), 2.0), mat > 3.5 && mat < 4.5), ${ROAD('i.wpos')}, road);
+  if (WETNESS > 0.01 && mat > 2.5 && (mat < 4.5 || road)) { rad = wetGround(rad, i.wpos, WETNESS * select(0.55, 1.0, road)); }
+  return finish(rad, i.wpos, i.pos.xy);
 }`;
 // Landmarks: positions relative to the chunk centre (T.origin.xyz) in units of its half-extent (T.misc.xyz), smooth
 // normals from the original models, two-sided (the originals draw both sides), a sun glint on metal and glass.
@@ -496,7 +494,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   }
   return finish(rad, i.wpos, i.pos.xy);
 }`;
-const WGSL_TERRAIN = WGSL_GLOBAL + `
+const WGSL_TERRAIN = WGSL_GLOBAL + WGSL_WET + `
 @group(2) @binding(0) var plan: texture_2d<f32>;
 @group(2) @binding(1) var cityCover: texture_2d<f32>;
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) h: f32 };
@@ -551,9 +549,8 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   }
   if (WETNESS > 0.001) {
     let wetRoad = street * WETNESS;
-    let sheen = pow(1.0-clamp(dot(n,normalize(G.camPos.xyz-i.wpos)),0.0,1.0), 3.0);
-    light = light * (1.0 - 0.10*WETNESS - 0.12*wetRoad)
-      + wetRoad * (SKY_HOR * (0.05+0.31*sheen) + vec3<f32>(1.0,0.63,0.30)*STREET_ON*pow(nz,5.0)*(0.18+0.6*sheen));
+    light = light * (1.0 - 0.12*WETNESS - 0.22*wetRoad);
+    if (wetRoad > 0.02) { light = wetGround(light, i.wpos, wetRoad); }
   }
   return finish(light, i.wpos, i.pos.xy);
 }`;
@@ -810,7 +807,7 @@ ${nightSky(true)}
   return vec4<f32>(c + vec3<f32>(n / 255.0), ${SKY_DIST.toFixed(1)});
 }`;
 
-const WGSL_BASEWATER = WGSL_GLOBAL + waterWithLights(true) + `
+const WGSL_BASEWATER = WGSL_GLOBAL + farWater(waterWithLights(true)) + `
 struct VW { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @location(1) rel: vec3<f32> };
 @vertex fn vs(@location(0) p: vec3<f32>) -> VW {
   var o: VW;
@@ -818,9 +815,8 @@ struct VW { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, @lo
   return o;
 }
 @fragment fn fs(i: VW) -> @location(0) vec4<f32> {
-  let fw = max(fwidth(i.wpos.x), fwidth(i.wpos.z));
   let alb = srgb2lin(vec3<f32>(0.42, 0.50, 0.44));
-  return finish(waterRad(alb, i.wpos.xz, i.rel, fw, G.sun.w), i.wpos, i.pos.xy);
+  return finish(waterRad(alb, i.wpos, i.rel, dpdx(i.wpos.xz), dpdy(i.wpos.xz), G.sun.w), i.wpos, i.pos.xy);
 }`;
 
 async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
@@ -900,6 +896,10 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     { binding: 10, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
     { binding: 12, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    { binding: 14, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+    { binding: 15, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+    { binding: 16, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
   ] });
   const tileBGL = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [globalBGL, tileBGL] });
@@ -908,14 +908,22 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const gubo = device.createBuffer({ size: 128 + LIGHT_VEC4S * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const bgbuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const bgdata = new Float32Array(16);
-  const gbg = device.createBindGroup({ layout: globalBGL, entries: [
+  // what the river and wet roads mirror (water.js): the last frame's camera and its picture (post.js), and the waves
+  const prevBuf = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }), prevData = new Float32Array(20);
+  const noPrev = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
+  const mips = waveMips(), waves = device.createTexture({ size: [mips[0].size, mips[0].size], mipLevelCount: mips.length, format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  mips.forEach((m, i) => device.queue.writeTexture({ texture: waves, mipLevel: i }, m.data, { bytesPerRow: m.size * 4 }, [m.size, m.size]));
+  const globalGroup = prev => device.createBindGroup({ layout: globalBGL, entries: [
+    { binding: 13, resource: { buffer: prevBuf } }, { binding: 14, resource: prev }, { binding: 15, resource: waves.createView() },
+    { binding: 16, resource: device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 8, addressModeU: 'repeat', addressModeV: 'repeat' }) },
     { binding: 0, resource: { buffer: gubo } }, { binding: 1, resource: wallsView }, { binding: 2, resource: roofsView }, { binding: 3, resource: atlasSamp },
     { binding: 7, resource: boundary.createView() },
-    { binding: 8, resource: device.createSampler({ minFilter: 'linear', magFilter: 'linear' }) },
+    { binding: 8, resource: device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear' }) },
     { binding: 4, resource: { buffer: bgbuf } }, { binding: 5, resource: horizonView }, { binding: 6, resource: horizonSampler },
     { binding: 9, resource: leafView }, { binding: 10, resource: leafSamp },
     { binding: 11, resource: treeView }, { binding: 12, resource: treeSamp },
   ] });
+  let gbg = globalGroup(noPrev);
   const planLayout = device.createBindGroupLayout({ entries: [
     { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
     { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: {} }
@@ -949,7 +957,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     layout,
     vertex: { module: device.createShaderModule({ code: dynWGSL(WGSL_BASEMAP) }), entryPoint: 'vs', buffers: [{ arrayStride: 28, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'unorm8x4' }] }] },
     fragment: { module: device.createShaderModule({ code: dynWGSL(WGSL_BASEMAP) }), entryPoint: 'fs', targets: [{ format: sfmt }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    primitive: { topology: 'triangle-list', cullMode: 'back' /* from below it would hide the sky of a low eye */ },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: writeDepth, depthCompare: writeDepth ? 'less' : 'always' },
     multisample: { count: 4 },
   });
@@ -983,10 +991,13 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
       depthTex = device.createTexture({ size: [w, h], sampleCount: 4, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
       msaaView = msaaTex.createView(); depthView = depthTex.createView();
     }
-    post?.resize(w, h);
+    if (post?.resize(w, h)) { gbg = globalGroup(post.picture); prevData[19] = 0; }
   }
   return {
     kind: 'webgpu', canvas, resize,
+    distanceAt: async (u, v) => post ? post.distanceAt(u, v) : null,
+    /** The last frame again with the rain moved on: only the finishing pass is drawn. */
+    rainOn(st) { if (post) { const enc = device.createCommandEncoder(); post.finish(enc, st, ctx.getCurrentTexture().createView()); device.queue.submit([enc.finish()]); } },
     buildCover(bytes) {
       const tex = device.createTexture({size:[128,128], format:'rgba8unorm', usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
       device.queue.writeTexture({texture:tex}, unpackCover(bytes), {bytesPerRow:512}, [128,128]);
@@ -1059,6 +1070,8 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
       gdata.set(relativeVP(vp, eye), 0); gdata.set([eye[0], eye[1], eye[2], 1], 16); gdata.set([-0.52, 0.78, 0.34, now * 0.001], 20);
       gdata.set([0.043, 0.055, 0.075, 4800], 24); gdata.set(area.transform, 28); packLight(light, gdata.subarray(32));
       device.queue.writeBuffer(gubo, 0, gdata);
+      device.queue.writeBuffer(prevBuf, 0, prevData);
+      prevData.set(relVP, 0); prevData.set([eye[0], eye[1], eye[2], post ? 1 : 0], 16);
       {
         const fwd = v3.norm(v3.sub(target, eye));
         const rgt = v3.norm(v3.cross(fwd, [0, 1, 0]));
@@ -1243,7 +1256,7 @@ void main() {
     alb *= mix(vec3(1.0), vec3(0.51, 0.62, 0.72), mix(glass, 0.55, smoothstep(0.5, 2.8, floorWidth)));
   } else if (mat > 0.5 && mat < 1.5) { float g = vnoise(vW.xz * 0.35) * 0.6 + vnoise(vW.xz * 1.3) * 0.4; alb = mix(vec3(dot(alb, vec3(0.2126, 0.7152, 0.0722))), alb, 0.72) * 0.85 * (0.72 + 0.56 * g); }
   else if (mat > 1.5 && mat < 2.5) {
-    oC = finish(waterRad(alb, vW.xz, vRel, max(fw2.x, fw2.y), uSun.w), vW, gl_FragCoord.xy); return;
+    oC = finish(waterRad(alb, vW, vRel, dFdx(vW.xz), dFdy(vW.xz), uSun.w), vW, gl_FragCoord.xy); return;
   } else if ((mat > 2.5 && mat < 4.5) || (mat > 9.5 && mat < 10.5)) { alb *= (0.86 + 0.24 * vnoise(vW.xz * 1.8)) * (0.94 + 0.12 * vnoise(vW.xz * 0.07)); }
   else if (mat > 5.5 && mat < 6.5) { alb *= (0.84 + 0.24 * vnoise(vW.xz * 0.9 + vec2(0.0, vW.y * 0.15))) * (0.9 + 0.1 * vnoise(vW.xz * 0.05)); }
   else if (mat > 10.5) {
@@ -1270,15 +1283,10 @@ void main() {
     oC = finish(shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0), vW, gl_FragCoord.xy); return;
   }
   bool road = (mat > 2.5 && mat < 3.5) || (mat > 9.5 && mat < 10.5);
-  vec3 film = vec3(0.0);
-  if (road && WETNESS > 0.001) {
-    vec3 viewDir = normalize(uCam.xyz-vW);
-    float grazing = pow(1.0-clamp(dot(n,viewDir),0.0,1.0),3.0);
-    float streak = vnoise(vW.xz*0.59 + viewDir.xz*3.0);
-    film = WETNESS * (SKY_HOR*(0.045+0.29*grazing) + vec3(1.0,0.57,0.23)*STREET_ON*pow(streak,6.0)*(0.22+0.6*grazing));
-    alb = alb * (1.0-0.24*WETNESS);
-  } else if (mat > 3.5 && mat < 4.5) { alb = alb * (1.0-0.28*WETNESS); }   // wet paving darkens
-  oC = finish(shade(alb, n) + film + (road ? ${ROAD('vW')} : alb * ${STREET('vW')} * ((mat > 3.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0)), vW, gl_FragCoord.xy);
+  if (road) alb *= 1.0-0.30*WETNESS; else if (mat > 3.5 && mat < 4.5) alb *= 1.0-0.28*WETNESS;
+  vec3 rad = shade(alb, n) + (road ? ${ROAD('vW')} : alb * ${STREET('vW')} * ((mat > 3.5 && mat < 4.5) ? 0.35 + 0.65 * pow(vnoise(vW.xz / 14.0), 2.0) : 0.0));
+  if (WETNESS > 0.01 && mat > 2.5 && (mat < 4.5 || road)) rad = wetGround(rad, vW, WETNESS * (road ? 1.0 : 0.55));
+  oC = finish(rad, vW, gl_FragCoord.xy);
 }`;
 const GL_T_VS = `#version 300 es
 precision highp float;
@@ -1286,7 +1294,7 @@ layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm;
 uniform mat4 uVP; uniform vec4 uMisc; uniform vec4 uCam;
 out vec3 vW; out vec3 vN; out float vH;
 void main() { vec3 wp = vec3(aPos.x + uMisc.x, aPos.y, aPos.z + uMisc.y); vW = wp; vN = aNrm; vH = aPos.y; gl_Position = uVP * vec4(wp - uCam.xyz, 1.0); }`;
-const GL_T_FS = GLS_PRE + `
+const GL_T_FS = GLS_PRE + GLSL_WET + `
 uniform highp sampler2D uPlan, uCover;
 in vec3 vW; in vec3 vN; in float vH; out vec4 oC;
 void main() {
@@ -1331,9 +1339,8 @@ void main() {
   }
   if (WETNESS > 0.001) {
     float wetRoad = street * WETNESS;
-    float sheen = pow(1.0-clamp(dot(n,normalize(uCam.xyz-vW)),0.0,1.0), 3.0);
-    light = light * (1.0 - 0.10*WETNESS - 0.12*wetRoad)
-      + wetRoad * (SKY_HOR * (0.05+0.31*sheen) + vec3(1.0,0.63,0.30)*STREET_ON*pow(nz,5.0)*(0.18+0.6*sheen));
+    light = light * (1.0 - 0.12*WETNESS - 0.22*wetRoad);
+    if (wetRoad > 0.02) { light = wetGround(light, vW, wetRoad); }
   }
   oC = finish(light, vW, gl_FragCoord.xy);
 }`;
@@ -1479,12 +1486,11 @@ layout(location=0) in vec3 aPos;
 uniform mat4 uVP; uniform vec4 uCam;
 out vec3 vW; out vec3 vRel;
 void main() { vW = aPos; vRel = aPos - uCam.xyz; gl_Position = uVP * vec4(aPos - uCam.xyz, 1.0); }`;
-const GL_BW_FS = GLS_PRE + waterWithLights(false) + `
+const GL_BW_FS = GLS_PRE + farWater(waterWithLights(false)) + `
 in vec3 vW; in vec3 vRel; out vec4 oC;
 void main() {
-  float fw = max(fwidth(vW.x), fwidth(vW.z));
   vec3 alb = srgb2lin(vec3(0.42, 0.50, 0.44));
-  oC = finish(waterRad(alb, vW.xz, vRel, fw, uSun.w), vW, gl_FragCoord.xy);
+  oC = finish(waterRad(alb, vW, vRel, dFdx(vW.xz), dFdy(vW.xz), uSun.w), vW, gl_FragCoord.xy);
 }`;
 const GL_BT_VS = `#version 300 es
 precision highp float;
@@ -1662,7 +1668,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(1600000 / Math.max(1, canvas.clientWidth * canvas.clientHeight)));
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    post?.resize(w, h);
+    if (post?.resize(w, h)) prevData[19] = 0;
   }
   function instVao(geomBuf, instData) {
     const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
@@ -1677,6 +1683,14 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     return { vao, ib };
   }
   const lightData = new Float32Array(LIGHT_VEC4S * 4);
+  const prevData = new Float32Array(20);   // the last frame's camera, for the river and wet roads to mirror it (water.js)
+  {
+    const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE12); gl.bindTexture(gl.TEXTURE_2D, t);
+    waveMips().forEach((m, i) => gl.texImage2D(gl.TEXTURE_2D, i, gl.RGBA8, m.size, m.size, 0, gl.RGBA, gl.UNSIGNED_BYTE, m.data));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    const an = gl.getExtension('EXT_texture_filter_anisotropic'); if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
+    gl.activeTexture(gl.TEXTURE0);
+  }
   function setGlobals(P, vp, eye, now) {
     gl.useProgram(P.p);
     if (P.u.uVP) gl.uniformMatrix4fv(P.u.uVP, false, relativeVP(vp, eye));
@@ -1684,6 +1698,8 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     if (P.u.uSun) gl.uniform4f(P.u.uSun, -0.52, 0.78, 0.34, now * 0.001);
     if (P.u.uFog) gl.uniform4f(P.u.uFog, 0.043, 0.055, 0.075, 4800);
     if (P.u['uL[0]']) gl.uniform4fv(P.u['uL[0]'], lightData);
+    if (P.u.uPrev) { gl.uniform1i(P.u.uPrev, 11); gl.uniformMatrix4fv(P.u.uPrevVP, false, prevData.subarray(0, 16)); gl.uniform4fv(P.u.uPrevEye, prevData.subarray(16, 20)); }
+    if (P.u.uWaves) gl.uniform1i(P.u.uWaves, 12);
 
   }
   function makeCover(data,size) {
@@ -1699,6 +1715,8 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
   const emptyCover = makeCover(new Uint8Array(4),1);
   return {
     kind: 'webgl2', canvas, resize,
+    rainOn(st) { if (post) post.finish(st); },
+    distanceAt: async (u, v) => post ? post.distanceAt(u, v) : null,
     buildCover(bytes) { return makeCover(unpackCover(bytes),128); },
     makeUbo(e, alpha = 1) { return { alpha, e, setAlpha(a, start = 0) { this.alpha = a; this.start = start; }, destroy() {} }; },
     buildLandmarkSet(file) {
@@ -1812,6 +1830,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
       let tris = 0; PROP_STATS.tris = PROP_STATS.acc; PROP_STATS.acc = 0;
       if (st.basemap) {
         gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
+        gl.enable(gl.CULL_FACE);   // from below it would hide the sky of a low eye
         setGlobals(PBT, vp, eye, now);
         const underlay = st.basemap.underlayCount ?? st.basemap.indexCount;
         gl.bindVertexArray(st.basemap.vao);
@@ -1821,6 +1840,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
           gl.drawElements(gl.TRIANGLES, st.basemap.indexCount - underlay, gl.UNSIGNED_INT, underlay * 4);
           gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
         }
+        gl.disable(gl.CULL_FACE);
         tris += st.basemap.indexCount / 3;
         if (st.basemap.waterIndexCount) {
           setGlobals(PBW, vp, eye, now);
@@ -1881,7 +1901,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
         gl.bindVertexArray(r.vao); gl.drawElements(gl.TRIANGLES, r.indexCount, gl.UNSIGNED_SHORT, 0); tris += r.indexCount / 3;
       }
       gl.bindVertexArray(null);
-      if (post) post.run(st);
+      if (post) { post.run(st); prevData.set(relativeVP(vp, eye), 0); prevData.set([eye[0], eye[1], eye[2], 1], 16); }
       return tris;
     },
   };

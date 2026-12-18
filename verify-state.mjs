@@ -1,6 +1,6 @@
 // Pure reducer/state-machine tests (no browser, no GPU, no network).
 import assert from 'node:assert/strict';
-import { inFrustum, makeInitialState, reduce, advance, camDist, camPos, screenGround, FOV } from './state.js';
+import { inFrustum, makeInitialState, reduce, advance, camDist, camPos, screenGround, screenPoint, FOV } from './state.js';
 import { perspective, lookAt, matMul, offsetToSpherical, sphericalToOffset } from './math.js';
 
 const entry = { key: '0_-12_0', level: 0, tx: -12, tz: 0, tileMeters: 960, originX: -11520, originZ: 0, centerX: -11040, centerZ: 480, qRange: 1280, firstBlock: 0, blockCount: 1, payloadBytes: 1, flags: 1 };
@@ -162,6 +162,16 @@ assert.ok(!area.hidden(480,480));
   const r0 = camDist(s.camera);
   assert.ok(Math.abs(camDist(reduce(s, { type: 'camera.gesture', f: 0.25 }).state.camera) / r0 - 0.25) < 1e-9);
   assert.ok(Math.abs(camDist(reduce(s, { type: 'camera.gesture', f: 4 }).state.camera) / r0 - 4) < 1e-9);
+}
+// 16) zoom reaches the surface under the pointer, whatever the height of the target was, and keeps it under the pointer
+{
+  let s = { ...makeInitialState({ dir: new Map(), leaves: [] }), viewport: { w: 1600, h: 900 } };
+  const nx = 0.3, ny = -0.4, eye = camPos(s.camera), P = screenGround(s, nx, ny, 10);
+  s = reduce(s, { type: 'camera.seat', P }).state;
+  assert.ok(camPos(s.camera).every((x, i) => Math.abs(x - eye[i]) < 1e-6), 'seating does not move the eye');
+  for (let i = 0; i < 40; i++) s = reduce(s, { type: 'camera.zoomAt', f: 0.85, P }).state;
+  assert.ok(Math.hypot(...camPos(s.camera).map((x, i) => x - P[i])) < 20);
+  assert.ok(screenPoint(s, nx, ny).every((x, i) => Math.abs(x - P[i]) < 1e-6));
 }
 console.log('state-machine and boundary tests passed');
 

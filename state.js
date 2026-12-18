@@ -10,7 +10,7 @@ export const INIT = { x: -11279.2, y: 255, z: 839.3 };   // 남산서울타워
 export const HOME_T = [INIT.x, INIT.y + 5, INIT.z];
 export const HOME_O = [200, 235, 400];
 const ORB_UP = [0, 1, 0];
-const MIN_DIST = 25, MAX_DIST = 22000, MAX_TILES = 150, MAX_DIST_CULL = 14000, MAX_JOBS = 6;
+const MIN_DIST = 12, MAX_DIST = 22000, MAX_TILES = 150, MAX_DIST_CULL = 14000, MAX_JOBS = 6;
 const DETAIL_RADIUS = 2650;
 const SCHED_PERIOD = 140, FADE_MS = 230;
 // page-like residency: load a wider frustum than the view, and keep tiles after they leave it
@@ -90,12 +90,22 @@ function withClip(cam) {
 function flyCam(cam, target, offset, dur, now, mode2D = cam.mode2D) {
   return { ...cam, target, offset, mode2D, fly: { sT: [...cam.target], sO: [...cam.offset], tT: [...target], tO: [...offset], t0: now, dur } };
 }
-// Ray through a normalised screen point (NDC, y up) and its hit on the horizontal plane at `planeY`.
-export function screenGround(state, nx, ny, planeY = state.camera.target[1]) {
+// Ray through a normalised screen point (NDC, y up).
+function screenRay(state, nx, ny) {
   const cam = state.camera, eye = camPos(cam), fwd = v3.norm(v3.sub(cam.target, eye));
   const right = v3.norm(v3.cross(fwd, ORB_UP)), upv = v3.cross(right, fwd);
   const w = Math.max(1, state.viewport.w), h = Math.max(1, state.viewport.h), th = Math.tan(FOV / 2), asp = w / h;
   const dir = v3.norm(v3.add(fwd, v3.add(v3.scale(right, nx * th * asp), v3.scale(upv, ny * th))));
+  return { eye, dir, fwd };
+}
+/** The point `distance` from the eye on that ray; without a distance, as deep in the picture as the camera's target. */
+export function screenPoint(state, nx, ny, distance = null) {
+  const { eye, dir, fwd } = screenRay(state, nx, ny);
+  return v3.add(eye, v3.scale(dir, distance ?? camDist(state.camera) / v3.dot(dir, fwd)));
+}
+/** Its hit on the horizontal plane at `planeY`. */
+export function screenGround(state, nx, ny, planeY = state.camera.target[1]) {
+  const { eye, dir } = screenRay(state, nx, ny);
   if (Math.abs(dir[1]) < 1e-6) return null;
   const t = (planeY - eye[1]) / dir[1];
   return t > 0 ? v3.add(eye, v3.scale(dir, t)) : null;
@@ -276,9 +286,19 @@ export function reduce(state, ev) {
       const cam = flyCam({ ...state.camera, mode2D: false }, constrainTarget(HOME_T, state.leaves), HOME_O, 520, ev.now, false);
       return { state: { ...state, camera: withClip(cam) }, commands: [] };
     }
+    case 'camera.seat': {
+      // The target moves along the line of sight to the depth of P, a point on a surface: the view stays as it is,
+      // but what is scaled and turned from now on is the distance to that surface.
+      const cam0 = state.camera, eye = camPos(cam0), back = v3.norm(cam0.offset);
+      const r = Math.max(MIN_DIST, Math.min(MAX_DIST, -v3.dot(v3.sub(ev.P, eye), back)));
+      const offset = v3.scale(back, r), target = v3.sub(eye, offset);
+      if (cam0.fly || constrainTarget(target, state.leaves) !== target) return { state, commands: [] };
+      return { state: { ...state, camera: withClip({ ...cam0, target, offset }) }, commands: [] };
+    }
     case 'camera.zoomBy': {
-      const r = Math.max(MIN_DIST, Math.min(MAX_DIST, camDist(state.camera) * ev.f));
-      const cam = flyCam(state.camera, state.camera.target, v3.scale(v3.norm(state.camera.offset), r), 220, ev.now);
+      const goal = state.camera.fly?.tO ?? state.camera.offset;   // pressed again on the way: on from where it was going
+      const r = Math.max(MIN_DIST, Math.min(MAX_DIST, v3.len(goal) * ev.f));
+      const cam = flyCam(state.camera, state.camera.fly?.tT ?? state.camera.target, v3.scale(v3.norm(goal), r), 220, ev.now);
       return { state: { ...state, camera: withClip(cam) }, commands: [] };
     }
     case 'camera.north': {
@@ -319,7 +339,7 @@ export function reduce(state, ev) {
       return { state: { ...state, camera: withClip({ ...cam0, target: constrainTarget(target, state.leaves), offset, fly: null }) }, commands: [] };
     }
     case 'camera.dblzoom': {
-      const cam0 = state.camera, r = Math.max(MIN_DIST, camDist(cam0) * 0.55), t = [ev.P[0], cam0.target[1], ev.P[2]];
+      const cam0 = state.camera, r = Math.max(MIN_DIST, camDist(cam0) * 0.55), t = [...ev.P];
       return { state: { ...state, camera: withClip(flyCam(cam0, constrainTarget(t, state.leaves), v3.scale(v3.norm(cam0.offset), r), 480, ev.now)) }, commands: [] };
     }
     case 'camera.grab': {

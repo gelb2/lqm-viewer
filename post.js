@@ -1,7 +1,9 @@
 // Screen-space finishing, shared by both GPU backends.
 //
 // The scene is drawn into a half-float target: colour already tone-mapped and display-encoded by finish() in the
-// world shaders, and in alpha the distance of the surface from the eye (the sky writes SKY_DIST). Two passes follow:
+// world shaders, and in alpha the distance of the surface from the eye (the sky writes SKY_DIST). Three passes follow:
+//   0. the picture at half size with its blurred levels (PIC_LEVELS) and, unblurred, the distances: the halo of lights
+//      in the rain comes from it, and the next frame's river and wet roads mirror it (water.js);
 //   1. ambient occlusion at half resolution: the surface is rebuilt from the distances, twelve points in the
 //      hemisphere over it are looked up, and those behind something nearer count as covered; it shades the corners
 //      where walls meet the ground and each other, which the daylight model alone leaves flat;
@@ -11,8 +13,10 @@
 // depend on the world shaders' bindings.
 
 import { toneMap, lightAt, START } from './shading.js';
+import { WGSL_RAIN, GLSL_RAIN } from './rain.js';
 
 export const SKY_DIST = 60000.0;
+const PIC_LEVELS = 5;
 // display colour of the glare under a light (the moon's a quarter of the sun's, none once it has set)
 const haloOf = L => toneMap(L.halo.map(x => x * 1.6), L.exposure).map(x => x * L.glare);
 const FALLBACK = lightAt(START.dawn);
@@ -30,11 +34,12 @@ const f3 = a => a.map(x => x.toFixed(5)).join(', ');
 
 // ---------------------------------------------------------------- WGSL
 const WGSL_COMMON = `
-struct P { vp: mat4x4<f32>, cam: vec4<f32>, f: vec4<f32>, r: vec4<f32>, u: vec4<f32>, sun: vec4<f32>, px: vec4<f32>, glare: vec4<f32> };
+struct P { vp: mat4x4<f32>, cam: vec4<f32>, f: vec4<f32>, r: vec4<f32>, u: vec4<f32>, sun: vec4<f32>, px: vec4<f32>, glare: vec4<f32>, wx: vec4<f32> };
 @group(0) @binding(0) var<uniform> U: P;
 @group(0) @binding(1) var scene: texture_2d<f32>;
 @group(0) @binding(2) var aoTex: texture_2d<f32>;
 @group(0) @binding(3) var smp: sampler;
+@group(0) @binding(4) var pic: texture_2d<f32>;
 struct VO { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
   var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
@@ -45,6 +50,17 @@ fn dist(uv: vec2<f32>) -> f32 { return textureSampleLevel(scene, smp, uv, 0.0).a
 fn ray(uv: vec2<f32>) -> vec3<f32> { return normalize(U.f.xyz + U.r.xyz * (uv.x * 2.0 - 1.0) + U.u.xyz * (1.0 - uv.y * 2.0)); }
 fn posAt(uv: vec2<f32>) -> vec3<f32> { return U.cam.xyz + ray(uv) * dist(uv); }
 `;
+const WGSL_PIC = WGSL_COMMON + `
+@fragment fn fs(i: VO) -> @location(0) vec4<f32> {
+  return vec4<f32>(min(textureSampleLevel(scene, smp, i.uv, 0.0).rgb, vec3<f32>(1.0)), textureLoad(scene, vec2<i32>(i.uv * vec2<f32>(textureDimensions(scene))), 0).a);
+}`;
+// one level from the one above it, a tent over 4x4 of its pixels
+const WGSL_BLUR = WGSL_COMMON + `
+@fragment fn fs(i: VO) -> @location(0) vec4<f32> {
+  let e = 1.0 / vec2<f32>(textureDimensions(scene)); var c = vec3<f32>(0.0);
+  for (var y = -1; y <= 1; y = y + 2) { for (var x = -1; x <= 1; x = x + 2) { c = c + textureSampleLevel(scene, smp, i.uv + vec2<f32>(f32(x), f32(y)) * e, 0.0).rgb; } }
+  return vec4<f32>(c * 0.25, 0.0);
+}`;
 const WGSL_AO = WGSL_COMMON + `
 const K = array<vec3<f32>, 12>(${KERNEL.map(k => `vec3<f32>(${f3(k)})`).join(', ')});
 @fragment fn fs(i: VO) -> @location(0) vec4<f32> {
@@ -78,7 +94,7 @@ const K = array<vec3<f32>, 12>(${KERNEL.map(k => `vec3<f32>(${f3(k)})`).join(', 
   let ao = 1.0 - occ / 12.0;
   return vec4<f32>(mix(ao, 1.0, smoothstep(350.0, 1200.0, d0)), 0.0, 0.0, 1.0);
 }`;
-const WGSL_COMPOSITE = WGSL_COMMON + `
+const WGSL_COMPOSITE = WGSL_COMMON + WGSL_RAIN + `
 fn lum(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 @fragment fn fs(i: VO) -> @location(0) vec4<f32> {
   let uv = i.uv; let px = U.px.xy;
@@ -102,6 +118,7 @@ fn lum(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); 
   ao = ao / max(wsum, 1e-4);
   c = c * mix(1.0, ao, 0.8);
   c = c + U.glare.w * (1.0-c) * (0.070*spill + 0.075*nb);
+  if (U.wx.x > 0.001) { c = rainOver(c, uv, ray(uv), s0.a, U.cam.y, U.wx.y, U.wx.x); }
   // the sun: a glare round it where the sky is in sight
   if (U.sun.z > 0.0) {
     var vis = 0.0;
@@ -144,12 +161,16 @@ function uniforms(st, w, h, out) {
   out.set([sx, sy, on, (L.elevation ?? 90) <= -9 ? 1 : 0], 32);   // w: the light is the moon's (shading.js lightAt)
   out.set([1 / w, 1 / h, w, h], 36);
   out.set([...haloOf(L), L.street], 40);
+  out.set([L.rain ?? 0, (st.now * .001) % 1800, 0, 0], 44);
   return out;
 }
 const norm3 = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
 const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
 export const POST_ON = !/[?&]post=0\b/.test(globalThis.location?.search || '');
+
+const texel = (u, v, w, h) => [Math.max(0, Math.min(w - 1, Math.floor(u * w))), Math.max(0, Math.min(h - 1, Math.floor(v * h)))];
+const half = x => { const e = (x >> 10) & 31, m = x & 1023; return e === 31 ? Infinity : e ? 2 ** (e - 15) * (1 + m / 1024) : m * 2 ** -24; };
 
 export function makePostWGPU(device, fmt) {
   const sceneFmt = 'rgba16float';
@@ -158,36 +179,55 @@ export function makePostWGPU(device, fmt) {
     { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
     { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
     { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
   ] });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
   const pipe = (code, format) => {
     const m = device.createShaderModule({ code });
     return device.createRenderPipeline({ layout, vertex: { module: m, entryPoint: 'vs' }, fragment: { module: m, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-list' } });
   };
-  const pAO = pipe(WGSL_AO, 'rgba8unorm'), pComp = pipe(WGSL_COMPOSITE, fmt);
-  const ubuf = device.createBuffer({ size: 176, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const udata = new Float32Array(44);
-  const smp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
-  let sceneTex, aoTex, bgAO, bgComp, W = 0, H = 0;
+  const pAO = pipe(WGSL_AO, 'rgba8unorm'), pComp = pipe(WGSL_COMPOSITE, fmt), pPic = pipe(WGSL_PIC, sceneFmt), pBlur = pipe(WGSL_BLUR, sceneFmt);
+  const ubuf = device.createBuffer({ size: 192, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const udata = new Float32Array(48);
+  const smp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+  let sceneTex, aoTex, picTex, bgAO, bgComp, levels = [], W = 0, H = 0;
+  const dark = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
+  const group = (scene, ao, pic) => device.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: { buffer: ubuf } }, { binding: 1, resource: scene }, { binding: 2, resource: ao }, { binding: 3, resource: smp }, { binding: 4, resource: pic }] });
+  const draw = (enc, view, pipe, bg) => {
+    const p = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', clearValue: { r: 1, g: 1, b: 1, a: 1 }, storeOp: 'store' }] });
+    p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+  };
   return {
     sceneFmt,
     resize(w, h) {
-      if (w === W && h === H && sceneTex) return;
-      W = w; H = h; sceneTex?.destroy(); aoTex?.destroy();
-      sceneTex = device.createTexture({ size: [w, h], format: sceneFmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
-      aoTex = device.createTexture({ size: [Math.max(1, w >> 1), Math.max(1, h >> 1)], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
-      const dummy = aoTex.createView();
-      bgAO = device.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: { buffer: ubuf } }, { binding: 1, resource: sceneTex.createView() }, { binding: 2, resource: device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }).createView() }, { binding: 3, resource: smp }] });
-      bgComp = device.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: { buffer: ubuf } }, { binding: 1, resource: sceneTex.createView() }, { binding: 2, resource: dummy }, { binding: 3, resource: smp }] });
+      if (w === W && h === H && sceneTex) return false;
+      W = w; H = h; for (const t of [sceneTex, aoTex, picTex]) t?.destroy();
+      const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, half = [Math.max(16, w >> 1), Math.max(16, h >> 1)];
+      sceneTex = device.createTexture({ size: [w, h], format: sceneFmt, usage });
+      aoTex = device.createTexture({ size: half, format: 'rgba8unorm', usage });
+      picTex = device.createTexture({ size: half, format: sceneFmt, mipLevelCount: PIC_LEVELS, usage: usage | GPUTextureUsage.COPY_SRC });
+      const scene = sceneTex.createView(), level = i => picTex.createView({ baseMipLevel: i, mipLevelCount: 1 });
+      bgAO = group(scene, dark, dark); bgComp = group(scene, aoTex.createView(), picTex.createView());
+      levels = Array.from({ length: PIC_LEVELS }, (_, i) => ({ view: level(i), bg: group(i ? level(i - 1) : scene, dark, dark) }));
+      return true;
     },
     get target() { return sceneTex.createView(); },
-    run(enc, st, swap) {
-      device.queue.writeBuffer(ubuf, 0, uniforms(st, W, H, udata));
-      let p = enc.beginRenderPass({ colorAttachments: [{ view: aoTex.createView(), loadOp: 'clear', clearValue: { r: 1, g: 1, b: 1, a: 1 }, storeOp: 'store' }] });
-      p.setPipeline(pAO); p.setBindGroup(0, bgAO); p.draw(3); p.end();
-      p = enc.beginRenderPass({ colorAttachments: [{ view: swap, loadOp: 'clear', clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: 'store' }] });
-      p.setPipeline(pComp); p.setBindGroup(0, bgComp); p.draw(3); p.end();
+    get picture() { return picTex.createView(); },
+    /** How far from the eye is what the last frame drew at (u, v), from the top left? A promise; the sky is SKY_DIST. */
+    async distanceAt(u, v) {
+      if (!picTex) return null;
+      const buf = device.createBuffer({ size: 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }), enc = device.createCommandEncoder();
+      enc.copyTextureToBuffer({ texture: picTex, origin: texel(u, v, picTex.width, picTex.height) }, { buffer: buf, bytesPerRow: 256 }, [1, 1]);
+      device.queue.submit([enc.finish()]);
+      try { await buf.mapAsync(GPUMapMode.READ); return half(new Uint16Array(buf.getMappedRange())[3]); } catch { return null; } finally { buf.destroy(); }
     },
+    run(enc, st, swap) {
+      levels.forEach((l, i) => draw(enc, l.view, i ? pBlur : pPic, l.bg));
+      draw(enc, aoTex.createView(), pAO, bgAO);
+      this.finish(enc, st, swap);
+    },
+    /** the last pass alone */
+    finish(enc, st, swap) { device.queue.writeBuffer(ubuf, 0, uniforms(st, W, H, udata)); draw(enc, swap, pComp, bgComp); },
   };
 }
 
@@ -199,8 +239,8 @@ void main() { vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.
 // GL textures run bottom-up: uv.y here is 1 - the WGSL uv.y; ray() and the projection below account for it
 const GL_COMMON = `#version 300 es
 precision highp float;
-uniform mat4 uVP; uniform vec4 uCamP, uF, uR, uU, uSunP, uPx, uGlare;
-uniform highp sampler2D uScene; uniform highp sampler2D uAO;
+uniform mat4 uVP; uniform vec4 uCamP, uF, uR, uU, uSunP, uPx, uGlare, uWx;
+uniform highp sampler2D uScene; uniform highp sampler2D uAO; uniform highp sampler2D uPic;
 in vec2 vUv; out vec4 oC;
 float dist(vec2 uv) { return texture(uScene, uv).a; }
 vec3 ray(vec2 uv) { return normalize(uF.xyz + uR.xyz * (uv.x * 2.0 - 1.0) + uU.xyz * (uv.y * 2.0 - 1.0)); }
@@ -235,7 +275,9 @@ void main() {
   }
   oC = vec4(mix(1.0 - occ / 12.0, 1.0, smoothstep(350.0, 1200.0, d0)), 0.0, 0.0, 1.0);
 }`;
-const GL_COMPOSITE = GL_COMMON + `
+const GL_PIC = GL_COMMON + `
+void main() { oC = vec4(min(texture(uScene, vUv).rgb, vec3(1.0)), texelFetch(uScene, ivec2(vUv * vec2(textureSize(uScene, 0))), 0).a); }`;
+const GL_COMPOSITE = GL_COMMON + GLSL_RAIN + `
 float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 void main() {
   vec2 uv = vUv, px = uPx.xy;
@@ -255,6 +297,7 @@ void main() {
   ao /= max(wsum, 1e-4);
   c *= mix(1.0, ao, 0.8);
   c += uGlare.w * (1.0-c) * (0.070*spill + 0.075*nb);
+  if (uWx.x > 0.001) c = rainOver(c, uv, ray(uv), s0.a, uCamP.y, uWx.y, uWx.x);
   vec2 sun = vec2(uSunP.x, 1.0 - uSunP.y);
   if (uSunP.z > 0.0) {
     float vis = 0.0;
@@ -277,16 +320,16 @@ void main() {
 // returns null when the context cannot render to half floats; the backend then draws straight to the canvas
 export function makePostGL(gl, prog) {
   if (!gl.getExtension('EXT_color_buffer_float')) return null;
-  const PAO = prog(GL_VS, GL_AO), PCOMP = prog(GL_VS, GL_COMPOSITE);
+  const PAO = prog(GL_VS, GL_AO), PCOMP = prog(GL_VS, GL_COMPOSITE), PPIC = prog(GL_VS, GL_PIC);
   const vao = gl.createVertexArray();
   const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
-  let W = 0, H = 0, msFbo, msColor, msDepth, rsFbo, rsTex, aoFbo, aoTex;
-  const udata = new Float32Array(44);
-  const tex = (w, h, ifmt, fmt, type) => {
+  let W = 0, H = 0, msFbo, msColor, msDepth, rsFbo, rsTex, aoFbo, aoTex, picFbo, picTex;
+  const udata = new Float32Array(48);
+  const tex = (w, h, ifmt, levels = 1) => {
     // on a unit of its own: the backend keeps its own textures bound on units 0-5
     gl.activeTexture(gl.TEXTURE10); const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, ifmt, w, h);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texStorage2D(gl.TEXTURE_2D, levels, ifmt, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levels > 1 ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     return t;
   };
@@ -294,17 +337,17 @@ export function makePostGL(gl, prog) {
     gl.useProgram(P.p);
     gl.uniformMatrix4fv(P.u.uVP, false, udata.subarray(0, 16));
     const v4 = (n, o) => { if (P.u[n]) gl.uniform4fv(P.u[n], udata.subarray(o, o + 4)); };
-    v4('uCamP', 16); v4('uF', 20); v4('uR', 24); v4('uU', 28); v4('uSunP', 32); v4('uPx', 36); v4('uGlare', 40);
-    if (P.u.uScene) gl.uniform1i(P.u.uScene, 8); if (P.u.uAO) gl.uniform1i(P.u.uAO, 9);
+    v4('uCamP', 16); v4('uF', 20); v4('uR', 24); v4('uU', 28); v4('uSunP', 32); v4('uPx', 36); v4('uGlare', 40); v4('uWx', 44);
+    if (P.u.uScene) gl.uniform1i(P.u.uScene, 8); if (P.u.uAO) gl.uniform1i(P.u.uAO, 9); if (P.u.uPic) gl.uniform1i(P.u.uPic, 11);
   };
   return {
     resize(w, h) {
-      if (w === W && h === H && msFbo) return;
+      if (w === W && h === H && msFbo) return false;
       W = w; H = h;
       const unit = gl.getParameter(gl.ACTIVE_TEXTURE);
       for (const x of [msColor, msDepth]) if (x) gl.deleteRenderbuffer(x);
-      for (const x of [rsTex, aoTex]) if (x) gl.deleteTexture(x);
-      for (const x of [msFbo, rsFbo, aoFbo]) if (x) gl.deleteFramebuffer(x);
+      for (const x of [rsTex, aoTex, picTex]) if (x) gl.deleteTexture(x);
+      for (const x of [msFbo, rsFbo, aoFbo, picFbo]) if (x) gl.deleteFramebuffer(x);
       msColor = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, msColor); gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.RGBA16F, w, h);
       msDepth = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, msDepth); gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, w, h);
       msFbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, msFbo);
@@ -312,25 +355,43 @@ export function makePostGL(gl, prog) {
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, msDepth);
       rsTex = tex(w, h, gl.RGBA16F); rsFbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, rsFbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, rsTex, 0);
       aoTex = tex(Math.max(1, w >> 1), Math.max(1, h >> 1), gl.RGBA8); aoFbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, aoFbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, aoTex, 0);
-      gl.bindTexture(gl.TEXTURE_2D, null); gl.activeTexture(unit);
+      picTex = tex(Math.max(16, w >> 1), Math.max(16, h >> 1), gl.RGBA16F, PIC_LEVELS); picFbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, picFbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, picTex, 0);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE11); gl.bindTexture(gl.TEXTURE_2D, picTex); gl.activeTexture(unit);   // stays there: the world shaders read it too
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return true;
     },
     // draw the scene into the multisampled half-float target
     begin() { gl.bindFramebuffer(gl.FRAMEBUFFER, msFbo); },
     run(st) {
-      uniforms(st, W, H, udata);
-      const unit = gl.getParameter(gl.ACTIVE_TEXTURE);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, msFbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, rsFbo);
       gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-      gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
+      this.finish(st, true);
+    },
+    async distanceAt(u, v) {
+      if (!picFbo) return null;
+      const px = new Float32Array(4), [x, y] = texel(u, 1 - v, Math.max(16, W >> 1), Math.max(16, H >> 1));
+      gl.bindFramebuffer(gl.FRAMEBUFFER, picFbo); gl.readPixels(x, y, 1, 1, gl.RGBA, gl.FLOAT, px); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return px[3];
+    },
+    /** the last pass alone; after a new scene the two before it as well */
+    finish(st, fresh = false) {
+      uniforms(st, W, H, udata);
+      const unit = gl.getParameter(gl.ACTIVE_TEXTURE);
+      gl.disable(gl.DEPTH_TEST); gl.depthMask(false); gl.bindVertexArray(vao);
       gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, rsTex);
       gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D, null);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, aoFbo); gl.viewport(0, 0, Math.max(1, W >> 1), Math.max(1, H >> 1));
-      setU(PAO); gl.bindVertexArray(vao); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      if (fresh) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, picFbo); gl.viewport(0, 0, Math.max(16, W >> 1), Math.max(16, H >> 1));
+        setU(PPIC); gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.activeTexture(gl.TEXTURE11); gl.generateMipmap(gl.TEXTURE_2D); gl.activeTexture(gl.TEXTURE9);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, aoFbo); gl.viewport(0, 0, Math.max(1, W >> 1), Math.max(1, H >> 1));
+        setU(PAO); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
-      gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D, aoTex);
+      gl.bindTexture(gl.TEXTURE_2D, aoTex);
       setU(PCOMP); gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.bindVertexArray(null); gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.bindVertexArray(null); gl.bindTexture(gl.TEXTURE_2D, null);
       gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, null); gl.activeTexture(unit);
       gl.depthMask(true); gl.enable(gl.DEPTH_TEST);
     },

@@ -2,7 +2,7 @@ import { loadIslands } from './islands.js';
 // LQM viewer shell: immutable world state + command executor + GPU backends.
 import { v3, perspective, lookAt, matMul } from './math.js';
 import { loadOverview, loadPackInfo, loadAtlas, makeBlockReader, parseParts, fetchRaw, PACK, TILE } from './pack.js';
-import { inFrustum, overviewOnly, FOV, INIT, makeInitialState, reduce, advance, camPos, camDist, screenGround } from './state.js';
+import { inFrustum, overviewOnly, FOV, INIT, makeInitialState, reduce, advance, camPos, camDist, screenGround, screenPoint } from './state.js';
 import { coverage } from './coverage.js';
 import { buildSkyline, skylineVisible } from './skyline.js';
 import { pickBackend } from './backend.js';
@@ -10,6 +10,7 @@ import { openLandmarks, landmarkStreamer } from './landmarks.js';
 import { loadLeafAtlas, loadTreeAtlas } from './treeatlas.js';
 import { MAP_URLS } from './mapfiles.js';
 import { mountWeather } from './weather.js';
+import { riverIndex } from './water.js';
 import { mountClock } from './timeofday.js';
 
 const $ = id => document.getElementById(id);
@@ -54,11 +55,11 @@ function sweep(s) {
   const area = coverage(packInfo.leaves);
   const R = await pickBackend(stage, atlas, area, treeAtlas, leafAtlas?.data);
   const clock = mountClock(stage, () => invalidate());   // time of day and its time-lapse
-  const weather = mountWeather(stage, clock.bar, () => invalidate());   // its place is at the end of the clock's bar
+  const weather = mountWeather(clock.bar, () => invalidate());   // its place is at the end of the clock's bar
   const canvas = R.canvas;
   // Always-resident coarse basemap (make_basemap.py), loaded off the critical path: state and detail tiles start
   // while it downloads/parses, then it is attached and the view redraws.
-  let basemap = null, basemapUbo = null, skyline = [];
+  let basemap = null, basemapUbo = null, skyline = [], riverInView = () => false, drawn = null;
   const basemapTask = basemapReady.then(async res => {
     if (!res?.ok) return null;
     const gz = new Uint8Array(await res.arrayBuffer());
@@ -73,6 +74,7 @@ function sweep(s) {
     const indices = raw.subarray(off, off + ni * 4); off += ni * 4;
     const waterVertices = raw.subarray(off, off + wvn * 12); off += wvn * 12;
     const waterIndices = raw.subarray(off, off + win * 4);
+    riverInView = riverIndex(waterVertices, waterIndices);
     const map = R.buildBasemap({ vertexCount: nv, indexCount: ni, vertices, indices, waterVertexCount: wvn, waterIndexCount: win, waterVertices, waterIndices });
     off += win * 4;
     const sky = buildSkyline(raw.subarray(off), R, area);
@@ -276,7 +278,7 @@ function sweep(s) {
       }
     }
     const landmarks = s.landmarks.map(l => ({ e: l.e, res: resources.get(l.resId), ubo: resources.get(l.uboId) }));
-    return R.render({ eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo, light: weather(clock.light, camDist(s.camera), s.camera.offset[1] / camDist(s.camera)) });
+    return R.render(drawn = { eye, target: s.camera.target, vp, now, tiles, landmarks, basemap, basemapUbo, light: weather.light(clock.light) });
   }
 
   // ---------------- input ----------------
@@ -291,6 +293,61 @@ function sweep(s) {
     const r = canvas.getBoundingClientRect(), w = canvas.clientWidth || s.viewport.w, h = canvas.clientHeight || s.viewport.h;
     const nx = ((clientX - r.left) / w) * 2 - 1, ny = 1 - ((clientY - r.top) / h) * 2;
     return screenGround(s, nx, ny, planeY);
+  }
+
+  const ndc = (clientX, clientY) => {
+    const r = canvas.getBoundingClientRect();
+    return [((clientX - r.left) / r.width) * 2 - 1, 1 - ((clientY - r.top) / r.height) * 2];
+  };
+  /** The point of whatever surface the last frame shows at a place on the screen; null for the sky and the far haze. */
+  async function surfaceAt(nx, ny) {
+    if (!drawn) return null;
+    const seen = { camera: { target: drawn.target, offset: drawn.eye.map((x, i) => x - drawn.target[i]) }, viewport: state().viewport };
+    const d = await R.distanceAt((nx + 1) / 2, (1 - ny) / 2);
+    return d > 0 && d < 20000 ? screenPoint(seen, nx, ny, d) : null;
+  }
+  /** Turning and the buttons work about what is in the middle of the screen. */
+  async function seatCentre() {
+    const P = await surfaceAt(0, 0);
+    if (P) dispatch({ type: 'camera.seat', P });
+  }
+  // A pan holds on to the surface itself once its place is known, unless it is (almost) level with the eye or above.
+  async function holdSurface(p) {
+    const P = await surfaceAt(...ndc(p.x, p.y)), eye = camPos(state().camera);
+    if (P && eye[1] - P[1] > 0.05 * Math.hypot(P[0] - eye[0], P[2] - eye[2])) p.anchor = P;
+  }
+
+  // The wheel: what lies under the pointer stays there and comes closer by an equal share for an equal turn. The turn
+  // is spread over a few frames.
+  const wheel = { P: null, left: 0, x: 0, y: 0, at: -1e9, asking: false };
+  const stopWheel = () => { wheel.left = 0; wheel.at = -1e9; };
+  function turnWheel(e) {
+    dispatch({ type: 'camera.stop' });
+    const px = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+    const turn = Math.max(-0.35, Math.min(0.35, px * (e.ctrlKey ? 0.01 : 0.0017)));   // ctrl: two fingers on a trackpad
+    if (wheel.left * turn < 0) wheel.left = 0;
+    wheel.left += turn;
+    const now = performance.now();
+    if (now - wheel.at > 350 || Math.hypot(e.clientX - wheel.x, e.clientY - wheel.y) > 8) {
+      const [nx, ny] = ndc(e.clientX, e.clientY);
+      wheel.x = e.clientX; wheel.y = e.clientY; wheel.asking = true;
+      surfaceAt(nx, ny).catch(() => null).then(P => {
+        wheel.asking = false;
+        if (P) dispatch({ type: 'camera.seat', P });
+        wheel.P = P ?? screenPoint(state(), nx, ny);
+        invalidate();
+      });
+    }
+    wheel.at = now;
+    invalidate();
+  }
+  function rollWheel(dt) {
+    if (state().camera.fly) stopWheel();   // sent elsewhere meanwhile
+    if (!wheel.left || wheel.asking) return;
+    const step = Math.abs(wheel.left) < 0.002 ? wheel.left : wheel.left * (1 - Math.exp(-dt / 0.06));
+    wheel.left -= step;
+    dispatch({ type: 'camera.zoomAt', f: Math.exp(step), P: wheel.P });
+    if (wheel.left) invalidate();
   }
 
   // Touch: one finger pans; two fingers pinch-zoom and twist-rotate around the pinch point, drag together
@@ -310,6 +367,7 @@ function sweep(s) {
       px0: a.x, py0: a.y, px1: b.x, py1: b.y, mx0: (a.x + b.x) / 2, my0: (a.y + b.y) / 2,
       sumX0: 0, sumY0: 0, sumX1: 0, sumY1: 0, logScale: 0, rot: 0,
     };
+    surfaceAt(...ndc(two.mx0, two.my0)).then(P => { if (P && touches.size === 2) dispatch({ type: 'camera.seat', P }); });
   }
 
   // Applied once per animation frame from the last processed positions of BOTH fingers, so events that arrive
@@ -354,7 +412,7 @@ function sweep(s) {
         } else {
           // Full pinch ratio: clamping it per frame would silently lose zoom whenever a frame hitch batches finger movement.
           dispatch({ type: 'camera.gesture', f: fTot, dTheta: clamp(two.rot, -0.8, 0.8),
-            dx: cumMx, dy: cumMy, P: groundAt(state(), mx1, my1) });
+            dx: cumMx, dy: cumMy, P: screenPoint(state(), ...ndc(mx1, my1)) });
         }
         return;
       }
@@ -371,7 +429,7 @@ function sweep(s) {
         return;
       }
       const dTheta = clamp(dAng, -0.8, 0.8);
-      dispatch({ type: 'camera.gesture', f: fRaw, dTheta, dx: dMx, dy: dMy, P: groundAt(state(), mx1, my1) });
+      dispatch({ type: 'camera.gesture', f: fRaw, dTheta, dx: dMx, dy: dMy, P: screenPoint(state(), ...ndc(mx1, my1)) });
     } else {
       const cumMy = (two.sumY0 + two.sumY1) / 2;
       const want = clamp(two.phi0 - cumMy * TILT_PER_PX, TILT_MIN, TILT_MAX), dPhi = want - two.lastPhi;
@@ -386,11 +444,11 @@ function sweep(s) {
     e.preventDefault();
     try { canvas.setPointerCapture(e.pointerId); } catch {}
     pendingDrag = null;
-    dispatch({ type: 'camera.stop' });
+    dispatch({ type: 'camera.stop' }); stopWheel();
     const t = { id: e.pointerId, x: e.clientX, y: e.clientY };
     touches.set(e.pointerId, t);
     two = null;
-    if (touches.size === 1) t.anchor = groundAt(state(), e.clientX, e.clientY);   // grabbed ground point
+    if (touches.size === 1) { t.anchor = groundAt(state(), e.clientX, e.clientY); holdSurface(t); }   // grabbed ground point
     else if (touches.size === 2) startTwo();
   }
 
@@ -423,13 +481,20 @@ function sweep(s) {
     } else if (touches.size === 2) startTwo();   // dropped from three fingers to two
   }
 
+  async function zoomBy(f) {
+    stopWheel();
+    if (!state().camera.fly) await seatCentre();
+    dispatch({ type: 'camera.zoomBy', f, now: performance.now() });
+  }
   canvas.addEventListener('contextmenu', e => e.preventDefault());
   canvas.addEventListener('pointerdown', e => {
     if (e.pointerType === 'touch') { touchDown(e); return; }
     pendingDrag = null;
-    dispatch({ type: 'camera.stop' });
+    dispatch({ type: 'camera.stop' }); stopWheel();
     const anchor = e.button === 0 ? groundAt(state(), e.clientX, e.clientY) : null;
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button, anchor });
+    const p = { x: e.clientX, y: e.clientY, button: e.button, anchor };
+    pointers.set(e.pointerId, p);
+    if (e.button === 0) holdSurface(p); else seatCentre();
     canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener('pointermove', e => {
@@ -451,7 +516,7 @@ function sweep(s) {
       }
       if (before) {
         const [a,b] = pointers.values();
-        const P = groundAt(state(), (a.x+b.x)/2, (a.y+b.y)/2);
+        const P = screenPoint(state(), ...ndc((a.x+b.x)/2, (a.y+b.y)/2));
         dispatch({ type: 'camera.zoomAt', P, f: before / separation() });
       }
       if (pointers.size <= 2) {
@@ -467,12 +532,12 @@ function sweep(s) {
   canvas.addEventListener('pointercancel', e => { if (e.pointerType === 'touch') touchEnd(e); else pointers.delete(e.pointerId); });
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
-    const s = state(), P = groundAt(s, e.clientX, e.clientY);
-    dispatch({ type: 'camera.zoomAt', f: Math.exp(e.deltaY * 0.0012), P });
+    turnWheel(e);
     for (const p of pointers.values()) if (p.button === 0) p.anchor = groundAt(state(), p.x, p.y);
   }, { passive: false });
-  canvas.addEventListener('dblclick', e => {
-    const s = state(), P = groundAt(s, e.clientX, e.clientY);
+  canvas.addEventListener('dblclick', async e => {
+    const P = await surfaceAt(...ndc(e.clientX, e.clientY));
+    if (P) dispatch({ type: 'camera.seat', P });
     if (P) dispatch({ type: 'camera.dblzoom', P, now: performance.now() });
   });
   window.addEventListener('keydown', e => {
@@ -480,8 +545,8 @@ function sweep(s) {
     keys.add(e.code);
     invalidate();
     if (e.code === 'Home') { dispatch({ type: 'camera.home', now: performance.now() }); e.preventDefault(); }
-    if (e.code === 'Equal' || e.code === 'NumpadAdd') dispatch({ type: 'camera.zoomBy', f: 0.7, now: performance.now() });
-    if (e.code === 'Minus' || e.code === 'NumpadSubtract') dispatch({ type: 'camera.zoomBy', f: 1.4, now: performance.now() });
+    if (e.code === 'Equal' || e.code === 'NumpadAdd') zoomBy(0.7);
+    if (e.code === 'Minus' || e.code === 'NumpadSubtract') zoomBy(1.4);
     if (e.code === 'KeyC') dispatch({ type: 'camera.north', now: performance.now() });
   });
   window.addEventListener('keyup', e => keys.delete(e.code));
@@ -493,10 +558,10 @@ function sweep(s) {
     dispatch({ type: 'viewport', w: canvas.clientWidth || 1280, h: canvas.clientHeight || 720 });
   }
   new ResizeObserver(updateViewport).observe(stage);
-  $('c-in').onclick = () => dispatch({ type: 'camera.zoomBy', f: 0.7, now: performance.now() });
-  $('c-out').onclick = () => dispatch({ type: 'camera.zoomBy', f: 1.4, now: performance.now() });
+  $('c-in').onclick = () => zoomBy(0.7);
+  $('c-out').onclick = () => zoomBy(1.4);
   $('c-home').onclick = () => dispatch({ type: 'camera.home', now: performance.now() });
-  $('c-tilt').onclick = () => dispatch({ type: 'camera.tiltToggle', now: performance.now() });
+  $('c-tilt').onclick = async () => { await seatCentre(); dispatch({ type: 'camera.tiltToggle', now: performance.now() }); };
   $('compass').onclick = () => dispatch({ type: 'camera.north', now: performance.now() });
 
   // Native Fullscreen API first; browsers without element fullscreen (notably iPhone Safari) get an in-page
@@ -577,6 +642,7 @@ function sweep(s) {
     flushTwo();
     const dt = Math.min(0.05, (now - lastFrame) / 1000);
     lastFrame = now;
+    rollWheel(dt);
     const s0 = state();
     const s1 = advance(s0, now, dt, { keys, drag: pendingDrag });
     pendingDrag = null;
@@ -599,6 +665,26 @@ function sweep(s) {
     if (firstFrame) { firstFrame = false; msgEl.textContent = ''; }
     updateUi();
     if (clock.playing) invalidate();
+    keepFlowing(now, s1 !== s0);
+  }
+  // Nothing is drawn while nothing moves, but for two things, at about 30 frames a second and not for those who ask for
+  // less motion: the river flows while it is near and in sight, and rain falls (only the finishing pass is drawn again).
+  // A view that stops gets two more frames, for the reflections, which come from the frame before, to catch up.
+  const stillness = matchMedia('(prefers-reduced-motion: reduce)');
+  let echoes = 0, flowTimer = 0;
+  function keepFlowing(now, moved) {
+    if (moved) echoes = 2;
+    if (queued) return;
+    if (echoes > 0) { echoes--; invalidate(); return; }
+    clearTimeout(flowTimer);
+    if (stillness.matches) return;
+    if (riverInView(camPos(state().camera), state().camera.target)) flowTimer = setTimeout(invalidate, 26);
+    else if (weather.raining) flowTimer = setTimeout(() => requestAnimationFrame(rainOn), 26);
+  }
+  function rainOn(now) {
+    if (queued || document.hidden) return;
+    R.rainOn({ ...drawn, now });
+    keepFlowing(now, false);
   }
   const islands = [];
   loadIslands(R).then(batches => { islands.push(...batches); invalidate(); })

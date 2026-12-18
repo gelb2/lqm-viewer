@@ -1,6 +1,6 @@
 // The weather: clear to downpour, chosen at the end of the clock's bar (timeofday.js). It bends the clock's light
 // (weatherLight) and tells the shaders how hard it rains and how wet things are (shading.js RAINFALL, WETNESS); the
-// falling drops are drawn on a canvas of their own over the map. A change comes on over a few seconds, the ground
+// falling drops are rain.js, in the finishing pass. A change comes on over a few seconds, the ground
 // dries slower than the rain stops. ?weather=cloudy|drizzle|rain|heavy opens in it.
 import { level } from './shading.js';
 
@@ -37,6 +37,7 @@ const CSS = `
 }
 @media (prefers-reduced-motion: reduce) { #wx-menu { transition: none; } }
 `;
+const clamp01 = x => Math.min(1, Math.max(0, x));
 const scale = (v, k) => v.map(x => x * k);
 /** The clock's light under this much cloud (0..1), rain (0..1) and wetness (0..1). */
 export function weatherLight(light, cloud, rain, wet) {
@@ -62,9 +63,8 @@ export function weatherLight(light, cloud, rain, wet) {
   return l;
 }
 
-/** Puts the choice into `bar` and the rain over `stage`; `invalidate` asks for a frame. Returns (the clock's light, the
- * camera's distance, how steeply it looks down 0..1) => the light to draw with. */
-export function mountWeather(stage, bar, invalidate) {
+/** Puts the choice into `bar`; `invalidate` asks for a frame. light(the clock's light) is the light to draw with. */
+export function mountWeather(bar, invalidate) {
   const style = document.createElement('style'); style.textContent = CSS; document.head.appendChild(style);
   const asked = new URLSearchParams(location.search).get('weather');
   let mode = Object.hasOwn(modes, asked) ? asked : 'clear';
@@ -90,57 +90,17 @@ export function mountWeather(stage, bar, invalidate) {
   for (const b of items) b.onclick = () => { choose(b.dataset.id); open(false); };
   show(); open(false);
 
-  const layer = document.createElement('canvas');
-  layer.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1;display:none';
-  stage.append(layer);
-  const ctx=layer.getContext('2d');
-  const reduced=matchMedia('(prefers-reduced-motion: reduce)');
-  let [,cloud,rain]=modes[mode], wet=Math.sqrt(rain), zoom=1, fall=1, bright=1;
-  let start=0, from, frame=0, painted=-100;
-  const drops=Array.from({length:1600},()=>[Math.random(),Math.random(),Math.random()]);
-  function draw(now) {
-    const w=stage.clientWidth,h=stage.clientHeight;
-    const ratio=Math.min(1,1100/Math.max(w,h,1));
-    if(layer.width!==Math.round(w*ratio)||layer.height!==Math.round(h*ratio)){
-      layer.width=Math.round(w*ratio);layer.height=Math.round(h*ratio);
-    }
-    ctx.setTransform(ratio,0,0,ratio,0,0);
-    ctx.clearRect(0,0,w,h);
-    const t=reduced.matches?0:now*.001;
-    const count=Math.min(drops.length,w*h*.00145*rain);
-    for(let k=0;k<3;k++){
-      ctx.beginPath();
-      for(let i=k;i<count;i+=3){
-        const [a,b,s]=drops[i], dist=t*(290+k*155+120*s);
-        const x=((a*(w+40)-dist*.18)%(w+40)+w+40)%(w+40)-20;
-        const y=(b*(h+60)+dist)%(h+60)-30;
-        const len=(5+6*k+7*s)*(.55+.65*rain)*zoom*fall;
-        ctx.moveTo(x,y);ctx.lineTo(x-len*.18,y+len);
-      }
-      ctx.lineWidth=.65+k*.27;
-      ctx.strokeStyle='rgba(205,228,245,'+((.10+.052*k)*zoom*bright)+')';
-      ctx.stroke();
-    }
-  }
-  function wake(){if(!frame&&!document.hidden)frame=requestAnimationFrame(tick)}
-  function tick(now){
-    frame=0;
-    if(from){
-      const a=Math.min(1,Math.max(0,(now-start)/2800)), f=a*a*(3-2*a);
-      const [,c,r]=modes[mode];
-      cloud=from[0]+(c-from[0])*f;
-      rain=from[1]+(r-from[1])*f;
-      const target=Math.sqrt(r), dry=target<from[2];
-      const u=dry?Math.min(1,Math.max(0,(now-start-1400)/13000)):f;
-      wet=from[2]+(target-from[2])*u;
-      if(a===1&&u===1){cloud=c;rain=r;wet=target;from=null}
-      invalidate();
-    }
-    if(rain>.001){
-      layer.style.display='block';
-      if(now-painted>=32||reduced.matches){draw(now);painted=now}
-    }else layer.style.display='none';
-    if(from || (rain>.001&&!reduced.matches))wake();
+  let [, cloud, rain] = modes[mode], wet = Math.sqrt(rain), start = 0, from = null, frame = 0;
+  function wake() { if (!frame && from && !document.hidden) frame = requestAnimationFrame(tick); }
+  function tick(now) {
+    frame = 0;
+    const ease = x => { const a = clamp01(x); return a * a * (3 - 2 * a); };
+    const [, c, r] = modes[mode], target = Math.sqrt(r), f = ease((now - start) / 2800);
+    cloud = from[0] + (c - from[0]) * f; rain = from[1] + (r - from[1]) * f;
+    const u = target < from[2] ? clamp01((now - start - 1400) / 13000) : f;   // it dries slowly
+    wet = from[2] + (target - from[2]) * u;
+    if (f === 1 && u === 1) { cloud = c; rain = r; wet = target; from = null; }
+    invalidate(); wake();
   }
   function choose(id) {
     if (id === mode) return;
@@ -149,15 +109,6 @@ export function mountWeather(stage, bar, invalidate) {
     const url = new URL(location.href); if (id === 'clear') url.searchParams.delete('weather'); else url.searchParams.set('weather', id);
     history.replaceState(history.state, '', url); wake();
   }
-  document.addEventListener('visibilitychange',wake);
-  reduced.addEventListener('change',wake);
-  window.addEventListener('resize',wake);
-  wake();
-  return (light, distance, down) => {
-    zoom = Math.max(.32, Math.min(1, 1400 / Math.max(1, distance)));
-    fall = Math.max(.25, Math.sqrt(Math.max(0, 1 - down * down)));   // seen from above the drops come at no length
-    const l = weatherLight(light, cloud, rain, wet);
-    bright = .5 + .5 * Math.min(1, level(l)[1] / .25);   // drops show the light there is
-    return l;
-  };
+  document.addEventListener('visibilitychange', wake);
+  return { light: light => weatherLight(light, cloud, rain, wet), get raining() { return rain > .001; } };
 }
