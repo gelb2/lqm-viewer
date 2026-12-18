@@ -115,7 +115,10 @@ vec3 lampOf(float kind, float bay, float fl, float sd) {
   if (kind > 3.5 && kind < 4.5) { u = hash21(vec2(floor(bay / 5.0) * 3.1 + sd, fl * 2.3)); }   // an office floor is lit by the room, not by the pane
   float on = switchOn(LAMPS, u / 0.34) * (0.40 + 0.55 * fract(id * 23.0));
   if (kind > 4.5 && kind < 5.5) { on = switchOn(SHOPS, u / 0.8) * (0.35 + 0.5 * fract(id * 23.0)); }
-  return mix(vec3(1.0, 0.70, 0.40), vec3(0.82, 0.90, 1.0), step(0.64, fract(id * 41.0))) * on;
+  // Korean rooms: mostly daylight-white tubes and panels, some neutral white, a few warm lamps
+  float tone = fract(id * 41.0);
+  vec3 hue = mix(vec3(0.80, 0.90, 1.0), vec3(1.0, 0.91, 0.76), step(0.58, tone));
+  return mix(hue, vec3(1.0, 0.72, 0.43), step(0.80, tone)) * on;
 }
 // One of the four cells a cell is made of
 vec2 cellIn(vec2 c, float level, float sd) {
