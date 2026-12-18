@@ -3,7 +3,7 @@
 // A quiet bar at the foot of the map: play / pause, the time (HH:MM) with the part of the day under it, a hairline
 // over the 24 hours (brighter between sunrise and sunset; scrub it to set the time) and the speed of the time-lapse
 // (game minutes per second); Space plays and pauses. ?t=HH:MM opens at that time, ?time=day|dusk|night at 13:00, 17:36, 22:30, and the
-// default is 8:06, the morning the city goes to work in. The light itself comes from shading.js (lightAt, sunAt).
+// default is 8:06, the morning the city goes to work in, with the time-lapse already playing on load. The light itself comes from shading.js (lightAt, sunAt).
 import { lightAt, sunAt, START, NOON } from './shading.js';
 
 const SPEEDS = [[1, '1분/초'], [10, '10분/초'], [60, '1시간/초'], [240, '4시간/초']];   // game minutes per second
@@ -76,7 +76,7 @@ const CSS = `
 
 /** Mounts the bar in `stage`; `invalidate` asks for a frame. Call tick(now) once a frame, read light for the render. */
 export function mountClock(stage, invalidate) {
-  let hour = startHour(globalThis.location?.search || ''), playing = false, speed = 1, last = null;
+  let hour = startHour(globalThis.location?.search || ''), playing = true, speed = 1, last = null;
   let cached = null, cachedHour = NaN, shownMin = -1;
 
   const style = document.createElement('style'); style.textContent = CSS; document.head.appendChild(style);
