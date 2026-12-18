@@ -63,7 +63,7 @@ let retained = 0;
 for (const {entry,parts,meshes} of tiles) {
   const keys = (bytes,count,out) => {
     const dv = new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
-    for (let i=0; i<count*16; i+=16) if (dv.getUint16(i+14,true)>>8 === 3) out.push(Buffer.from(bytes.subarray(i,i+16)).toString('base64'));
+    for (let i=0; i<count*16; i+=16) if ((dv.getUint16(i+14,true)>>8 & 3) === 3) out.push(Buffer.from(bytes.subarray(i,i+16)).toString('base64'));
     return out;
   };
   const far = [], near = [];

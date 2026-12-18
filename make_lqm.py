@@ -109,6 +109,7 @@ def quant_roof(v):
 # kind word: bits 0-1 kind (0 wall, 1 roof, 2 box), 2-4 window family, 5-6 ground floor,
 #            8-15 roof line in storeys when the wall runs on up into a parapet (0: no parapet)
 FAM_HOUSE, FAM_APT, FAM_OFFICE, FAM_CURTAIN, FAM_SHED, FAM_HANOK, FAM_BLANK = 0, 1, 2, 3, 4, 5, 6
+FAM_GEAR = 7   # what stands on a flat roof; its ground-floor bits say which paint: yellow, blue, steel, grey
 GF_SAME, GF_SHOP, GF_PILOTI, GF_HOUSE = 0, 1, 2, 3
 BAY_TARGET = {FAM_HOUSE: 3.3, FAM_APT: 2.9, FAM_OFFICE: 3.6, FAM_CURTAIN: 1.8, FAM_SHED: 4.5, FAM_HANOK: 2.4, FAM_BLANK: 3.4}
 # mean share of a wall that is glass for each family (the shader uses the same table when windows
@@ -280,6 +281,11 @@ def _turned(ring, positive):
 
 FAR_TOL = 1.2        # metres a far outline may leave the surveyed one
 FAR_YARD = 60.0      # smallest courtyard kept, square metres
+def gable(fam, height, span, longest):
+    """The end wall of a tall slab of flats: it has no windows."""
+    return fam == FAM_APT and height > 22.0 and 5.0 <= span <= 17.0 and longest >= 1.8 * span
+FAR_BLANK = 1 << 10   # in the word of a far box's wall: no windows, by day or night
+
 def far_outline(outer, holes, detailed):
     """Rings a building stands on from afar. A plain one: the tightest rectangle round it, in its own direction and
     drawn in to the surveyed area, four corners. `detailed` (the buildings seen across the city): where a rectangle
@@ -334,12 +340,12 @@ def building_boxes(items, terrain, wall_avg, roof_avg):
             last = 0
         word = 2 | ((info["seed"] & 63) << 2) | (last << 8)
         rings = far_outline(outer, info["holes"], last == 3)
-        if rings: out.append((x0, x1, z0, z1, baseY - 0.3, baseY + h, wrgb, rrgb, word, rings))
+        if rings: out.append((x0, x1, z0, z1, baseY - 0.3, baseY + h, wrgb, rrgb, word, rings, info["fam"]))
     return out
 
 def box_mesh(boxes, half, scale=0):
     bb = ColorBoxBuilder(half, scale)
-    for (_, _, _, _, base, top, wrgb, rrgb, word, rings) in boxes:
+    for (_, _, _, _, base, top, wrgb, rrgb, word, rings, fam) in boxes:
         # corners at the foot, at the wall head and on the roof, n each
         flat, roof = triangulate([r.tolist() for r in rings])
         P = np.asarray(flat, dtype=np.float64); n = len(P)
@@ -347,6 +353,12 @@ def box_mesh(boxes, half, scale=0):
         rgbs = np.array([wrgb] * (2 * n) + [rrgb] * n, dtype=np.float64)
         i = np.arange(n); j = i + 1; at = 0
         for r in rings: j[at + len(r) - 1] = at; at += len(r)
+        span = np.hypot(P[j, 0] - P[i, 0], P[j, 1] - P[i, 1])
+        blank = np.array([gable(fam, top - base, s, span.max()) for s in span], dtype=bool)
+        for k in np.nonzero(blank)[0]:
+            a, b = P[k], P[j[k]]
+            bb.add([a[0], b[0], b[0], a[0]], [base, base, top, top], [a[1], b[1], b[1], a[1]], [wrgb] * 4, [(0, 1, 2), (0, 2, 3)], word | FAR_BLANK)
+        i, j = i[~blank], j[~blank]
         tris = np.concatenate([np.stack([i, j, j + n], 1), np.stack([i, j + n, i + n], 1), roof.reshape(-1, 3) + 2 * n])
         bb.add(xs, ys, zs, rgbs, tris, word)
     return bb.finish()
@@ -596,6 +608,71 @@ def ao_roofs(H, x, z, y):
     o0 = np.clip(np.rint((1 - vis) * 63), 0, 63).astype(np.int64); o1 = np.clip(np.rint((1 - vis) * 31), 0, 31).astype(np.int64)
     return (o0 | (o1 << 6)).astype(np.uint16)
 
+def _inside(x, z, ring):
+    hit = False; n = len(ring)
+    for i in range(n):
+        ax, az = ring[i]; bx, bz = ring[i - 1]
+        if (az > z) != (bz > z) and x < (bx - ax) * (z - az) / (bz - az) + ax: hit = not hit
+    return hit
+
+def add_rooftop(fb, info, outer, holes, roof_y, ao):
+    """What stands on a flat roof in Seoul: the head of the stairs, a water tank, the outdoor units of the offices
+    below. Placed by the building's seed, each wholly inside the outline and clear of the others."""
+    fam = info["fam"]; seed = info["seed"]
+    if fam not in (FAM_HOUSE, FAM_APT, FAM_OFFICE, FAM_CURTAIN): return
+    area = abs(ring_area2(outer)) / 2.0
+    fr = _frame(outer)
+    if area < 60.0 or fr is None: return
+    tx, tz, nx, nz, t0, t1, n0, n1 = fr
+    rng = np.random.default_rng([int(seed), int(abs(outer[0][0]) * 10), int(abs(outer[0][1]) * 10)])
+    taken = []
+    def world(t, n): return t * tx + n * nx, t * tz + n * nz
+    def place(a, b, at=None):
+        for k in range(6):
+            t = at[0] if at and k == 0 else t0 + (t1 - t0) * rng.uniform(0.12, 0.88)
+            n = at[1] if at and k == 0 else n0 + (n1 - n0) * rng.uniform(0.15, 0.85)
+            h = a / 2 + 0.7; g = b / 2 + 0.7
+            if any(abs(t - q[0]) < h + q[2] and abs(n - q[1]) < g + q[3] for q in taken): continue
+            probe = [world(t + i * h, n + j * g) for i in (-1, 0, 1) for j in (-1, 0, 1)]
+            if all(_inside(x, z, outer) and not any(_inside(x, z, hole) for hole in holes) for x, z in probe):
+                taken.append((t, n, a / 2, b / 2)); return t, n
+        return None
+    def prism(ring, y0, y1, wall_mat, kw, cap_mat, cap_kw):
+        k = len(ring); xs = []; ys = []; zs = []; us = []; vs = []; tris = []; run = 0.0
+        for i in range(k):
+            a = ring[i]; b = ring[(i + 1) % k]; o = len(xs); e = math.hypot(b[0] - a[0], b[1] - a[1]) / 3.4
+            xs += [a[0], b[0], b[0], a[0]]; zs += [a[1], b[1], b[1], a[1]]; ys += [y0, y0, y1, y1]
+            us += [run, run + e, run + e, run]; vs += [0.0, 0.0, (y1 - y0) / 2.9, (y1 - y0) / 2.9]; run += e
+            tris += [(o, o + 1, o + 2), (o, o + 2, o + 3)]
+        fb.add(xs, ys, zs, quant_wall(us, WALL_U0), quant_wall(vs, WALL_V0), tris, wall_mat, seed, kw, ao)
+        cx = [p[0] for p in ring]; cz = [p[1] for p in ring]
+        cu, cv = (quant_roof(cx), quant_roof(cz)) if cap_kw & 3 else (quant_wall([0.5] * k, WALL_U0), quant_wall([0.5] * k, WALL_V0))
+        fb.add(cx, [y1] * k, cz, cu, cv, [(0, i, i + 1) for i in range(1, k - 1)], cap_mat, seed, cap_kw, ao)
+    def box(t, n, a, b, y0, y1, *rest):
+        prism([world(t + i * a / 2, n + j * b / 2) for i, j in ((-1, -1), (1, -1), (1, 1), (-1, 1))], y0, y1, *rest)
+    wall = (info["wall_layer"], kind_word(0, FAM_BLANK), info["roof_mid"], kind_word(1))
+    gear = lambda paint: (info["wall_layer"], kind_word(0, FAM_GEAR, paint), info["wall_layer"], kind_word(0, FAM_GEAR, paint))
+    long = t1 - t0
+    if fam == FAM_APT and area > 250.0:
+        cores = max(1, min(6, int(round(long / 24.0))))
+        for i in range(cores):
+            at = place(5.0, 5.5, (t0 + long * (i + 0.5) / cores, (n0 + n1) / 2))
+            if at: box(*at, 5.0, 5.5, roof_y, roof_y + 4.2, *wall)
+        return
+    if rng.random() < (0.8 if fam == FAM_HOUSE else 0.95):
+        big = area > 260.0; a, b, h = (5.2, 4.2, 3.4) if big else (3.2, 2.8, 2.6)
+        at = place(a, b, (t0 + long * rng.choice([0.22, 0.5, 0.78]), n0 + (n1 - n0) * rng.uniform(0.35, 0.65)))
+        if at: box(*at, a, b, roof_y, roof_y + h, *wall)
+    if fam == FAM_HOUSE and rng.random() < 0.45:
+        at = place(1.9, 1.9)
+        if at:
+            c = world(*at); paint = int(rng.choice([0, 0, 1, 1, 2]))
+            prism([(c[0] + 0.85 * math.cos(q * math.pi / 3), c[1] + 0.85 * math.sin(q * math.pi / 3)) for q in range(6)], roof_y, roof_y + 1.75, *gear(paint))
+    if fam in (FAM_OFFICE, FAM_CURTAIN):
+        for _ in range(min(5, 1 + int(area / 160.0))):
+            a = float(rng.uniform(1.6, 3.6)); at = place(a, 1.1)
+            if at: box(*at, a, 1.1, roof_y, roof_y + float(rng.uniform(1.1, 1.8)), *gear(int(rng.choice([2, 3]))))
+
 def building_mesh_near(items, terrain, tx=None, tz=None):
     fb = FacadeBuilder(480.0)
     geoms = [building_geometry(it, terrain) for it in items]
@@ -663,6 +740,7 @@ def building_mesh_near(items, terrain, tx=None, tz=None):
                 fb.add(ex, ey, ez, eu, ev, np.array(ix, dtype=np.int64), wall_mat, seed, kw, ea)
             vx = []; vy = []; vz = []; qu = []; qv = []; tris = []; kinds = []; va = []
         rings = [(outer, pw)] + [(h, None) for h in holes]
+        longest = max(math.hypot(outer[i][0] - outer[i - 1][0], outer[i][1] - outer[i - 1][1]) for i in range(len(outer)))
         for ri, (rg, rpw) in enumerate(rings):
             n = len(rg)
             for k in range(n):
@@ -672,6 +750,7 @@ def building_mesh_near(items, terrain, tx=None, tz=None):
                 if len(vx) + 12 > CHUNK_V - 16: flush()
                 stats["edges"] += 1
                 efam = fam if span >= 1.6 else FAM_BLANK
+                if gable(fam, roof_y - baseY, span, longest): efam = FAM_BLANK
                 nb = max(1, int(round(span / BAY_TARGET[efam])))
                 u1 = float(nb) if efam != FAM_BLANK else span / BAY_TARGET[FAM_BLANK]
                 split = bottom; flush_wall = False
@@ -694,6 +773,7 @@ def building_mesh_near(items, terrain, tx=None, tz=None):
                 cx = [p[0] for p in flat]; cz = [p[1] for p in flat]; cy = [roof_y] * len(flat)
                 ct = [(int(t[0]), int(t[1]), int(t[2])) for t in cap.reshape(-1, 3)]
                 fb.add(cx, cy, cz, quant_roof(cx), quant_roof(cz), np.array(ct, dtype=np.int64), roof_mat, seed, kind_word(1), roof_ao.get(gi, 0))
+            if flat_roof: add_rooftop(fb, info, outer, holes, roof_y, roof_ao.get(gi, 0))
     PARTY_STATS[0] += stats["edges"]; PARTY_STATS[1] += stats["party"]
     return fb.finish()
 PARTY_STATS = [0, 0]
@@ -2491,7 +2571,7 @@ def city_cover(parts, boxes):
     from PIL import ImageDraw
     roofs = Image.new("RGB", (n*4,n*4))
     pen = ImageDraw.Draw(roofs)
-    for x0,x1,z0,z1,base,top,wall,roof,word,rings in boxes:
+    for x0,x1,z0,z1,base,top,wall,roof,word,rings,_ in boxes:
         if word >> 8 == 3: continue
         r,g,b = [.8*a + .2*c for a,c in zip(roof,wall)]
         color = (255, min(255,round((.3*r+.5*g+.2*b)*510)), 255 if g-r>.025 else 0)

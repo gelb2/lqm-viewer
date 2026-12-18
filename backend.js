@@ -3,8 +3,9 @@ import { v3 } from './math.js';
 import { BLK, MARGIN, decodeTerrain, decodeInstances } from './pack.js';
 import { buildPropMeshes, instanceGroups, treeGroups, POINT_FAR, TREE_NEAR, TREE_FAR, TREE_FADE, TREE_TINTS, SIGN_COLS } from './props.js';
 import { WGSL_WATER, GLSL_WATER, WGSL_WET, GLSL_WET, waveMips } from './water.js';
+import { WGSL_FACADE, GLSL_FACADE, wordMips } from './facade.js';
 import { makePostWGPU, makePostGL, POST_ON, SKY_DIST } from './post.js';
-import { WGSL_HASH, WGSL_LIGHT, WGSL_FACADE, GLSL_LIGHT, GLSL_FACADE, lightAt, packLight, clearOf, dynWGSL, LIGHT_VEC4S, START } from './shading.js';
+import { WGSL_HASH, WGSL_LIGHT, GLSL_LIGHT, lightAt, packLight, clearOf, dynWGSL, LIGHT_VEC4S, START } from './shading.js';
 // after dark (scaled by the clock's STREET_ON / FLOOD_ON): the light a lamp head gives off, the light the street lamps
 // leave on the roads and the floodlights on the landmarks (radiance per albedo)
 // night lights, each switched on its own (shading.js switchOn, lampOn): a lamp head by its instance, the floodlights
@@ -258,7 +259,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   let kw = u32(i.fac.w * 65535.0 + 0.5);
   let kind = kw & 3u; let fam = (kw >> 2u) & 7u; let gf = (kw >> 5u) & 3u; let roofLine = f32(kw >> 8u);
   let wuv = i.fac.xy * 655.35 - vec2<f32>(16.0, 8.0);      // bays, storeys
-  let fw = fwidth(wuv);
+  let fw = fwidth(wuv); let gx = dpdx(wuv); let gy = dpdy(wuv); let relX = dpdx(i.rel); let relY = dpdy(i.rel);
   let tP = select(wuv / 3.0, wuv / vec2<f32>(5.0, 3.0), fam == 5u);
   let cWall = textureSampleGrad(tWalls, atlasSamp, tP, clamp(matId, 0, 12), dpdx(tP), dpdy(tP)).rgb;
   let ruv = i.fac.xy * 3276.75;                              // metres (+640)
@@ -274,12 +275,20 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
   if (mask < T.misc.w || mask >= T.origin.w) { discard; }
   OCC = wallOcc(i.occ, wuv.y, kind == 0u);
   let V = normalize(-i.rel);
+  // the wall's own frame: which way along it the bays count up, and how many metres a bay and a storey are
+  let right = normalize(vec3<f32>(n.z, 0.0, -n.x) + vec3<f32>(1e-5, 0.0, 0.0));
+  let ds = vec2<f32>(dot(relX, right), dot(relY, right)); let dy = vec2<f32>(relX.y, relY.y);
+  let perBay = dot(ds, ds) / (dot(ds, vec2<f32>(gx.x, gy.x)) + 1e-12); let perStorey = dot(dy, dy) / (dot(dy, vec2<f32>(gx.y, gy.y)) + 1e-12);
+  READ = select(-1.0, 1.0, perBay > 0.0);
   var rad: vec3<f32>;
   if (kind == 2u) { rad = shade(i.fac.xyz, n) + WIN_GLOW * 0.5 * (1.0 - abs(n.y)); }
   else if (kind == 1u) { rad = shade(cRoof, n); }
-  else { rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V); }
+  else { rad = facade(wuv, fw, gx, gy, cWall, f32(matId), f32(seedU), f32(fam), f32(gf), roofLine, n, right * READ, clamp(vec2<f32>(abs(perBay), abs(perStorey)), vec2<f32>(0.5), vec2<f32>(12.0)), V); }
   // World-anchored window clusters survive the switch from boxes to facades.
-  if ((kind == 2u || LAMPS > 0.001) && abs(n.y) < 0.6) {
+  // None on a wall without windows: the gable of a slab of flats, also when it is a box (make_lqm.py FAR_BLANK).
+  var panes = select(1.0, 0.0, (kw & 1024u) != 0u);
+  if (kind == 0u) { panes = windowAt(wuv, fw, f32(fam), f32(gf), f32(seedU), n); }
+  if (kind != 1u && panes > 0.001 && (kind == 2u || LAMPS > 0.001) && abs(n.y) < 0.6) {
     let uv = vec2<f32>(along, i.wpos.y) / vec2<f32>(4.0,3.3);
     let seed = hash21(floor(uv));
     let delta = abs(fract(uv) - vec2<f32>(0.5));
@@ -302,7 +311,7 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) wpos: vec3<f32>, 
       let off = fract(cluster) - vec2<f32>(0.5);
       let spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
       let windows = block * LAMPS + spot * switchOn(LAMPS, (1.0 - groupSeed) / 0.52) * mix(vec3<f32>(1.3,0.74,0.29), vec3<f32>(0.67,0.9,1.1),step(0.86,groupSeed));
-      rad = rad + far * mix(rooms, windows, unresolved);
+      rad = rad + panes * far * mix(rooms, windows, unresolved);
     }
   }
   if (WETNESS > 0.001) {
@@ -900,6 +909,7 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
     { binding: 14, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
     { binding: 15, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
     { binding: 16, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    { binding: 17, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
   ] });
   const tileBGL = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [globalBGL, tileBGL] });
@@ -913,8 +923,10 @@ async function makeWGPU(device, stage, atlas, area, treeAtlas, leafPixels) {
   const noPrev = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
   const mips = waveMips(), waves = device.createTexture({ size: [mips[0].size, mips[0].size], mipLevelCount: mips.length, format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   mips.forEach((m, i) => device.queue.writeTexture({ texture: waves, mipLevel: i }, m.data, { bytesPerRow: m.size * 4 }, [m.size, m.size]));
+  const signs = wordMips(), words = device.createTexture({ size: [signs[0].width, signs[0].height], mipLevelCount: signs.length, format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+  signs.forEach((c, i) => device.queue.copyExternalImageToTexture({ source: c }, { texture: words, mipLevel: i }, [c.width, c.height]));
   const globalGroup = prev => device.createBindGroup({ layout: globalBGL, entries: [
-    { binding: 13, resource: { buffer: prevBuf } }, { binding: 14, resource: prev }, { binding: 15, resource: waves.createView() },
+    { binding: 13, resource: { buffer: prevBuf } }, { binding: 14, resource: prev }, { binding: 15, resource: waves.createView() }, { binding: 17, resource: words.createView() },
     { binding: 16, resource: device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 8, addressModeU: 'repeat', addressModeV: 'repeat' }) },
     { binding: 0, resource: { buffer: gubo } }, { binding: 1, resource: wallsView }, { binding: 2, resource: roofsView }, { binding: 3, resource: atlasSamp },
     { binding: 7, resource: boundary.createView() },
@@ -1173,7 +1185,7 @@ void main() {
   uint kw = uint(floor(vFac.w * 65535.0 + 0.5));
   uint kind = kw & 3u, fam = (kw >> 2u) & 7u, gf = (kw >> 5u) & 3u; float roofLine = float(kw >> 8u);
   vec2 wuv = vFac.xy * 655.35 - vec2(16.0, 8.0);
-  vec2 fw = fwidth(wuv);
+  vec2 fw = fwidth(wuv), gx = dFdx(wuv), gy = dFdy(wuv); vec3 relX = dFdx(vRel), relY = dFdy(vRel);
   vec2 tP = fam == 5u ? wuv / vec2(5.0, 3.0) : wuv / 3.0;
   vec3 cWall = textureGrad(uWalls, vec3(tP, float(clamp(matId, 0, 12))), dFdx(tP), dFdy(tP)).rgb;
   vec2 ruv = vFac.xy * 3276.75;
@@ -1189,12 +1201,19 @@ void main() {
   if (mask < uAlpha || mask >= uOrigin.w) discard;
   OCC = wallOcc(vOcc, wuv.y, kind == 0u);
   vec3 V = normalize(-vRel);
+  // the wall's own frame: which way along it the bays count up, and how many metres a bay and a storey are
+  vec3 right = normalize(vec3(n.z, 0.0, -n.x) + vec3(1e-5, 0.0, 0.0));
+  vec2 ds = vec2(dot(relX, right), dot(relY, right)), dy = vec2(relX.y, relY.y);
+  float perBay = dot(ds, ds) / (dot(ds, vec2(gx.x, gy.x)) + 1e-12), perStorey = dot(dy, dy) / (dot(dy, vec2(gx.y, gy.y)) + 1e-12);
+  READ = perBay > 0.0 ? 1.0 : -1.0;
   vec3 rad;
   if (kind == 2u) rad = shade(vFac.xyz, n) + WIN_GLOW * 0.5 * (1.0 - abs(n.y));
   else if (kind == 1u) rad = shade(cRoof, n);
-  else rad = facade(wuv, fw, cWall, matId, seedU, fam, gf, roofLine, n, V);
+  else rad = facade(wuv, fw, gx, gy, cWall, float(matId), float(seedU), float(fam), float(gf), roofLine, n, right * READ, clamp(vec2(abs(perBay), abs(perStorey)), vec2(0.5), vec2(12.0)), V);
   // World-anchored window clusters survive the switch from boxes to facades.
-  if ((kind == 2u || LAMPS > 0.001) && abs(n.y) < 0.6) {
+  // None on a wall without windows: the gable of a slab of flats, also when it is a box (make_lqm.py FAR_BLANK).
+  float panes = kind == 0u ? windowAt(wuv, fw, float(fam), float(gf), float(seedU), n) : (kw & 1024u) != 0u ? 0.0 : 1.0;
+  if (kind != 1u && panes > 0.001 && (kind == 2u || LAMPS > 0.001) && abs(n.y) < 0.6) {
     vec2 uv = vec2(along, vW.y) / vec2(4.0,3.3);
     float seed = hash21(floor(uv));
     vec2 delta = abs(fract(uv) - vec2(0.5));
@@ -1217,7 +1236,7 @@ void main() {
       vec2 off = fract(cluster) - vec2(0.5);
       float spot = exp(-dot(off,off)*29.0) * smoothstep(0.48,0.79,groupSeed);
       vec3 windows = block * LAMPS + spot * switchOn(LAMPS, (1.0 - groupSeed) / 0.52) * mix(vec3(1.3,0.74,0.29), vec3(0.67,0.9,1.1),step(0.86,groupSeed));
-      rad = rad + distant * mix(rooms, windows, unresolved);
+      rad = rad + panes * distant * mix(rooms, windows, unresolved);
     }
   }
   if (WETNESS > 0.001) {
@@ -1689,6 +1708,10 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     waveMips().forEach((m, i) => gl.texImage2D(gl.TEXTURE_2D, i, gl.RGBA8, m.size, m.size, 0, gl.RGBA, gl.UNSIGNED_BYTE, m.data));
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     const an = gl.getExtension('EXT_texture_filter_anisotropic'); if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
+    gl.activeTexture(gl.TEXTURE13); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());   // the words on signs (facade.js)
+    wordMips().forEach((c, i) => gl.texImage2D(gl.TEXTURE_2D, i, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, c));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    for (const w of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, w, gl.CLAMP_TO_EDGE);
     gl.activeTexture(gl.TEXTURE0);
   }
   function setGlobals(P, vp, eye, now) {
@@ -1700,6 +1723,7 @@ function makeWGL(stage, atlas, area, treeAtlas, leafPixels) {
     if (P.u['uL[0]']) gl.uniform4fv(P.u['uL[0]'], lightData);
     if (P.u.uPrev) { gl.uniform1i(P.u.uPrev, 11); gl.uniformMatrix4fv(P.u.uPrevVP, false, prevData.subarray(0, 16)); gl.uniform4fv(P.u.uPrevEye, prevData.subarray(16, 20)); }
     if (P.u.uWaves) gl.uniform1i(P.u.uWaves, 12);
+    if (P.u.uWords) gl.uniform1i(P.u.uWords, 13);
 
   }
   function makeCover(data,size) {
