@@ -43,9 +43,8 @@ const bridgeLight = W => {
     return (c * band + ${v3}(0.03,0.06,0.09)) * on;
   }
   if (mat > 13.5) {
-    // Banpo spray varies along the falling stream, with a moving band of light.
-    ${L} wave = 0.78 + 0.22 * cos(w.y * 2.2 + G_TIME * 6.0 + w.z * 0.27);
-    return (c * 1.45 + ${v3}(0.06)) * wave * on;
+    // the fountain's water, lit from the nozzles: brightest there, paling into spray
+    return (c * mix(1.5, 0.7, v) + ${v3}(0.03)) * on;
   }
   if (mat < 11.5) {
     // girder: the LED line, its mean once it is thinner than a pixel, and a wash over the face below it
@@ -315,19 +314,20 @@ function spanReflection(wg) {
   const spans = [
     [-18325,1300,-19000,2010,1,13],[-16505,1700,-17075,2820,9,9],
     [-15330,2400,-15955,2870,1,11],[-14555,3210,-15340,3730,6,4],
-    [-10553,4880,-10360,5390,8,9],[-9355,3180,-8810,3920,7,17],
+    [-10722,4466,-10360,5390,8,14],[-11736,4860,-11925,5790,4,13],[-13690,4200,-14060,4960,2,12],[-9355,3180,-8810,3920,7,17],
     [-8740,1750,-8160,2930,5,16],[-7080,1850,-7210,2870,3,16],
     [-5060,2920,-5380,3600,7,15],[-4335,3010,-4660,3980,4,10],
     [-2430,3350,-1930,4180,3,15]
   ];
-  return `if (STREET_ON > 0.01 && p.y > 900.0 && p.y < 5750.0) {
+  return `${wg ? 'var sebit = vec3<f32>(0.0);' : 'vec3 sebit = vec3(0.0);'}
+  if (STREET_ON > 0.01 && p.y > 900.0 && p.y < 5850.0) {
     ${U} ray = R.xz / max(0.16,R.y);
     if (abs(p.x + 10650.0) < 230.0 && abs(p.y - 5190.0) < 230.0) {
       ${U} q = p + ray*13.0;
       ${L} a = length(q-${v}(-10691.0,5234.0))/36.0;
       ${L} b = length(q-${v}(-10698.0,5143.0))/23.0;
       ${L} d = length(q-${v}(-10599.0,5150.0))/31.0;
-      return STREET_ON * (0.17+0.72*F) * (${rgb}(0.62,0.34,1.0)/(1.0+a*a*a*a)
+      sebit = STREET_ON * (0.17+0.72*F) * (${rgb}(0.62,0.34,1.0)/(1.0+a*a*a*a)
         + ${rgb}(0.25,0.88,1.0)/(1.0+b*b*b*b) + ${rgb}(1.0,0.68,0.28)/(1.0+d*d*d*d));
     }
     ${spans.map(([x,z,X,Z,id,h])=>{
@@ -337,11 +337,11 @@ function spanReflection(wg) {
         ${U} axis = ${v}(${X-x}.0,${Z-z}.0);
         ${L} gap = length(delta - axis*clamp(dot(delta,axis)/dot(axis,axis),0.0,1.0));
         ${L} d = (gap - 15.0) / (5.0 + 10.0*wind);
-        return ${tint} * (STREET_ON * (0.08 + 0.65*F) / (1.0+d*d));
+        return sebit + ${tint} * (STREET_ON * (0.08 + 0.65*F) / (1.0+d*d));
       }`;
     }).join(' else ')}
   }
-  return ${rgb}(0.0);`;
+  return sebit;`;
 }
 const waterWithLights = wg => (wg
   ? 'fn spanLight(p:vec2<f32>, R:vec3<f32>, wind:f32, F:f32, tm:f32) -> vec3<f32> {'
@@ -400,7 +400,15 @@ ${bridgeLight(true).replaceAll('G_TIME', 'G.sun.w')}
       alb = alb * (0.84 + 0.24 * vnoise(i.wpos.xz * 0.9 + vec2<f32>(0.0, i.wpos.y * 0.15))) * (0.9 + 0.1 * vnoise(i.wpos.xz * 0.05));
       day = shade(alb, n);
     }
-    if (mat > 13.5 && mat < 14.5) { day = day * (0.6 + 0.4 * vnoise(i.wpos.xz * 2.0 + vec2<f32>(G.sun.w * 3.0))); }
+    if (mat > 13.5 && mat < 14.5) {
+      // Banpo fountain: runs after dark only. Streams fall along the sheet (aux.x), breaking up into spray below.
+      let flow = vnoise(vec2<f32>(dot(i.wpos.xz, vec2<f32>(0.359, 0.933)) * 2.6, i.aux.x * 7.0 - G.sun.w * 1.6)) * 0.65
+        + vnoise(vec2<f32>(dot(i.wpos.xz, vec2<f32>(0.359, 0.933)) * 0.7 + 31.0, i.aux.x * 3.0 - G.sun.w * 0.9)) * 0.35;
+      let streams = mix(smoothstep(0.34, 0.66, flow), 0.5, smoothstep(0.12, 0.5, max(fw2.x, fw2.y)));
+      let cover = STREET_ON * streams * mix(0.85, 0.34, i.aux.x) * (1.0 - smoothstep(0.86, 1.0, i.aux.x));
+      if (fract(52.9829189 * fract(dot(floor(i.pos.xy), vec2<f32>(0.06711056, 0.00583715)))) >= cover) { discard; }
+      day = day * 0.08;
+    }
     return finish(day + bridgeLight(alb, n, i.wpos, i.aux, fwAux, mat), i.wpos, i.pos.xy);
   } else if (mat > 8.5 && mat < 9.5) {
     // bridge lamp head: grey metal in daylight, sodium-warm lamp after the street lights come on
@@ -1219,7 +1227,15 @@ void main() {
     vec3 day;
     if (mat > 12.5) { vec3 R = reflect(normalize(vRel), n); day = shade(alb, n) + SUN_COL * 0.06 * pow(max(dot(R, SUN_DIR), 0.0), 24.0); }
     else { alb *= (0.84 + 0.24 * vnoise(vW.xz * 0.9 + vec2(0.0, vW.y * 0.15))) * (0.9 + 0.1 * vnoise(vW.xz * 0.05)); day = shade(alb, n); }
-    if (mat > 13.5 && mat < 14.5) day *= 0.6 + 0.4 * vnoise(vW.xz * 2.0 + vec2(uSun.w * 3.0));
+    if (mat > 13.5 && mat < 14.5) {
+      // Banpo fountain: runs after dark only. Streams fall along the sheet (aux.x), breaking up into spray below.
+      float flow = vnoise(vec2(dot(vW.xz, vec2(0.359, 0.933)) * 2.6, vAux.x * 7.0 - uSun.w * 1.6)) * 0.65
+        + vnoise(vec2(dot(vW.xz, vec2(0.359, 0.933)) * 0.7 + 31.0, vAux.x * 3.0 - uSun.w * 0.9)) * 0.35;
+      float streams = mix(smoothstep(0.34, 0.66, flow), 0.5, smoothstep(0.12, 0.5, max(fw2.x, fw2.y)));
+      float cover = STREET_ON * streams * mix(0.85, 0.34, vAux.x) * (1.0 - smoothstep(0.86, 1.0, vAux.x));
+      if (fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) >= cover) discard;
+      day = day * 0.08;
+    }
     oC = finish(day + bridgeLight(alb, n, vW, vAux, fwAux, mat), vW, gl_FragCoord.xy); return;
   }
   else if (mat > 8.5 && mat < 9.5) {

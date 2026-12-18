@@ -1428,7 +1428,7 @@ def build_bridges(cm, items, terrain, bodies):
         # piers: rows across the deck at even spacing along it, wherever the deck stands clear of the ground
         name = it.get("name")
         if name in BRIDGE_PALETTE and length > 80 and width >= 8 and len(cr)>=3:
-            river_structure(cm, name, cr, c, ax, Y, thick, bodies, pal)
+            river_structure(cm, name, ring, c, ax, Y, thick, bodies, pal)
         arch = ARCHES.get(it.get("name") or "")
         arch_c = None
         site = ARCH_SITES.get(it.get("name") or "")
@@ -1578,8 +1578,11 @@ def river_structure(cm, name, ring, c, ax, Y, thick, bodies, pal):
         return p[0]-ax[1]*t,p[1]+h,p[2]+ax[0]*t
     for k,(p,q) in enumerate(zip(samples,samples[1:])):
         if not p or not q or min(p[3],q[3])<3 or math.hypot(p[0]-q[0],p[2]-q[2])>16: continue
+        # sections run across the tile cut, half a step over it: cutting the deck first left a gap at every oblique seam
+        if max(abs(p[0]+q[0]),abs(p[2]+q[2]))/2 > TILE_HALF+4.5: continue
         start=cm.n
-        wet = np.isfinite(water[k])
+        level = water[k] if np.isfinite(water[k]) else water[k+1]
+        wet = np.isfinite(level)
         for sign in (-1,1):
             a,b = sign*(p[3]-.45),sign*(q[3]-.45)
             # Edge flange below the safety barrier.
@@ -1605,15 +1608,16 @@ def river_structure(cm, name, ring, c, ax, Y, thick, bodies, pal):
                 cm.beam(pt(p,-w,h-.6),pt(p,w,h-.6),.46,steel,4,M_ARCH)
                 for t in (-w,w):
                     cm.beam(pt(p,t,h-.5),pt(p,t,-thick),.28,steel,4,M_ARCH)
-            if not rail and wet and p[1]>water[k]+4:
-                for side in (-1,1):
-                    prev=pt(p,side*p[3],-1.3)
-                    for j in range(1,7):
-                        f=j/6
-                        end=pt(p,side*(p[3]+18*f),-1.3+5*f-(p[1]-water[k]+3.8)*f*f)
-                        cm.beam(prev,end,.21+.13*f,(.68,.81,.86),3,M_JET)
-                        prev=end
         tag_bridge(cm,start,pal,p[1]-9,p[1])
+        if name=="반포대교" and wet and p[1]>level+4:
+            # The fountain: one unbroken sheet of water off each side. The shader cuts it into falling streams, and
+            # only after dark. The height byte carries the distance along the fall (0 nozzle, 1 river) instead.
+            for side in (-1,1):
+                fall=lambda e,f: pt(e,side*(e[3]+16*f),-1.3+3*f-(e[1]-level+1.7)*f*f)
+                for j in range(8):
+                    f,g=j/8,(j+1)/8; i0=cm.n
+                    cm.quad3(fall(p,f),fall(q,f),fall(q,g),fall(p,g),(.68,.81,.86),M_JET)
+                    for i,v in zip(range(i0,cm.n),(f,f,g,g)): cm.nw[i]=(pal<<8)|int(round(v*255))
 
 
 def build_arch(cm, ring, c, ax, sc, y, a):
