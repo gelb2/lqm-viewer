@@ -1,3 +1,19 @@
+> **원본은 깃랩에 있으며, 이 유저가 내 프로젝트를 최적화했다.**
+>
+> - 원본: [magpielabs-group/lqm-viewer](https://gitlab.com/magpielabs-group/lqm-viewer) (fifteenmania, Magpie Labs, MIT)
+> - 내 프로젝트: [gelb2/LocationQuest](https://github.com/gelb2/LocationQuest)
+>
+> 이 레포는 reddit의 누군가가 최적화를 한 버전이다. 오리지날 소스코드의 변경은 그쪽으로 가서 보는 것을 권장한다. 나는 추가 최적화를 위해 그대로 가져왔다.
+
+> **The original is on GitLab, and this user optimized my project.**
+>
+> - Original: [magpielabs-group/lqm-viewer](https://gitlab.com/magpielabs-group/lqm-viewer) (fifteenmania, Magpie Labs, MIT)
+> - My project: [gelb2/LocationQuest](https://github.com/gelb2/LocationQuest)
+>
+> This repository is a version optimized by someone on Reddit. For changes to the original source code, please see that repository. I brought it over as is for further optimization.
+
+---
+
 ![Magpie Labs — LQM 3D Viewer](docs/assets/magpie-banner.svg)
 
 # LQM 뷰어 — 불변 상태 기계 + 순수 리듀서 + WebGPU/WGSL(폴백 WebGL2) + 스케일 인덱스 부분 로딩
